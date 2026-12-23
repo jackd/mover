@@ -184,52 +184,86 @@ def try_prove_bv_via_guarded_int(
     using a potentially-wrapped assumption like `rows * stride <= cap` to prove its
     own non-overflow.
     """
+    # Separate atomic (overflow-free) assumptions from compound assumptions first,
+    # keeping each compound assumption paired with its own local overflow checks.
     tr = _IntTranslator()
     atom_int_assumptions: list[z3.BoolRef] = []
-    all_int_assumptions: list[z3.BoolRef] = []
-    try:
-        # Flatten top-level `And(...)` conjuncts so atomic bounds inside a conjunction
-        # are separated from compound arithmetic conjuncts cleanly.
-        flat_assumptions: list[z3.ExprRef] = []
-        stack: list[z3.ExprRef] = list(assumptions)
-        while stack:
-            cur = stack.pop()
-            if cur.decl().kind() == z3.Z3_OP_AND:
-                stack.extend(cur.children())
-            else:
-                flat_assumptions.append(cur)
+    compound_assumptions: list[tuple[z3.BoolRef, list[z3.BoolRef]]] = []
+    dropped_any_assumption = False
 
-        for a in flat_assumptions:
+    flat_assumptions: list[z3.ExprRef] = []
+    stack: list[z3.ExprRef] = list(assumptions)
+    while stack:
+        cur = stack.pop()
+        if cur.decl().kind() == z3.Z3_OP_AND:
+            stack.extend(cur.children())
+        else:
+            flat_assumptions.append(cur)
+
+    for a in flat_assumptions:
+        saved_vars = dict(tr.var_map)
+        saved_bools = dict(tr.bool_map)
+        saved_ranges = len(tr.range_bounds)
+        saved_ovfs = len(tr.overflow_checks)
+        try:
             ia = tr.translate_bool(a)
-            all_int_assumptions.append(ia)
-            if not _has_bv_arith(a):
-                atom_int_assumptions.append(ia)
+        except _UnsupportedExpr:
+            tr.var_map = saved_vars
+            tr.bool_map = saved_bools
+            del tr.range_bounds[saved_ranges:]
+            del tr.overflow_checks[saved_ovfs:]
+            dropped_any_assumption = True
+            continue
+        local_ovfs = list(tr.overflow_checks[saved_ovfs:])
+        del tr.overflow_checks[saved_ovfs:]
+        if not _has_bv_arith(a) and not local_ovfs:
+            atom_int_assumptions.append(ia)
+        else:
+            compound_assumptions.append((ia, local_ovfs))
+
+    goal_ovf_start = len(tr.overflow_checks)
+    try:
         int_goal = tr.translate_bool(goal)
     except _UnsupportedExpr:
         return "UNKNOWN", {}
+    goal_ovfs = list(tr.overflow_checks[goal_ovf_start:])
 
-    # Step 1: Non-circularly prove EVERY arithmetic op stays in signed 64-bit bounds
-    # using ONLY range bounds + arithmetic-free atomic assumptions!
-    if tr.overflow_checks:
+    atomic_base: list[z3.BoolRef] = [*tr.range_bounds, *atom_int_assumptions]
+
+    def _provably_no_overflow(checks: list[z3.BoolRef]) -> bool:
+        if not checks:
+            return True
         s_ovf = z3.Solver()
         s_ovf.set("timeout", timeout_ms)
-        for c in [*tr.range_bounds, *atom_int_assumptions]:
+        for c in atomic_base:
             s_ovf.add(c)
-        s_ovf.add(z3.Not(z3.And(*tr.overflow_checks)))
-        if s_ovf.check() != z3.unsat:
-            # Overflow cannot be ruled out non-circularly -> refuse to trust Int proof!
-            return "UNKNOWN", {}
+        s_ovf.add(z3.Not(z3.And(*checks)))
+        return s_ovf.check() == z3.unsat
 
-    # Step 2: Now that no-overflow is mathematically proved, prove the goal in Int!
+    # Step 1a: Goal's own arithmetic MUST be non-circularly overflow-free!
+    if not _provably_no_overflow(goal_ovfs):
+        return "UNKNOWN", {}
+
+    # Step 1b: Keep only compound assumptions whose own arithmetic is non-circularly
+    # overflow-free; soundly drop any others (e.g. pointer bitmask alignment facts).
+    kept_compound: list[z3.BoolRef] = []
+    for ia, local_ovfs in compound_assumptions:
+        if _provably_no_overflow(local_ovfs):
+            kept_compound.append(ia)
+        else:
+            dropped_any_assumption = True
+
+    # Step 2: Now that every kept assumption and the goal are mathematically
+    # overflow-free, prove the goal in Int!
     s_goal = z3.Solver()
     s_goal.set("timeout", timeout_ms)
-    for c in [*tr.range_bounds, *all_int_assumptions]:
+    for c in [*atomic_base, *kept_compound]:
         s_goal.add(c)
     s_goal.add(z3.Not(int_goal))
     res = s_goal.check()
     if res == z3.unsat:
         return "PROVEN", {}
-    if res == z3.sat:
+    if res == z3.sat and not dropped_any_assumption:
         model = s_goal.model()
         ce: dict[str, int] = {}
         for display_name, sym in named_inputs.items():

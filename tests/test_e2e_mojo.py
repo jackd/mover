@@ -166,3 +166,16 @@ def test_bug_self_aliasing_call_caught(tmp_path: Path) -> None:
     assert len(failures) == 1
     assert failures[0].kind == "call_requires"
     assert "needs_disjoint(buf, buf)" in report.format_text()
+
+
+def test_nn_kernel_suite_verifies_end_to_end(tmp_path: Path) -> None:
+    suite_src = (
+        Path(__file__).resolve().parents[1] / "benchmarks" / "nn_kernels" / "nn_kernels.mojo"
+    )
+    report = verify_file(suite_src, cache_dir=tmp_path)
+    assert report.ok, report.format_text()
+    assert report.proven_count >= 13
+    assert report.failed_count == 0
+    assert report.unknown_count == 0
+    assert report.entrypoint_preconditions == []
+    assert len(report.axioms) == 9
