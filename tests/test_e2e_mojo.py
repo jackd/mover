@@ -262,22 +262,7 @@ def test_loop_function_ensures_exports_interprocedurally_with_zero_axioms(tmp_pa
 
 def test_loop_body_only_invariant_not_leaked_after_loop_exit(tmp_path: Path) -> None:
     # Soundness check: `invariant(i < n)` holds inside the loop body, NOT at exit!
-    bad_src = tmp_path / "bad_exit_inv.mojo"
-    bad_src.write_text(
-        "from mover import invariant, prove, requires\n"
-        "@no_inline\n"
-        "def f(n: Int) -> Int:\n"
-        "    requires(n >= 0)\n"
-        "    var last = 0\n"
-        "    for i in range(n):\n"
-        "        invariant(i < n)\n"
-        "        last = i\n"
-        "    prove(last < n)\n"
-        "    return last\n"
-        "def main():\n"
-        "    print(f(0))\n",
-        encoding="utf-8",
-    )
-    report = verify_file(bad_src, cache_dir=tmp_path)
+    report = verify_file(FIXTURES / "bug_loop_exit_inv.mojo", cache_dir=tmp_path)
     assert not report.ok
     assert report.failed_count >= 1
+    assert "prove(last < n)" in report.format_text()

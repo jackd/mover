@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 from mover.vir import (
     I1_TYPE,
@@ -776,15 +777,27 @@ def _parse_params(params_str: str) -> list[Param]:
     return params
 
 
-def _is_user_file(file_path: str | None, target_source: str | None) -> bool:
+def _is_user_file(
+    file_path: str | None,
+    target_source: str | None,
+    linkage_name: str = "",
+) -> bool:
     if not file_path or file_path == "<unknown>":
         return False
-    if file_path.startswith("Mojo/stdlib/"):
+    if file_path.startswith("Mojo/stdlib/") or "/stdlib/" in file_path:
         return False
-    if file_path.endswith("mover/contracts.mojo"):
+    if file_path.endswith(("mover/contracts.mojo", "mover/gpu.mojo")):
         return False
     if target_source:
-        return file_path.endswith(target_source) or target_source.endswith(file_path)
+        if file_path.endswith(target_source) or target_source.endswith(file_path):
+            return True
+        # Handle Mojo incremental cache hits where `!DIFile` retains an older
+        # directory path for the same source filename and module stem.
+        target_p = Path(target_source)
+        file_p = Path(file_path)
+        return file_p.name == target_p.name and (
+            not linkage_name or linkage_name.startswith(f"{target_p.stem}::")
+        )
     return True
 
 
@@ -831,7 +844,7 @@ def parse_llvm_ir(ir_text: str, target_source: str | None = None) -> VIRModule:
                 display_name = sp_name
             if sp_file:
                 fn_loc = SourceLoc(file=sp_file, line=sp_line)
-            is_user = _is_user_file(sp_file, target_source)
+            is_user = _is_user_file(sp_file, target_source, linkage_name=linkage_name)
             # Also verify `main` and Mojo's `__wrap_and_execute_main` wrapper for user `main()`.
             if linkage_name == "main" or "__wrap_and_execute_main" in linkage_name:
                 is_user = True

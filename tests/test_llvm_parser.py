@@ -88,3 +88,11 @@ def test_parse_extractvalue_insertvalue_and_phi() -> None:
     assert b1.label == "4"
     assert isinstance(b1.instructions[0], PhiInst)
     assert b1.instructions[0].incoming[0][1] == "1"
+
+
+def test_parse_matches_user_function_across_stale_cached_difile_directory() -> None:
+    # Mojo's incremental cache can emit an older directory path in `!DIFile` when
+    # the same filename/module stem is compiled from a moved checkout or tempdir.
+    mod = parse_llvm_ir(SAMPLE_IR, target_source="/other_checkout/sample.mojo")
+    fn = mod.functions["sample::foo(::SIMD[DType.int, 1])"]
+    assert fn.is_user_defined
