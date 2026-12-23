@@ -221,3 +221,16 @@ def test_comment_desugaring_compiles_stock_and_verifies_end_to_end(tmp_path: Pat
     assert failures[0].loc.file == str(bug_src.resolve())
     assert failures[0].loc.line == 14
     assert failures[0].counterexample.get("n") == 0
+
+
+def test_subslice_disjointness_proves_zero_axioms_and_catches_overlap(tmp_path: Path) -> None:
+    valid_rep = verify_file(FIXTURES / "valid_slice_disjoint.mojo", cache_dir=tmp_path)
+    assert valid_rep.ok, valid_rep.format_text()
+    assert valid_rep.proven_count >= 3
+    assert valid_rep.axioms == []
+    assert valid_rep.entrypoint_preconditions == []
+
+    bug_rep = verify_file(FIXTURES / "bug_overlapping_slices.mojo", cache_dir=tmp_path)
+    assert not bug_rep.ok
+    assert bug_rep.failed_count == 1
+    assert "prove_disjoint_slices(gate, up)" in bug_rep.format_text()

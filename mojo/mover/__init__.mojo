@@ -11,9 +11,11 @@ from .contracts import (
     prove,
     prove_aligned,
     prove_disjoint,
+    prove_disjoint_slices,
     prove_nonnull,
     requires,
     requires_aligned,
     requires_disjoint,
+    requires_disjoint_slices,
     requires_nonnull,
 )

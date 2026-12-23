@@ -388,7 +388,12 @@ class _SymbolicEnv:
     struct_fields: dict[tuple[str, tuple[int, ...]], Z3Val]
     named_inputs: dict[str, Z3Val]  # human-friendly names for counterexamples
     ptr_bases: dict[str, z3.BitVecRef] = field(default_factory=dict)
+    ptr_offsets: dict[str, z3.BitVecRef] = field(default_factory=dict)
     struct_ptr_bases: dict[tuple[str, tuple[int, ...]], z3.BitVecRef] = field(default_factory=dict)
+    struct_ptr_offsets: dict[tuple[str, tuple[int, ...]], z3.BitVecRef] = field(
+        default_factory=dict
+    )
+    symbolic_ptr_offsets: bool = False
 
     def copy(self) -> _SymbolicEnv:
         return _SymbolicEnv(
@@ -396,7 +401,10 @@ class _SymbolicEnv:
             struct_fields=dict(self.struct_fields),
             named_inputs=dict(self.named_inputs),
             ptr_bases=dict(self.ptr_bases),
+            ptr_offsets=dict(self.ptr_offsets),
             struct_ptr_bases=dict(self.struct_ptr_bases),
+            struct_ptr_offsets=dict(self.struct_ptr_offsets),
+            symbolic_ptr_offsets=self.symbolic_ptr_offsets,
         )
 
 
@@ -409,15 +417,26 @@ class _FunctionSummary:
     return_summaries: list[tuple[z3.BoolRef, Z3Val | None, list[z3.BoolRef]]]
     summary_param_syms: list[Z3Val]
     summary_param_bases: dict[str, z3.BitVecRef]
+    summary_param_offsets: dict[str, z3.BitVecRef]
     summary_struct_fields: dict[tuple[str, tuple[int, ...]], Z3Val]
     summary_struct_ptr_bases: dict[tuple[str, tuple[int, ...]], z3.BitVecRef]
+    summary_struct_ptr_offsets: dict[tuple[str, tuple[int, ...]], z3.BitVecRef]
 
 
 def _get_ptr_base(op: Operand, env: _SymbolicEnv, fresh: _FreshGen) -> z3.BitVecRef:
     key = op.var or str(op)
     if key not in env.ptr_bases:
         env.ptr_bases[key] = fresh.bv(64, tag=f"base_{key.lstrip('%')}")
+        env.ptr_offsets.setdefault(key, z3.BitVecVal(0, 64))
     return env.ptr_bases[key]
+
+
+def _get_ptr_offset(op: Operand, env: _SymbolicEnv, fresh: _FreshGen) -> z3.BitVecRef:
+    key = op.var or str(op)
+    _ = _get_ptr_base(op, env, fresh)
+    if key not in env.ptr_offsets:
+        env.ptr_offsets[key] = z3.BitVecVal(0, 64)
+    return env.ptr_offsets[key]
 
 
 def _ptr_contract_formula(inst: PtrContractInst, env: _SymbolicEnv, fresh: _FreshGen) -> z3.BoolRef:
@@ -428,6 +447,22 @@ def _ptr_contract_formula(inst: PtrContractInst, env: _SymbolicEnv, fresh: _Fres
     if inst.kind in ("requires_nonnull", "prove_nonnull", "axiom_nonnull"):
         addr = _as_bv(_eval_operand(inst.ptr_a, env, fresh), 64)
         return cast(z3.BoolRef, addr != z3.BitVecVal(0, 64))
+    if inst.kind in ("requires_disjoint_slices", "prove_disjoint_slices"):
+        assert inst.ptr_b is not None and inst.len_a is not None and inst.len_b is not None
+        b1 = _get_ptr_base(inst.ptr_a, env, fresh)
+        b2 = _get_ptr_base(inst.ptr_b, env, fresh)
+        off_a = _get_ptr_offset(inst.ptr_a, env, fresh)
+        off_b = _get_ptr_offset(inst.ptr_b, env, fresh)
+        la = _as_bv(_eval_operand(inst.len_a, env, fresh), 64)
+        lb = _as_bv(_eval_operand(inst.len_b, env, fresh), 64)
+        z0 = z3.BitVecVal(0, 64)
+        max_elems = z3.BitVecVal(1 << 50, 64)
+        end_a = off_a + la * z3.BitVecVal(inst.elem_bytes_a, 64)
+        end_b = off_b + lb * z3.BitVecVal(inst.elem_bytes_b, 64)
+        valid_a = z3.And(la >= z0, la <= max_elems, off_a >= z0, end_a >= off_a)
+        valid_b = z3.And(lb >= z0, lb <= max_elems, off_b >= z0, end_b >= off_b)
+        intervals_disjoint = z3.And(valid_a, valid_b, z3.Or(end_a <= off_b, end_b <= off_a))
+        return cast(z3.BoolRef, z3.Or(b1 != b2, la == z0, lb == z0, intervals_disjoint))
     assert inst.ptr_b is not None
     b1 = _get_ptr_base(inst.ptr_a, env, fresh)
     b2 = _get_ptr_base(inst.ptr_b, env, fresh)
@@ -565,29 +600,45 @@ def _eval_pure_inst(
         if inst.ty.kind == "ptr":
             if key not in env.struct_ptr_bases:
                 env.struct_ptr_bases[key] = fresh.bv(64, tag=f"sbase_{agg_name.lstrip('%')}")
+            if key not in env.struct_ptr_offsets:
+                env.struct_ptr_offsets[key] = (
+                    fresh.bv(64, tag=f"soff_{agg_name.lstrip('%')}")
+                    if env.symbolic_ptr_offsets
+                    else z3.BitVecVal(0, 64)
+                )
             env.ptr_bases[inst.dest] = env.struct_ptr_bases[key]
+            env.ptr_offsets[inst.dest] = env.struct_ptr_offsets[key]
         return
 
     if isinstance(inst, InsertValueInst):
         src_agg = inst.agg.var or str(inst.agg)
-        # Propagate existing fields and pointer provenances from source aggregate to dest.
+        # Propagate existing fields and pointer provenances/offsets from source aggregate.
         for (agg_name, indices), sym in list(env.struct_fields.items()):
             if agg_name == src_agg:
                 env.struct_fields[(inst.dest, indices)] = sym
         for (agg_name, indices), bsym in list(env.struct_ptr_bases.items()):
             if agg_name == src_agg:
                 env.struct_ptr_bases[(inst.dest, indices)] = bsym
+        for (agg_name, indices), osym in list(env.struct_ptr_offsets.items()):
+            if agg_name == src_agg:
+                env.struct_ptr_offsets[(inst.dest, indices)] = osym
         env.struct_fields[(inst.dest, inst.indices)] = _eval_operand(inst.val, env, fresh)
         if inst.val.ty.kind == "ptr":
             env.struct_ptr_bases[(inst.dest, inst.indices)] = _get_ptr_base(inst.val, env, fresh)
+            env.struct_ptr_offsets[(inst.dest, inst.indices)] = _get_ptr_offset(
+                inst.val, env, fresh
+            )
         env.values[inst.dest] = fresh.for_type(inst.agg_ty, tag="agg")
         return
 
     if isinstance(inst, GepInst):
         base_addr = _as_bv(_eval_operand(inst.base, env, fresh), 64)
+        base_off = _get_ptr_offset(inst.base, env, fresh)
         idx_bv = _as_bv(_eval_operand(inst.index, env, fresh), 64)
-        env.values[inst.dest] = base_addr + idx_bv * z3.BitVecVal(inst.elem_bytes, 64)
+        byte_delta = idx_bv * z3.BitVecVal(inst.elem_bytes, 64)
+        env.values[inst.dest] = base_addr + byte_delta
         env.ptr_bases[inst.dest] = _get_ptr_base(inst.base, env, fresh)
+        env.ptr_offsets[inst.dest] = base_off + byte_delta
         return
 
     if isinstance(inst, IntrinsicInst):
@@ -842,6 +893,7 @@ class ModuleVerifier:
                 named_inputs=named_inputs,
                 ptr_bases=ptr_bases,
                 struct_ptr_bases={},
+                symbolic_ptr_offsets=(tag_prefix == "sum"),
             ),
             param_syms,
         )
@@ -896,8 +948,10 @@ class ModuleVerifier:
             return_summaries=return_summaries,
             summary_param_syms=param_syms,
             summary_param_bases=dict(env.ptr_bases),
+            summary_param_offsets=dict(env.ptr_offsets),
             summary_struct_fields=dict(env.struct_fields),
             summary_struct_ptr_bases=dict(env.struct_ptr_bases),
+            summary_struct_ptr_offsets=dict(env.struct_ptr_offsets),
         )
 
     def _collect_requires_formulas(
@@ -921,6 +975,7 @@ class ModuleVerifier:
         # parameter field (e.g. `Span` ptr/len) to the exact same Z3 symbol.
         cur_env.struct_fields = root_env.struct_fields
         cur_env.struct_ptr_bases = root_env.struct_ptr_bases
+        cur_env.struct_ptr_offsets = root_env.struct_ptr_offsets
         cur_pc = list(pc)
 
         for inst in blk.instructions:
@@ -940,6 +995,7 @@ class ModuleVerifier:
                 role = _ptr_contract_role(inst.kind)
                 cond_b = _ptr_contract_formula(inst, cur_env, self.fresh)
                 root_env.ptr_bases.update(cur_env.ptr_bases)
+                root_env.ptr_offsets.update(cur_env.ptr_offsets)
                 if role == "requires":
                     implied = (
                         cast(z3.BoolRef, z3.Implies(z3.And(*cur_pc), cond_b)) if cur_pc else cond_b
@@ -1180,7 +1236,7 @@ class ModuleVerifier:
                         )
                     if sum_fsym.sort() == caller_fsym.sort():
                         subs.append((sum_fsym, caller_fsym))
-        # Forward Span / struct pointer field provenance (e.g. Span field 0 base ID).
+        # Forward Span / struct pointer field provenance & relative byte offset.
         for (p_name, indices), sum_sbase in summary.summary_struct_ptr_bases.items():
             for p, actual_arg in zip(summary.fn.params, actual_args, strict=False):
                 if p.name == p_name and actual_arg.var is not None:
@@ -1191,6 +1247,14 @@ class ModuleVerifier:
                         )
                         env.struct_ptr_bases[(actual_arg.var, indices)] = caller_sbase
                     subs.append((sum_sbase, caller_sbase))
+        for (p_name, indices), sum_soff in summary.summary_struct_ptr_offsets.items():
+            for p, actual_arg in zip(summary.fn.params, actual_args, strict=False):
+                if p.name == p_name and actual_arg.var is not None:
+                    caller_soff = env.struct_ptr_offsets.get((actual_arg.var, indices))
+                    if caller_soff is None:
+                        caller_soff = z3.BitVecVal(0, 64)
+                        env.struct_ptr_offsets[(actual_arg.var, indices)] = caller_soff
+                    subs.append((sum_soff, caller_soff))
         return subs
 
     def _handle_call(
@@ -1212,13 +1276,14 @@ class ModuleVerifier:
         subs = self._build_callee_subs(summary, inst.args, actual_vals, env)
 
         # 1) Prove every entry `requires` of callee using actual arguments.
-        for req_formula, req_loc in summary.requires_formulas:
+        for req_idx, (req_formula, req_loc) in enumerate(summary.requires_formulas):
             goal = cast(z3.BoolRef, z3.substitute(req_formula, *subs)) if subs else req_formula
+            suffix = f" (#{req_idx + 1})" if len(summary.requires_formulas) > 1 else ""
             self._prove_obligation(
                 kind="call_requires",
                 fn=fn,
                 loc=inst.loc or req_loc,
-                detail=f"call to `{summary.fn.display_name}` satisfies `requires`",
+                detail=f"call to `{summary.fn.display_name}` satisfies `requires`{suffix}",
                 assumptions=pc,
                 goal=goal,
                 named_inputs=env.named_inputs,

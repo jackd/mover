@@ -147,7 +147,7 @@ class GepInst:
 
 @dataclass(frozen=True)
 class PtrContractInst:
-    """A `mover` pointer contract marker (`aligned`, `nonnull`, `disjoint`)."""
+    """A `mover` pointer contract marker (`aligned`, `nonnull`, `disjoint`, `disjoint_slices`)."""
 
     kind: Literal[
         "requires_aligned",
@@ -159,9 +159,15 @@ class PtrContractInst:
         "requires_disjoint",
         "prove_disjoint",
         "axiom_disjoint",
+        "requires_disjoint_slices",
+        "prove_disjoint_slices",
     ]
     ptr_a: Operand
-    ptr_b: Operand | None = None  # Used by *_disjoint
+    ptr_b: Operand | None = None  # Used by *_disjoint / *_disjoint_slices
+    len_a: Operand | None = None  # Used by *_disjoint_slices
+    len_b: Operand | None = None  # Used by *_disjoint_slices
+    elem_bytes_a: int = 1  # Used by *_disjoint_slices
+    elem_bytes_b: int = 1  # Used by *_disjoint_slices
     align: int = 0  # Used by *_aligned
     reason: str = ""
     loc: SourceLoc | None = None

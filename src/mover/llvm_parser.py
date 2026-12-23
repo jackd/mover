@@ -683,6 +683,30 @@ def _parse_instruction(
                     ),
                     None,
                 )
+            if (
+                callee in ("__mover_requires_disjoint_slices", "__mover_prove_disjoint_slices")
+                and len(args) == 6
+                and args[2].const_int is not None
+                and args[5].const_int is not None
+            ):
+                kind_lit = (
+                    "requires_disjoint_slices"
+                    if callee == "__mover_requires_disjoint_slices"
+                    else "prove_disjoint_slices"
+                )
+                return (
+                    PtrContractInst(
+                        kind=kind_lit,
+                        ptr_a=args[0],
+                        len_a=args[1],
+                        elem_bytes_a=args[2].const_int,
+                        ptr_b=args[3],
+                        len_b=args[4],
+                        elem_bytes_b=args[5].const_int,
+                        loc=loc,
+                    ),
+                    None,
+                )
 
             # 2) Recognized LLVM scalar intrinsics
             if dest is not None:

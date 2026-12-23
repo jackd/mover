@@ -14,6 +14,7 @@ Controlled at compile time via `-D MOVER_MODE=<mode>`:
 from std.ffi import external_call
 from std.memory import Pointer
 from std.sys.defines import get_defined_string
+from std.sys.info import size_of
 from std.sys.intrinsics import assume
 
 comptime _MOVER_MODE = get_defined_string["MOVER_MODE", "off"]()
@@ -326,3 +327,74 @@ def axiom_disjoint[
 ](s1: Span[T1, o1], s2: Span[T2, o2]):
     """Audited trust-boundary axiom: Spans `s1` and `s2` point to separate storage."""
     axiom_disjoint[reason](s1.unsafe_ptr(), s2.unsafe_ptr())
+
+
+# ---------------------------------------------------------------------------
+# Sub-Slice / Interval Disjointness Contracts (safe even within ONE allocation!)
+#
+# Unlike `separate_storage` (which in LLVM requires two distinct allocations),
+# `disjoint_slices` proves that two byte intervals [p1, p1 + len1 * sz1) and
+# [p2, p2 + len2 * sz2) do not overlap—enabling zero-axiom verification of
+# split-buffer patterns like SwiGLU (gate = buf[0:d], up = buf[d:2*d]) or
+# distinct rows of the same matrix!
+# ---------------------------------------------------------------------------
+
+
+@always_inline
+def requires_disjoint_slices[
+    T1: AnyType,
+    o1: Origin,
+    T2: AnyType,
+    o2: Origin,
+](s1: Span[T1, o1], s2: Span[T2, o2]):
+    """Precondition: Spans `s1` and `s2` cover non-overlapping memory intervals."""
+    comptime sz1 = size_of[T1]()
+    comptime sz2 = size_of[T2]()
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_requires_disjoint_slices", NoneType](
+            s1.unsafe_ptr(),
+            Int64(len(s1)),
+            Int64(sz1),
+            s2.unsafe_ptr(),
+            Int64(len(s2)),
+            Int64(sz2),
+        )
+    elif _MOVER_MODE == "debug_assert":
+        var a0 = UInt(Int(s1.unsafe_ptr()))
+        var a1 = a0 + UInt(len(s1) * sz1)
+        var b0 = UInt(Int(s2.unsafe_ptr()))
+        var b1 = b0 + UInt(len(s2) * sz2)
+        debug_assert(
+            len(s1) == 0 or len(s2) == 0 or a1 <= b0 or b1 <= a0,
+            "mover.requires_disjoint_slices violated",
+        )
+
+
+@always_inline
+def prove_disjoint_slices[
+    T1: AnyType,
+    o1: Origin,
+    T2: AnyType,
+    o2: Origin,
+](s1: Span[T1, o1], s2: Span[T2, o2]):
+    """Obligation: prove Spans `s1` and `s2` cover non-overlapping memory intervals."""
+    comptime sz1 = size_of[T1]()
+    comptime sz2 = size_of[T2]()
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_prove_disjoint_slices", NoneType](
+            s1.unsafe_ptr(),
+            Int64(len(s1)),
+            Int64(sz1),
+            s2.unsafe_ptr(),
+            Int64(len(s2)),
+            Int64(sz2),
+        )
+    elif _MOVER_MODE == "debug_assert":
+        var a0 = UInt(Int(s1.unsafe_ptr()))
+        var a1 = a0 + UInt(len(s1) * sz1)
+        var b0 = UInt(Int(s2.unsafe_ptr()))
+        var b1 = b0 + UInt(len(s2) * sz2)
+        debug_assert(
+            len(s1) == 0 or len(s2) == 0 or a1 <= b0 or b1 <= a0,
+            "mover.prove_disjoint_slices violated",
+        )
