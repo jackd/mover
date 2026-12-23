@@ -20,8 +20,8 @@
 
 ### Phase 0: Hint-Effectiveness Study (In Progress)
 - [x] Author `pyproject.toml` (unified `uv` manifest for `mojo`, `z3-solver`, `ruff`, `ty`, `pytest`) + minimal `src/mover` / `tests` scaffold
-- [ ] Run `uv sync`, `prek install`, and verify `uv run mojo --version`, `ruff`, `ty`, `pytest` *(blocked: `uv` and `prek` are not on the agent's non-login shell `PATH`)*
-- [ ] Build target-aware (CPU + NVIDIA GPU) Mojo microbenchmarks covering key hint categories (divisibility/vectorization, bounds-check elimination, division/modulo strength reduction, alignment, pointer disjointness)
+- [x] Run `uv sync`, `prek install`, and verify `mojo 1.3.0`, `z3 5.5.0`, `ruff 0.17.8`, `ty 1.5.0`, `pytest 9.2.0`, and `prek` all green
+- [ ] Build target-aware (local Apple Silicon CPU + Metal/NVPTX cross-compiled IR/ASM + remote NVIDIA GPU runnable) Mojo microbenchmarks covering key hint categories (divisibility/vectorization, bounds-check elimination, division/modulo strength reduction, alignment, pointer disjointness)
 - [ ] Compare `assume(bool)` vs LLVM operand bundles (`__mlir_op` / attributes) in `--emit=llvm` and `--emit=asm`
 - [ ] Record findings in `docs/research/02-phase0-hint-benchmarks.md` and lock Phase 1 IR target (ADR-0003)
 
