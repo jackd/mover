@@ -77,12 +77,12 @@ class CodegenDiffReport:
 
 
 def _short_name_from_asm_symbol(symbol: str) -> str:
-    # Mojo symbols look like `_mod::func_name(::SIMD[...])` or `mod::func_name(...)`
+    # Mojo symbols look like `_mod::func_name[param=::T](::SIMD[...])` or `mod::func_name(...)`
     s = symbol.lstrip("_")
-    before_paren = s.split("(", 1)[0]
-    if "::" in before_paren:
-        return before_paren.split("::")[-1]
-    return before_paren
+    before_sig = re.split(r"[\[(]", s, maxsplit=1)[0]
+    if "::" in before_sig:
+        return before_sig.split("::")[-1]
+    return before_sig
 
 
 def parse_asm_functions(asm_text: str) -> dict[str, FunctionAsmMetrics]:

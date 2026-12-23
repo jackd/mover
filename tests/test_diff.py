@@ -28,6 +28,17 @@ def test_parse_asm_functions_counts_insns_divs_and_branches() -> None:
     assert m.branch_insns == 1
 
 
+def test_parse_asm_handles_parameterized_mojo_symbols() -> None:
+    asm = """
+"_mod::swiglu_fused_kernel[origin=$builtin::origin::Origin[True]](::Int)":
+\tadd\tx0, x0, #1
+\tret
+"""
+    parsed = parse_asm_functions(asm)
+    assert "swiglu_fused_kernel" in parsed
+    assert parsed["swiglu_fused_kernel"].insns == 2
+
+
 def test_mover_diff_reports_real_instruction_reduction_on_phase0(tmp_path: Path) -> None:
     diff_rep = diff_verified(FIXTURES / "valid_phase0_kernels.mojo", cache_dir=tmp_path)
     assert diff_rep.verification.ok, diff_rep.format_markdown()

@@ -234,3 +234,19 @@ def test_subslice_disjointness_proves_zero_axioms_and_catches_overlap(tmp_path: 
     assert not bug_rep.ok
     assert bug_rep.failed_count == 1
     assert "prove_disjoint_slices(gate, up)" in bug_rep.format_text()
+
+
+def test_tile_view_swiglu_and_4loop_mha_qk_verify_end_to_end(tmp_path: Path) -> None:
+    src = (
+        Path(__file__).resolve().parents[1]
+        / "benchmarks"
+        / "nn_kernels"
+        / "tile_attention_swiglu.mojo"
+    )
+    report = verify_file(src, cache_dir=tmp_path)
+    assert report.ok, report.format_text()
+    assert report.proven_count >= 9
+    assert report.failed_count == 0
+    assert report.unknown_count == 0
+    assert report.entrypoint_preconditions == []
+    assert len(report.axioms) == 3

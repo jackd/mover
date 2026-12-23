@@ -146,6 +146,16 @@ class _IntTranslator:
                 ),
             )
 
+        # Exact constant left-shift: `x << k` equals `x * 2^k` whenever `x * 2^k`
+        # stays within signed 64-bit bounds `[INT64_MIN, INT64_MAX]`.
+        if kind == z3.Z3_OP_BSHL:
+            lhs, rhs = expr.arg(0), expr.arg(1)
+            if z3.is_bv_value(rhs):
+                shift = cast(z3.BitVecNumRef, rhs).as_signed_long()
+                if 0 <= shift <= 62:
+                    res = self.translate_int(lhs) * (1 << shift)
+                    return self._add_overflow_check(res)
+
         # Safe constant power-of-2 bitmask: `x & (2^k - 1)` when `x >= 0` equals `x % 2^k`.
         if kind == z3.Z3_OP_BAND:
             lhs, rhs = expr.arg(0), expr.arg(1)
@@ -163,7 +173,14 @@ class _IntTranslator:
 def _has_bv_arith(expr: z3.ExprRef) -> bool:
     """Return True if `expr` contains any potentially-overflowing BV arithmetic op."""
     kind = expr.decl().kind()
-    if kind in (z3.Z3_OP_BADD, z3.Z3_OP_BSUB, z3.Z3_OP_BMUL, z3.Z3_OP_BNEG, z3.Z3_OP_BAND):
+    if kind in (
+        z3.Z3_OP_BADD,
+        z3.Z3_OP_BSUB,
+        z3.Z3_OP_BMUL,
+        z3.Z3_OP_BNEG,
+        z3.Z3_OP_BAND,
+        z3.Z3_OP_BSHL,
+    ):
         return True
     return any(_has_bv_arith(child) for child in expr.children())
 
@@ -228,36 +245,55 @@ def try_prove_bv_via_guarded_int(
         return "UNKNOWN", {}
     goal_ovfs = list(tr.overflow_checks[goal_ovf_start:])
 
-    atomic_base: list[z3.BoolRef] = [*tr.range_bounds, *atom_int_assumptions]
+    base: list[z3.BoolRef] = [*tr.range_bounds, *atom_int_assumptions]
 
-    def _provably_no_overflow(checks: list[z3.BoolRef]) -> bool:
+    def _provably_no_overflow(assump_base: list[z3.BoolRef], checks: list[z3.BoolRef]) -> bool:
         if not checks:
             return True
         s_ovf = z3.Solver()
         s_ovf.set("timeout", timeout_ms)
-        for c in atomic_base:
+        for c in assump_base:
             s_ovf.add(c)
         s_ovf.add(z3.Not(z3.And(*checks)))
         return s_ovf.check() == z3.unsat
 
-    # Step 1a: Goal's own arithmetic MUST be non-circularly overflow-free!
-    if not _provably_no_overflow(goal_ovfs):
+    # Step 1a: Stratified non-circular fixed-point promotion of compound assumptions.
+    # Inductive soundness:
+    #   - Base (k=0): `base` has only arithmetic-free formulas, so BV64 == Int identically.
+    #   - Step (k->k+1): If `base` proves all arithmetic sub-expressions of a compound
+    #     assumption `a` stay in [INT64_MIN, INT64_MAX], then `a` cannot wrap in BV64 on
+    #     any input satisfying `base`, so `a` holds in Int too and can be promoted into `base`.
+    #   - A circular assumption (e.g. unbounded `rows * stride <= cap`) can never prove
+    #     its own non-overflow and is soundly dropped.
+    remaining = list(compound_assumptions)
+    max_strata = 8
+    for _ in range(max_strata):
+        if not remaining:
+            break
+        promoted_any = False
+        next_remaining: list[tuple[z3.BoolRef, list[z3.BoolRef]]] = []
+        for ia, local_ovfs in remaining:
+            if _provably_no_overflow(base, local_ovfs):
+                base.append(ia)
+                promoted_any = True
+            else:
+                next_remaining.append((ia, local_ovfs))
+        remaining = next_remaining
+        if not promoted_any:
+            break
+
+    if remaining:
+        dropped_any_assumption = True
+
+    # Step 1b: Goal's own arithmetic MUST be provably overflow-free under `base`!
+    if not _provably_no_overflow(base, goal_ovfs):
         return "UNKNOWN", {}
 
-    # Step 1b: Keep only compound assumptions whose own arithmetic is non-circularly
-    # overflow-free; soundly drop any others (e.g. pointer bitmask alignment facts).
-    kept_compound: list[z3.BoolRef] = []
-    for ia, local_ovfs in compound_assumptions:
-        if _provably_no_overflow(local_ovfs):
-            kept_compound.append(ia)
-        else:
-            dropped_any_assumption = True
-
-    # Step 2: Now that every kept assumption and the goal are mathematically
+    # Step 2: Now that every kept assumption in `base` and the goal are mathematically
     # overflow-free, prove the goal in Int!
     s_goal = z3.Solver()
     s_goal.set("timeout", timeout_ms)
-    for c in [*atomic_base, *kept_compound]:
+    for c in base:
         s_goal.add(c)
     s_goal.add(z3.Not(int_goal))
     res = s_goal.check()
