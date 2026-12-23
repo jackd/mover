@@ -120,6 +120,35 @@ class _IntTranslator:
                 self.range_bounds.append(cast(z3.BoolRef, z3.And(iv >= INT64_MIN, iv <= INT64_MAX)))
             return self.var_map[name]
 
+        # Narrow unsigned zero-extension of an uninterpreted BV leaf (e.g., GPU
+        # 32-bit `tid.x`/`ctaid.x`/`ntid.x`/`nctaid.x` zext'd to 64-bit Int).
+        # Z3 represents `ZeroExt(k, x)` as `Concat(BitVecVal(0, k), x)`.
+        inner_zext: z3.ExprRef | None = None
+        if kind == z3.Z3_OP_ZERO_EXT and expr.num_args() == 1:
+            inner_zext = expr.arg(0)
+        elif (
+            kind == z3.Z3_OP_CONCAT
+            and expr.num_args() == 2
+            and z3.is_bv_value(expr.arg(0))
+            and cast(z3.BitVecNumRef, expr.arg(0)).as_long() == 0
+        ):
+            inner_zext = expr.arg(1)
+        if (
+            inner_zext is not None
+            and z3.is_bv(inner_zext)
+            and inner_zext.decl().kind() == z3.Z3_OP_UNINTERPRETED
+            and inner_zext.num_args() == 0
+        ):
+            w = cast(z3.BitVecRef, inner_zext).size()
+            if 1 <= w <= 63:
+                key = f"zext{w}_{inner_zext.decl().name()}"
+                if key not in self.var_map:
+                    iv = z3.Int(f"int_{key}")
+                    self.var_map[key] = iv
+                    upper = (1 << w) - 1
+                    self.range_bounds.append(cast(z3.BoolRef, z3.And(iv >= 0, iv <= upper)))
+                return self.var_map[key]
+
         if kind == z3.Z3_OP_BADD:
             res = self.translate_int(expr.arg(0)) + self.translate_int(expr.arg(1))
             return self._add_overflow_check(res)

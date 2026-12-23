@@ -47,12 +47,25 @@ def default_mojo_include_dir() -> Path:
     return Path.cwd() / "mojo"
 
 
+def _accel_slug(target_accelerator: str | None) -> str:
+    if not target_accelerator:
+        return "host"
+    return "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in target_accelerator)
+
+
+def _sidecar_ll_paths(ll_path: Path) -> list[Path]:
+    """Return sorted GPU kernel sidecar `.ll` files emitted alongside `ll_path`."""
+    prefix = f"{ll_path.stem}_"
+    return sorted(p for p in ll_path.parent.glob(f"{prefix}*.ll") if p != ll_path)
+
+
 def emit_verify_llvm(
     source: Path,
     *,
     cache_dir: Path | None = None,
     include_dirs: list[Path] | None = None,
     mojo_bin: Path | None = None,
+    target_accelerator: str | None = None,
 ) -> Path:
     """Compile `source` with `-D MOVER_MODE=verify --emit llvm -g1` into a cache `.ll` file."""
     src_abs = source.resolve()
@@ -62,7 +75,12 @@ def emit_verify_llvm(
     out_dir = cache_dir if cache_dir is not None else Path.cwd() / ".mover-cache"
     out_dir.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(str(src_abs).encode()).hexdigest()[:12]
-    ll_path = out_dir / f"{src_abs.stem}_{digest}.verify.ll"
+    accel = _accel_slug(target_accelerator)
+    ll_path = out_dir / f"{src_abs.stem}_{digest}_{accel}.verify.ll"
+
+    # Remove stale GPU kernel sidecar IR files from prior runs of this source/target.
+    for old_sidecar in _sidecar_ll_paths(ll_path):
+        old_sidecar.unlink(missing_ok=True)
 
     mojo = find_mojo_binary(mojo_bin)
     inc_dirs = [default_mojo_include_dir(), *(include_dirs or [])]
@@ -76,6 +94,8 @@ def emit_verify_llvm(
         "-D",
         "MOVER_MODE=verify",
     ]
+    if target_accelerator:
+        cmd.extend(["--target-accelerator", target_accelerator])
     for inc in inc_dirs:
         cmd.extend(["-I", str(inc)])
     cmd.extend([str(src_abs), "-o", str(ll_path)])
@@ -162,6 +182,7 @@ def _remap_report_locs(
             )
             for w in report.warnings
         ],
+        function_symbols=dict(report.function_symbols),
     )
 
 
@@ -173,6 +194,7 @@ def verify_file(
     mojo_bin: Path | None = None,
     timeout_ms: int = 5000,
     desugar_comments: bool = False,
+    target_accelerator: str | None = None,
 ) -> VerificationReport:
     """Extract unoptimized LLVM IR from `source` and verify all mover contracts with Z3."""
     compile_src, desugar_res = _prepare_source(
@@ -183,9 +205,16 @@ def verify_file(
         cache_dir=cache_dir,
         include_dirs=include_dirs,
         mojo_bin=mojo_bin,
+        target_accelerator=target_accelerator,
     )
+    target_src_str = str(compile_src.resolve())
     ir_text = ll_path.read_text(encoding="utf-8")
-    vir_module = parse_llvm_ir(ir_text, target_source=str(compile_src.resolve()))
+    vir_module = parse_llvm_ir(ir_text, target_source=target_src_str)
+    for sidecar in _sidecar_ll_paths(ll_path):
+        side_mod = parse_llvm_ir(sidecar.read_text(encoding="utf-8"), target_source=target_src_str)
+        for fn_name, fn_obj in side_mod.functions.items():
+            if fn_name not in vir_module.functions or fn_obj.is_user_defined:
+                vir_module.functions[fn_name] = fn_obj
     report = verify_module(vir_module, timeout_ms=timeout_ms)
     if desugar_res is not None:
         return _remap_report_locs(
@@ -210,6 +239,7 @@ def build_verified(
     desugar_comments: bool = False,
     forbid_axioms: bool = False,
     deny_warnings: bool = False,
+    target_accelerator: str | None = None,
 ) -> VerificationReport:
     """Verify `source`, and if obligations pass policy, compile with `MOVER_MODE=assume`."""
     compile_src, desugar_res = _prepare_source(
@@ -222,6 +252,7 @@ def build_verified(
         mojo_bin=mojo_bin,
         timeout_ms=timeout_ms,
         desugar_comments=desugar_comments,
+        target_accelerator=target_accelerator,
     )
     if not report.passes_policy(forbid_axioms=forbid_axioms, deny_warnings=deny_warnings):
         return report
@@ -241,6 +272,8 @@ def build_verified(
         "-D",
         "MOVER_MODE=assume",
     ]
+    if target_accelerator:
+        cmd.extend(["--target-accelerator", target_accelerator])
     for inc in inc_dirs:
         cmd.extend(["-I", str(inc)])
     cmd.extend([str(src_abs), "-o", str(output)])

@@ -99,15 +99,18 @@ class _DebugTables:
             loc = SourceLoc(file=file_path, line=line, column=col)
             if fallback is None:
                 fallback = loc
-            # Prefer the outermost caller location once we leave mover's own contracts.mojo.
-            if not file_path.endswith("mover/contracts.mojo") and file_path != "<unknown>":
+            # Prefer the outermost caller location once we leave mover's own wrapper modules.
+            if (
+                not file_path.endswith(("mover/contracts.mojo", "mover/gpu.mojo"))
+                and file_path != "<unknown>"
+            ):
                 if inlined_at is None:
                     return loc
                 # Check if inlinedAt is still user code (e.g. `ensuring` -> user fn).
                 outer_entry = self.locations.get(inlined_at)
                 if outer_entry is not None:
                     outer_file = self.resolve_scope_file(outer_entry[2]) or ""
-                    if outer_file.endswith("mover/contracts.mojo"):
+                    if outer_file.endswith(("mover/contracts.mojo", "mover/gpu.mojo")):
                         cur = inlined_at
                         continue
                 return loc
@@ -382,6 +385,21 @@ def _llvm_type_byte_size(ty_str: str) -> int | None:
     return None
 
 
+def _extract_axiom_reason(callee: str, base: str) -> str | None:
+    """Decode `<base>_hex_<hex>` (PTX-safe) or legacy `<base>::<reason>`."""
+    hex_prefix = f"{base}_hex_"
+    if callee.startswith(hex_prefix):
+        raw_hex = callee[len(hex_prefix) :]
+        try:
+            return bytes.fromhex(raw_hex).decode("utf-8")
+        except ValueError:
+            return raw_hex
+    legacy_prefix = f"{base}::"
+    if callee.startswith(legacy_prefix):
+        return callee[len(legacy_prefix) :]
+    return None
+
+
 def _parse_instruction(
     raw_line: str,
     dbg: _DebugTables,
@@ -607,10 +625,10 @@ def _parse_instruction(
                 return ContractInst(kind="prove", cond=args[0], loc=loc), None
             if callee == "__mover_invariant" and len(args) == 1:
                 return ContractInst(kind="invariant", cond=args[0], loc=loc), None
-            if callee.startswith("__mover_axiom::") and len(args) == 1:
-                reason = callee[len("__mover_axiom::") :]
+            axiom_reason = _extract_axiom_reason(callee, "__mover_axiom")
+            if axiom_reason is not None and len(args) == 1:
                 return (
-                    ContractInst(kind="axiom", cond=args[0], reason=reason, loc=loc),
+                    ContractInst(kind="axiom", cond=args[0], reason=axiom_reason, loc=loc),
                     None,
                 )
 
@@ -635,17 +653,14 @@ def _parse_instruction(
                     ),
                     None,
                 )
-            if (
-                callee.startswith("__mover_axiom_aligned::")
-                and len(args) == 2
-                and args[1].const_int
-            ):
+            align_reason = _extract_axiom_reason(callee, "__mover_axiom_aligned")
+            if align_reason is not None and len(args) == 2 and args[1].const_int:
                 return (
                     PtrContractInst(
                         kind="axiom_aligned",
                         ptr_a=args[0],
                         align=args[1].const_int,
-                        reason=callee[len("__mover_axiom_aligned::") :],
+                        reason=align_reason,
                         loc=loc,
                     ),
                     None,
@@ -654,12 +669,13 @@ def _parse_instruction(
                 return PtrContractInst(kind="requires_nonnull", ptr_a=args[0], loc=loc), None
             if callee == "__mover_prove_nonnull" and len(args) == 1:
                 return PtrContractInst(kind="prove_nonnull", ptr_a=args[0], loc=loc), None
-            if callee.startswith("__mover_axiom_nonnull::") and len(args) == 1:
+            nonnull_reason = _extract_axiom_reason(callee, "__mover_axiom_nonnull")
+            if nonnull_reason is not None and len(args) == 1:
                 return (
                     PtrContractInst(
                         kind="axiom_nonnull",
                         ptr_a=args[0],
-                        reason=callee[len("__mover_axiom_nonnull::") :],
+                        reason=nonnull_reason,
                         loc=loc,
                     ),
                     None,
@@ -676,13 +692,14 @@ def _parse_instruction(
                     PtrContractInst(kind="prove_disjoint", ptr_a=args[0], ptr_b=args[1], loc=loc),
                     None,
                 )
-            if callee.startswith("__mover_axiom_disjoint::") and len(args) == 2:
+            disjoint_reason = _extract_axiom_reason(callee, "__mover_axiom_disjoint")
+            if disjoint_reason is not None and len(args) == 2:
                 return (
                     PtrContractInst(
                         kind="axiom_disjoint",
                         ptr_a=args[0],
                         ptr_b=args[1],
-                        reason=callee[len("__mover_axiom_disjoint::") :],
+                        reason=disjoint_reason,
                         loc=loc,
                     ),
                     None,
@@ -759,7 +776,8 @@ def _parse_instruction(
 
 _DEFINE_RE = re.compile(
     r"^define\s+(?:(?:internal|private|dso_local|linkonce_odr|weak_odr|external|"
-    r"hidden|protected|unnamed_addr|local_unnamed_addr|fastcc|ccc)\s+)*"
+    r"hidden|protected|unnamed_addr|local_unnamed_addr|fastcc|ccc|"
+    r"ptx_kernel|ptx_device|amdgpu_kernel|spir_kernel)\s+)*"
     r'(.+?)\s+(@(?:"[^"]*"|[^\s(]+))\s*\((.*)\)\s*(?:[^\{]*?)(?:!dbg\s*!(\d+))?\s*\{\s*$'
 )
 
@@ -796,7 +814,7 @@ def _is_user_file(
         target_p = Path(target_source)
         file_p = Path(file_path)
         return file_p.name == target_p.name and (
-            not linkage_name or linkage_name.startswith(f"{target_p.stem}::")
+            not linkage_name or linkage_name.startswith((f"{target_p.stem}::", f"{target_p.stem}_"))
         )
     return True
 

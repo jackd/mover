@@ -95,6 +95,7 @@ class VerificationReport:
     axioms: list[AxiomRecord] = field(default_factory=list)
     entrypoint_preconditions: list[EntrypointPrecondition] = field(default_factory=list)
     warnings: list[DivergenceWarning] = field(default_factory=list)
+    function_symbols: dict[str, str] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -797,6 +798,7 @@ class ModuleVerifier:
         # and static GPU warp-divergence assume warnings).
         for fn in user_fns:
             self.report.functions_checked.append(fn.display_name)
+            self.report.function_symbols[fn.display_name] = fn.name
             self._verify_function(fn)
             self.report.warnings.extend(analyze_divergent_assumes(fn))
             self.report.warnings.extend(analyze_pure_fn_assumes(fn))
@@ -1369,7 +1371,23 @@ class ModuleVerifier:
 
         if summary is None:
             if inst.dest is not None:
-                env.values[inst.dest] = self.fresh.for_type(inst.ret_ty, tag="extcall")
+                if not inst.args and inst.callee.startswith(
+                    (
+                        "llvm.nvvm.read.ptx.sreg.",
+                        "llvm.amdgcn.workitem.id.",
+                        "llvm.amdgcn.workgroup.id.",
+                    )
+                ):
+                    sreg_key = f"__gpu_sreg__:{inst.callee}"
+                    cached = env.values.get(sreg_key)
+                    if cached is None:
+                        short = inst.callee.rsplit(".sreg.", 1)[-1].rsplit(".amdgcn.", 1)[-1]
+                        cached = self.fresh.for_type(inst.ret_ty, tag=short.replace(".", "_"))
+                        env.values[sreg_key] = cached
+                        env.named_inputs[short] = cached
+                    env.values[inst.dest] = cached
+                else:
+                    env.values[inst.dest] = self.fresh.for_type(inst.ret_ty, tag="extcall")
             return
 
         self._called_functions.add(inst.callee)
@@ -2283,7 +2301,23 @@ class ModuleVerifier:
             elif isinstance(inst, CallInst):
                 cur_calls.append(inst)
                 if inst.dest is not None:
-                    cur_env.values[inst.dest] = self.fresh.for_type(inst.ret_ty, tag="lcall")
+                    if not inst.args and inst.callee.startswith(
+                        (
+                            "llvm.nvvm.read.ptx.sreg.",
+                            "llvm.amdgcn.workitem.id.",
+                            "llvm.amdgcn.workgroup.id.",
+                        )
+                    ):
+                        sreg_key = f"__gpu_sreg__:{inst.callee}"
+                        cached = cur_env.values.get(sreg_key)
+                        if cached is None:
+                            short = inst.callee.rsplit(".sreg.", 1)[-1].rsplit(".amdgcn.", 1)[-1]
+                            cached = self.fresh.for_type(inst.ret_ty, tag=short.replace(".", "_"))
+                            cur_env.values[sreg_key] = cached
+                            cur_env.named_inputs[short] = cached
+                        cur_env.values[inst.dest] = cached
+                    else:
+                        cur_env.values[inst.dest] = self.fresh.for_type(inst.ret_ty, tag="lcall")
             else:
                 _eval_pure_inst(inst, cur_env, self.fresh)
 

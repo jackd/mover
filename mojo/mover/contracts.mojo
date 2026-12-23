@@ -20,6 +20,20 @@ from std.sys.intrinsics import assume
 comptime _MOVER_MODE = get_defined_string["MOVER_MODE", "off"]()
 
 
+def _ptx_safe_axiom_symbol(prefix: String, reason: String) -> String:
+    """Encode `reason` as lowercase hex so external_call symbols are valid in PTX/NVPTX."""
+    comptime HEX = "0123456789abcdef"
+    var out = prefix
+    var bytes = reason.as_bytes()
+    for i in range(len(bytes)):
+        var b = Int(bytes[i])
+        var hi = (b >> 4) & 0xF
+        var lo = b & 0xF
+        out += String(HEX[byte = hi : hi + 1])
+        out += String(HEX[byte = lo : lo + 1])
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Internal MLIR LLVM operand-bundle helpers (zero ptrtoint overhead!)
 # ---------------------------------------------------------------------------
@@ -141,7 +155,8 @@ def invariant(cond: Bool):
 def axiom[reason: StringLiteral](cond: Bool):
     """Declare an explicit, audited trust-boundary assumption (unproved)."""
     comptime if _MOVER_MODE == "verify":
-        external_call["__mover_axiom::" + reason, NoneType](cond)
+        comptime sym = _ptx_safe_axiom_symbol("__mover_axiom_hex_", String(reason))
+        external_call[sym, NoneType](cond)
     elif _MOVER_MODE == "assume":
         assume(cond)
     elif _MOVER_MODE == "debug_assert":
@@ -202,9 +217,10 @@ def axiom_aligned[
         align > 0 and (align & (align - 1)) == 0
     ), "alignment must be a positive power of two"
     comptime if _MOVER_MODE == "verify":
-        external_call["__mover_axiom_aligned::" + reason, NoneType](
-            p, Int64(align)
+        comptime sym = _ptx_safe_axiom_symbol(
+            "__mover_axiom_aligned_hex_", String(reason)
         )
+        external_call[sym, NoneType](p, Int64(align))
     elif _MOVER_MODE == "assume":
         _emit_llvm_assume_align[align](p)
     elif _MOVER_MODE == "debug_assert":
@@ -255,7 +271,10 @@ def axiom_nonnull[
 ](p: Pointer[T, origin]):
     """Audited trust-boundary axiom: pointer `p` is non-null."""
     comptime if _MOVER_MODE == "verify":
-        external_call["__mover_axiom_nonnull::" + reason, NoneType](p)
+        comptime sym = _ptx_safe_axiom_symbol(
+            "__mover_axiom_nonnull_hex_", String(reason)
+        )
+        external_call[sym, NoneType](p)
     elif _MOVER_MODE == "assume":
         _emit_llvm_assume_nonnull(p)
     elif _MOVER_MODE == "debug_assert":
@@ -310,7 +329,10 @@ def axiom_disjoint[
 ](p1: Pointer[T1, o1], p2: Pointer[T2, o2]):
     """Audited trust-boundary axiom: `p1` and `p2` point to separate storage."""
     comptime if _MOVER_MODE == "verify":
-        external_call["__mover_axiom_disjoint::" + reason, NoneType](p1, p2)
+        comptime sym = _ptx_safe_axiom_symbol(
+            "__mover_axiom_disjoint_hex_", String(reason)
+        )
+        external_call[sym, NoneType](p1, p2)
     elif _MOVER_MODE == "assume":
         _emit_llvm_assume_separate(p1, p2)
     elif _MOVER_MODE == "debug_assert":

@@ -98,6 +98,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fail verification if any compiler-hint hazard warning is emitted.",
     )
+    p_verify.add_argument(
+        "--target-accelerator",
+        default=None,
+        help="Target GPU/accelerator architecture (e.g. sm_80, sm_89, sm_90, gfx942).",
+    )
     p_verify.add_argument("--json", dest="as_json", action="store_true")
 
     p_build = sub.add_parser(
@@ -125,6 +130,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Refuse to build if any compiler-hint hazard warning is emitted.",
     )
+    p_build.add_argument(
+        "--target-accelerator",
+        default=None,
+        help="Target GPU/accelerator architecture (e.g. sm_80, sm_89, sm_90, gfx942).",
+    )
     p_build.add_argument("--json", dest="as_json", action="store_true")
 
     p_diff = sub.add_parser(
@@ -150,6 +160,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fail diff if any compiler-hint hazard warning is emitted.",
     )
+    p_diff.add_argument(
+        "--target-accelerator",
+        default=None,
+        help="Target GPU/accelerator architecture (e.g. sm_80, sm_89, sm_90, gfx942).",
+    )
     p_diff.add_argument("--json", dest="as_json", action="store_true")
 
     return parser
@@ -166,6 +181,7 @@ def main(argv: list[str] | None = None) -> int:
                 include_dirs=args.includes,
                 timeout_ms=args.timeout_ms,
                 desugar_comments=args.comments,
+                target_accelerator=args.target_accelerator,
             )
         elif args.command == "diff":
             diff_report: CodegenDiffReport = diff_verified(
@@ -174,6 +190,7 @@ def main(argv: list[str] | None = None) -> int:
                 include_dirs=args.includes,
                 timeout_ms=args.timeout_ms,
                 desugar_comments=args.comments,
+                target_accelerator=args.target_accelerator,
             )
             passed = diff_report.verification.passes_policy(
                 forbid_axioms=args.forbid_axioms,
@@ -218,6 +235,7 @@ def main(argv: list[str] | None = None) -> int:
                 desugar_comments=args.comments,
                 forbid_axioms=args.forbid_axioms,
                 deny_warnings=args.deny_warnings,
+                target_accelerator=args.target_accelerator,
             )
     except (FileNotFoundError, MojoCompileError) as exc:
         print(f"mover error: {exc}", file=sys.stderr)

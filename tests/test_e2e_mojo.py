@@ -82,14 +82,17 @@ def test_phase0_kernels_verify_and_emit_optimized_asm(tmp_path: Path) -> None:
     assert out_asm.exists()
 
     asm_text = out_asm.read_text(encoding="utf-8")
-    # Extract kernel_runtime_pow2_div function body from emitted assembly and confirm no `sdiv`!
-    marker = "kernel_runtime_pow2_div"
+    # Extract kernel_runtime_pow2_div function body from emitted assembly and confirm no div!
+    marker = "valid_phase0_kernels::kernel_runtime_pow2_div"
     assert marker in asm_text
-    start = asm_text.index(f'"_valid_phase0_kernels::{marker}')
-    end = asm_text.index("\tret", start) + 4
-    pow2_asm = asm_text[start:end]
+    # Locate the actual label definition line (Mach-O prefixes `_`, ELF does not).
+    label_idx = asm_text.index(f"{marker}(")
+    label_line_end = asm_text.index(":\n", label_idx)
+    end = asm_text.index("\tret", label_line_end) + 4
+    pow2_asm = asm_text[label_line_end:end]
     assert "sdiv" not in pow2_asm
-    assert "lsr" in pow2_asm
+    assert "idiv" not in pow2_asm
+    assert any(insn in pow2_asm for insn in ("lsr", "shrq", "shrxq"))
 
     # Also verify verified executable builds and runs cleanly!
     out_exe = tmp_path / "phase0_verified"
@@ -200,7 +203,7 @@ def test_comment_desugaring_compiles_stock_and_verifies_end_to_end(tmp_path: Pat
     assert report.axioms[0].loc is not None
     assert report.axioms[0].loc.file == str(valid_src.resolve())
 
-    # 3) `mover build --comments --emit asm` eliminates floor-div adjustment (`lsr`)!
+    # 3) `mover build --comments --emit asm` eliminates floor-div adjustment (shift only)!
     asm_out = tmp_path / "comment_verified.s"
     b_rep = build_verified(
         valid_src, asm_out, emit="asm", opt_level=3, cache_dir=tmp_path, desugar_comments=True
@@ -209,7 +212,8 @@ def test_comment_desugaring_compiles_stock_and_verifies_end_to_end(tmp_path: Pat
     asm_text = asm_out.read_text(encoding="utf-8")
     start = asm_text.index("div4_commented")
     end = asm_text.index("\tret", start) + 4
-    assert "lsr" in asm_text[start:end]
+    div4_asm = asm_text[start:end]
+    assert any(insn in div4_asm for insn in ("lsr", "shrq"))
 
     # 4) Buggy commented file fails with exact original filename and line!
     bug_src = FIXTURES / "comment_contracts_bug.mojo"
