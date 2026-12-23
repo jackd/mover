@@ -1,0 +1,46 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# Mojo / Pixi / Magic / MAX
+.pixi/
+.magic/
+*.mojopkg
+*.o
+*.so
+*.dylib
+*.a
+
+# Generated IR / Assembly / Verifier caches (keep checked-in fixtures in tests/ or benchmarks/)
+.mover-cache/
+out/
+tmp/
+*.tmp
+
+# Bazel (if building external forks or compiler passes)
+bazel-*
+
+# Local external checkouts (e.g. modular/MAX fork if kept locally inside workspace)
+external/

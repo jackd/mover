@@ -1,0 +1,30 @@
+# prek configuration (https://prek.j178.dev/)
+# Install hooks locally with: prek install
+# Run across all files with:  prek run --all-files
+#
+# Note: `ty` (Python type checking) is intentionally NOT in prek; it runs as a
+# separate quality gate (`uv run ty check`). See docs/WORKFLOW.md.
+
+[[repos]]
+repo = "builtin"
+hooks = [
+  { id = "trailing-whitespace" },
+  { id = "end-of-file-fixer" },
+  { id = "mixed-line-ending", args = ["--fix=lf"] },
+  { id = "fix-byte-order-marker" },
+  { id = "check-json" },
+  { id = "check-yaml" },
+  { id = "check-toml" },
+  { id = "check-added-large-files" },
+  { id = "check-case-conflict" },
+  { id = "check-symlinks" },
+]
+
+# Python hooks (only triggered when .py / .pyi files are present and matched).
+# Uses the project's `uv` environment so ruff version stays pinned in uv.lock.
+[[repos]]
+repo = "local"
+hooks = [
+  { id = "ruff-check", name = "ruff check", language = "system", entry = "uv run ruff check --fix", types_or = ["python", "pyi"] },
+  { id = "ruff-format", name = "ruff format", language = "system", entry = "uv run ruff format", types_or = ["python", "pyi"] },
+]

@@ -1,0 +1,33 @@
+# Architectural Decision Records (ADRs)
+
+We record non-trivial architectural and workflow decisions here so future agents and human contributors understand *why* things are built the way they are—without having to rediscover past trade-offs.
+
+## Index
+
+| ID | Title | Status | Date |
+| :--- | :--- | :--- | :--- |
+| [ADR-0001](ADR-0001-repo-and-agent-conventions.md) | Repository Layout, Progressive Disclosure, and Agent Conventions | Accepted | 2026-12-23 |
+
+## Template (for new ADRs)
+
+Create `docs/decisions/ADR-XXXX-short-kebab-title.md` with:
+
+```markdown
+# ADR-XXXX: <Title>
+
+- **Status:** Proposed | Accepted | Superseded by ADR-YYYY
+- **Date:** YYYY-MM-DD
+
+## Context
+What problem or decision are we facing, and what constraints apply?
+
+## Options Considered
+1. Option A — pros / cons
+2. Option B — pros / cons
+
+## Decision
+What we chose and why.
+
+## Consequences
+What becomes easier, harder, or needs follow-up.
+```
