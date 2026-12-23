@@ -49,6 +49,10 @@ class DivergenceWarning:
     loc: SourceLoc | None
     kind: str
     reason: str
+    code: str = "DIVERGENT_ASSUME"
+
+
+VerificationWarning = DivergenceWarning
 
 
 def _op_is_divergent(op: Operand | None, div_vars: set[str]) -> bool:

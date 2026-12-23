@@ -746,6 +746,9 @@ def _parse_instruction(
         env_types[dest] = res_ty
         return UnknownInst(dest=dest, ty=res_ty, raw=cleaned, loc=loc), None
 
+    if rhs.startswith(("store ", "fence ", "atomicrmw ", "cmpxchg ")):
+        return UnknownInst(dest=None, ty=VOID_TYPE, raw=cleaned, loc=loc), None
+
     return None, None
 
 

@@ -158,6 +158,7 @@ def _remap_report_locs(
                 loc=remap(w.loc),
                 kind=w.kind,
                 reason=w.reason,
+                code=w.code,
             )
             for w in report.warnings
         ],
@@ -207,8 +208,10 @@ def build_verified(
     mojo_bin: Path | None = None,
     timeout_ms: int = 5000,
     desugar_comments: bool = False,
+    forbid_axioms: bool = False,
+    deny_warnings: bool = False,
 ) -> VerificationReport:
-    """Verify `source`, and ONLY if all obligations pass, compile with `-D MOVER_MODE=assume`."""
+    """Verify `source`, and if obligations pass policy, compile with `MOVER_MODE=assume`."""
     compile_src, desugar_res = _prepare_source(
         source, desugar_comments=desugar_comments, cache_dir=cache_dir
     )
@@ -220,7 +223,7 @@ def build_verified(
         timeout_ms=timeout_ms,
         desugar_comments=desugar_comments,
     )
-    if not report.ok:
+    if not report.passes_policy(forbid_axioms=forbid_axioms, deny_warnings=deny_warnings):
         return report
 
     src_abs = compile_src.resolve()

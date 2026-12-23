@@ -23,6 +23,7 @@ import z3
 
 from mover.diagnostics import extract_mojo_param_names, read_source_snippet
 from mover.divergence import DivergenceWarning, analyze_divergent_assumes
+from mover.lints import analyze_pure_fn_assumes
 from mover.smt_hybrid import try_prove_bv_via_guarded_int
 from mover.vir import (
     BasicBlock,
@@ -111,9 +112,33 @@ class VerificationReport:
     def unknown_count(self) -> int:
         return sum(1 for ob in self.obligations if ob.status == "UNKNOWN")
 
-    def format_text(self) -> str:
+    def policy_violations(
+        self, *, forbid_axioms: bool = False, deny_warnings: bool = False
+    ) -> list[str]:
+        violations: list[str] = []
+        if forbid_axioms:
+            if self.axioms:
+                violations.append(f"--forbid-axioms: {len(self.axioms)} trusted axiom(s) present")
+            if self.entrypoint_preconditions:
+                violations.append(
+                    f"--forbid-axioms: {len(self.entrypoint_preconditions)} unverified "
+                    "entrypoint precondition(s) present"
+                )
+        if deny_warnings and self.warnings:
+            violations.append(
+                f"--deny-warnings: {len(self.warnings)} compiler-hint warning(s) emitted"
+            )
+        return violations
+
+    def passes_policy(self, *, forbid_axioms: bool = False, deny_warnings: bool = False) -> bool:
+        return self.ok and not self.policy_violations(
+            forbid_axioms=forbid_axioms, deny_warnings=deny_warnings
+        )
+
+    def format_text(self, *, forbid_axioms: bool = False, deny_warnings: bool = False) -> str:
         lines: list[str] = []
-        status_banner = "PASSED" if self.ok else "FAILED"
+        passed = self.passes_policy(forbid_axioms=forbid_axioms, deny_warnings=deny_warnings)
+        status_banner = "PASSED" if passed else "FAILED"
         lines.append(f"mover verify [{status_banner}] — {self.source_file}")
         lines.append(
             f"Functions checked: {len(self.functions_checked)} | "
@@ -140,10 +165,10 @@ class VerificationReport:
 
         if self.warnings:
             lines.append("")
-            lines.append("GPU Uniformity / Divergence Warnings:")
+            lines.append("Compiler-Hint Hazard Warnings:")
             for w in self.warnings:
                 loc_str = w.loc.format() if w.loc else "<unknown>"
-                lines.append(f"  [WARN: DIVERGENT_ASSUME] {w.function} ({loc_str}): {w.reason}")
+                lines.append(f"  [WARN: {w.code}] {w.function} ({loc_str}): {w.reason}")
 
         lines.append("")
         lines.append("Trust Boundary & Axiom Audit:")
@@ -159,6 +184,15 @@ class VerificationReport:
                     f"  [ENTRYPOINT] {ep.function} ({loc_str}): "
                     f"{ep.requires_count} requires clause(s) with no verified internal caller"
                 )
+
+        violations = self.policy_violations(
+            forbid_axioms=forbid_axioms, deny_warnings=deny_warnings
+        )
+        if violations:
+            lines.append("")
+            lines.append("Strict Policy Violations:")
+            for v in violations:
+                lines.append(f"  [POLICY] {v}")
         return "\n".join(lines)
 
 
@@ -765,6 +799,7 @@ class ModuleVerifier:
             self.report.functions_checked.append(fn.display_name)
             self._verify_function(fn)
             self.report.warnings.extend(analyze_divergent_assumes(fn))
+            self.report.warnings.extend(analyze_pure_fn_assumes(fn))
 
         # Pass 3: Flag any function with `requires` that had zero verified internal callers.
         for fn in user_fns:

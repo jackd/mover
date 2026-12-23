@@ -13,10 +13,16 @@ from mover.pipeline import MojoCompileError, build_verified, verify_file
 from mover.prover import VerificationReport
 
 
-def _report_to_dict(report: VerificationReport) -> dict[str, Any]:
+def _report_to_dict(
+    report: VerificationReport,
+    *,
+    forbid_axioms: bool = False,
+    deny_warnings: bool = False,
+) -> dict[str, Any]:
+    violations = report.policy_violations(forbid_axioms=forbid_axioms, deny_warnings=deny_warnings)
     return {
         "source_file": report.source_file,
-        "ok": report.ok,
+        "ok": report.passes_policy(forbid_axioms=forbid_axioms, deny_warnings=deny_warnings),
         "functions_checked": report.functions_checked,
         "summary": {
             "proven": report.proven_count,
@@ -52,6 +58,7 @@ def _report_to_dict(report: VerificationReport) -> dict[str, Any]:
         ],
         "warnings": [
             {
+                "code": w.code,
                 "function": w.function,
                 "location": w.loc.format() if w.loc else None,
                 "kind": w.kind,
@@ -59,6 +66,7 @@ def _report_to_dict(report: VerificationReport) -> dict[str, Any]:
             }
             for w in report.warnings
         ],
+        "policy_violations": violations,
     }
 
 
@@ -80,6 +88,16 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Desugar `# @requires` / `# @ensures` / `# @axiom` comment contracts first.",
     )
+    p_verify.add_argument(
+        "--forbid-axioms",
+        action="store_true",
+        help="Fail verification if any trusted axiom or uncalled entrypoint precondition exists.",
+    )
+    p_verify.add_argument(
+        "--deny-warnings",
+        action="store_true",
+        help="Fail verification if any compiler-hint hazard warning is emitted.",
+    )
     p_verify.add_argument("--json", dest="as_json", action="store_true")
 
     p_build = sub.add_parser(
@@ -97,6 +115,16 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Desugar `# @requires` / `# @ensures` / `# @axiom` comment contracts first.",
     )
+    p_build.add_argument(
+        "--forbid-axioms",
+        action="store_true",
+        help="Refuse to build if any trusted axiom or uncalled entrypoint precondition exists.",
+    )
+    p_build.add_argument(
+        "--deny-warnings",
+        action="store_true",
+        help="Refuse to build if any compiler-hint hazard warning is emitted.",
+    )
     p_build.add_argument("--json", dest="as_json", action="store_true")
 
     p_diff = sub.add_parser(
@@ -111,6 +139,16 @@ def _build_parser() -> argparse.ArgumentParser:
         "--comments",
         action="store_true",
         help="Desugar `# @requires` / `# @ensures` / `# @axiom` comment contracts first.",
+    )
+    p_diff.add_argument(
+        "--forbid-axioms",
+        action="store_true",
+        help="Fail diff if any trusted axiom or uncalled entrypoint precondition exists.",
+    )
+    p_diff.add_argument(
+        "--deny-warnings",
+        action="store_true",
+        help="Fail diff if any compiler-hint hazard warning is emitted.",
     )
     p_diff.add_argument("--json", dest="as_json", action="store_true")
 
@@ -137,8 +175,16 @@ def main(argv: list[str] | None = None) -> int:
                 timeout_ms=args.timeout_ms,
                 desugar_comments=args.comments,
             )
+            passed = diff_report.verification.passes_policy(
+                forbid_axioms=args.forbid_axioms,
+                deny_warnings=args.deny_warnings,
+            )
             if args.as_json:
-                payload = _report_to_dict(diff_report.verification)
+                payload = _report_to_dict(
+                    diff_report.verification,
+                    forbid_axioms=args.forbid_axioms,
+                    deny_warnings=args.deny_warnings,
+                )
                 payload["codegen_diff"] = [
                     {
                         "function": r.display_name,
@@ -155,7 +201,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(payload, indent=2))
             else:
                 print(diff_report.format_markdown())
-            return 0 if diff_report.verification.ok else 1
+                for v in diff_report.verification.policy_violations(
+                    forbid_axioms=args.forbid_axioms,
+                    deny_warnings=args.deny_warnings,
+                ):
+                    print(f"  [POLICY] {v}")
+            return 0 if passed else 1
         else:
             report = build_verified(
                 args.source,
@@ -165,21 +216,44 @@ def main(argv: list[str] | None = None) -> int:
                 include_dirs=args.includes,
                 timeout_ms=args.timeout_ms,
                 desugar_comments=args.comments,
+                forbid_axioms=args.forbid_axioms,
+                deny_warnings=args.deny_warnings,
             )
     except (FileNotFoundError, MojoCompileError) as exc:
         print(f"mover error: {exc}", file=sys.stderr)
         return 2
 
+    passed = report.passes_policy(
+        forbid_axioms=args.forbid_axioms,
+        deny_warnings=args.deny_warnings,
+    )
     if args.as_json:
-        print(json.dumps(_report_to_dict(report), indent=2))
+        print(
+            json.dumps(
+                _report_to_dict(
+                    report,
+                    forbid_axioms=args.forbid_axioms,
+                    deny_warnings=args.deny_warnings,
+                ),
+                indent=2,
+            )
+        )
     else:
-        print(report.format_text())
-        if args.command == "build" and report.ok:
+        print(
+            report.format_text(
+                forbid_axioms=args.forbid_axioms,
+                deny_warnings=args.deny_warnings,
+            )
+        )
+        if args.command == "build" and passed:
             print(f"\nVerified build succeeded -> {args.output}")
-        elif args.command == "build" and not report.ok:
-            print("\nBuild aborted: refusing to emit unverified compiler hints.", file=sys.stderr)
+        elif args.command == "build" and not passed:
+            print(
+                "\nBuild aborted: refusing to emit compiler hints due to policy/proof failure.",
+                file=sys.stderr,
+            )
 
-    return 0 if report.ok else 1
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
