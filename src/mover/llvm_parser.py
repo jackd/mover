@@ -27,6 +27,7 @@ from mover.vir import (
     CastInst,
     CondBrTerm,
     ContractInst,
+    DivergentMarkInst,
     ExtractValueInst,
     GepInst,
     ICmpInst,
@@ -595,6 +596,8 @@ def _parse_instruction(
             args = _parse_call_args(m_callee.group(2))
 
             # 1) Mover contract markers
+            if callee == "__mover_divergent" and len(args) == 1:
+                return DivergentMarkInst(val=args[0], loc=loc), None
             if callee == "__mover_requires" and len(args) == 1:
                 return ContractInst(kind="requires", cond=args[0], loc=loc), None
             if callee == "__mover_ensures" and len(args) == 1:

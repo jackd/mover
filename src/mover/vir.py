@@ -174,6 +174,14 @@ class PtrContractInst:
 
 
 @dataclass(frozen=True)
+class DivergentMarkInst:
+    """Marks an SSA value as thread-divergent across a GPU warp/wavefront."""
+
+    val: Operand
+    loc: SourceLoc | None = None
+
+
+@dataclass(frozen=True)
 class ContractInst:
     """A `mover` contract marker call."""
 
@@ -214,6 +222,7 @@ Instruction = (
     | InsertValueInst
     | GepInst
     | IntrinsicInst
+    | DivergentMarkInst
     | ContractInst
     | PtrContractInst
     | CallInst

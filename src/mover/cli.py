@@ -49,6 +49,15 @@ def _report_to_dict(report: VerificationReport) -> dict[str, Any]:
             }
             for ep in report.entrypoint_preconditions
         ],
+        "warnings": [
+            {
+                "function": w.function,
+                "location": w.loc.format() if w.loc else None,
+                "kind": w.kind,
+                "reason": w.reason,
+            }
+            for w in report.warnings
+        ],
     }
 
 

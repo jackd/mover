@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from mover.desugar import DesugarResult, desugar_mojo_source
+from mover.divergence import DivergenceWarning
 from mover.llvm_parser import parse_llvm_ir
 from mover.prover import (
     AxiomRecord,
@@ -150,6 +151,15 @@ def _remap_report_locs(
                 requires_count=ep.requires_count,
             )
             for ep in report.entrypoint_preconditions
+        ],
+        warnings=[
+            DivergenceWarning(
+                function=w.function,
+                loc=remap(w.loc),
+                kind=w.kind,
+                reason=w.reason,
+            )
+            for w in report.warnings
         ],
     )
 

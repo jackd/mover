@@ -22,6 +22,7 @@ from typing import Literal, cast
 import z3
 
 from mover.diagnostics import extract_mojo_param_names, read_source_snippet
+from mover.divergence import DivergenceWarning, analyze_divergent_assumes
 from mover.smt_hybrid import try_prove_bv_via_guarded_int
 from mover.vir import (
     BasicBlock,
@@ -92,6 +93,7 @@ class VerificationReport:
     obligations: list[ObligationResult] = field(default_factory=list)
     axioms: list[AxiomRecord] = field(default_factory=list)
     entrypoint_preconditions: list[EntrypointPrecondition] = field(default_factory=list)
+    warnings: list[DivergenceWarning] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -135,6 +137,13 @@ class VerificationReport:
                 if ob.counterexample:
                     ce = ", ".join(f"{k}={v}" for k, v in sorted(ob.counterexample.items()))
                     lines.append(f"           counterexample: {ce}")
+
+        if self.warnings:
+            lines.append("")
+            lines.append("GPU Uniformity / Divergence Warnings:")
+            for w in self.warnings:
+                loc_str = w.loc.format() if w.loc else "<unknown>"
+                lines.append(f"  [WARN: DIVERGENT_ASSUME] {w.function} ({loc_str}): {w.reason}")
 
         lines.append("")
         lines.append("Trust Boundary & Axiom Audit:")
@@ -750,10 +759,12 @@ class ModuleVerifier:
         for fn in user_fns:
             self._summaries[fn.name] = self._build_summary(fn)
 
-        # Pass 2: Verify each user function (including interprocedural call-site checks).
+        # Pass 2: Verify each user function (including interprocedural call-site checks
+        # and static GPU warp-divergence assume warnings).
         for fn in user_fns:
             self.report.functions_checked.append(fn.display_name)
             self._verify_function(fn)
+            self.report.warnings.extend(analyze_divergent_assumes(fn))
 
         # Pass 3: Flag any function with `requires` that had zero verified internal callers.
         for fn in user_fns:
