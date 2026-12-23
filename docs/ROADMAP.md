@@ -98,17 +98,17 @@
 
 ---
 
-## Phase 3: MAX Kernel Fork & Real-World Evaluation
+## Phase 3: MAX Kernel Fork & Real-World Evaluation *(Complete)*
 
 **Goal:** Demonstrate practical effectiveness on real upstream MAX neural-network kernels with minimal, clean diffs.
 
-### Deliverables
-1. **Candidate kernel audit:** Identify 2–4 real MAX kernels in `/max/kernels` handling dynamic `TileTensor` shapes/strides where runtime guards, tail branches, or conservative memory ops cost performance.
-2. **Minimal-diff MAX fork:** Annotate kernels using either pure-Mojo `mover` markers or `--comments` structured comments (zero `BUILD.bazel` edits!).
-3. **Verification + Axiom Audit + End-to-End Benchmark Report:**
-   - Prove internal kernel contracts automatically.
-   - Publish the complete Rattle-style Axiom Audit Report (every assumption the MAX runtime/graph compiler must guarantee at kernel entry).
-   - Benchmark verified MAX kernels vs. upstream MAX across realistic dynamic shapes and report honest wins and remaining limitations.
+### Completed Deliverables ([Research Note 07](research/07-phase3-max-kernel-evaluation.md))
+1. **Candidate kernel audit (`modular/modular @ 342bd6a4`):** Audited 4 real upstream MAX kernel files (`nn/normalization.mojo`, `nn/softmax.mojo`, `nn/rope.mojo`, `nn/gather_scatter.mojo`) handling dynamic `TileTensor` shapes/strides, identifying hardcoded `alignment=1` loads, runtime `aligned_loads` branches, scalar tail loops, and per-token/per-thread bounds checks.
+2. **Minimal-diff zero-dependency MAX kernel suite ([benchmarks/max_kernels/](../benchmarks/max_kernels/)):** Annotated 5 real MAX kernels (`max_rms_norm_cpu`, `max_softmax_step3_cpu`, `max_rope_apply_cpu`, `max_gather_checked_cpu`, `max_rms_norm_gpu_block`) using only `# @...` comments (`--comments`, zero `BUILD.bazel` or runtime edits, zero `mojo build` warnings).
+3. **Verification + Axiom Audit + End-to-End Benchmark Report ([tests/test_max_kernels.py](../tests/test_max_kernels.py), [Research Note 07](research/07-phase3-max-kernel-evaluation.md)):**
+   - Proved **36/36** CPU obligations automatically (`0` warnings) and published the complete Rattle-style Axiom Audit (1 domain gather axiom, 14 host-allocator axioms, 1 GPU hardware axiom, 6 GPU entrypoint contracts).
+   - Measured `-48.6%` to `-65.8%` CPU x86_64 instruction drops + `19` automatic `align 1 -> align 16` upgrades; on GPU `sm_80` (`max_rms_norm_gpu_block`), Phase 2A turned **64** 1-byte global transactions (`ld/st.global.b8`) into **`9` `ld.global.v4.f32` + `3` `st.global.v4.f32`**, eliminated both 64-bit integer divisions (`2 -> 0`), and folded both inner-loop bounds checks (`branches_folded=2`).
+   - Reported honest interleaved x86_64 timings and isolated **LLVM Pitfall 4** (`LoopIdiomRecognize` emitting `callq memcpy@PLT` on `max_gather_checked_cpu`, `0.85x`) alongside actionable upstream Mojo/MAX recommendations.
 
-### Exit Criteria
-- Reproducible end-to-end benchmark report on real MAX kernels with clear, actionable findings for upstream Mojo/MAX adoption.
+### Exit Criteria *(Met)*
+- [x] Reproducible end-to-end evaluation & benchmark report on 5 real upstream MAX kernels ([Research Note 07](research/07-phase3-max-kernel-evaluation.md)) with automated tests (`tests/test_max_kernels.py`) and concrete, actionable findings for upstream Mojo/MAX adoption.

@@ -1602,6 +1602,10 @@ class ModuleVerifier:
     def _relevant_blocks(self, fn: VIRFunction) -> set[str]:
         """Return CFG blocks that can reach at least one contract, checked call, or lowered fact."""
         _, preds = _compute_dominators(fn)
+        collect_body = self.collect_facts and fn.display_name not in (
+            "main",
+            "__mojo_main_prototype",
+        )
         has_any_contract = any(
             isinstance(inst, (ContractInst, PtrContractInst))
             for blk in fn.blocks
@@ -1619,14 +1623,14 @@ class ModuleVerifier:
                         seeds.add(blk.label)
                         break
                 if (
-                    self.collect_facts
+                    collect_body
                     and has_any_contract
                     and isinstance(inst, UnknownInst)
                     and _parse_load_store_ptr(inst.raw) is not None
                 ):
                     seeds.add(blk.label)
                     break
-            if self.collect_facts and has_any_contract and isinstance(blk.terminator, CondBrTerm):
+            if collect_body and has_any_contract and isinstance(blk.terminator, CondBrTerm):
                 seeds.add(blk.label)
         relevant = set(seeds)
         worklist = list(seeds)
@@ -1641,6 +1645,10 @@ class ModuleVerifier:
     def _verify_function(self, fn: VIRFunction) -> None:
         if not fn.blocks:
             return
+        collect_body = self.collect_facts and fn.display_name not in (
+            "main",
+            "__mojo_main_prototype",
+        )
         self._fn_facts_truncated = False
         self._fn_align_states = {}
         self._fn_branch_states = {}
@@ -1652,9 +1660,9 @@ class ModuleVerifier:
             and inst.kind.endswith("_aligned")
             and inst.align > 0
         ]
-        self._fn_has_align_contracts = bool(align_contracts)
+        self._fn_has_align_contracts = collect_body and bool(align_contracts)
         self._fn_max_contract_align = max(align_contracts) if align_contracts else 16
-        self._fn_has_any_contracts = any(
+        self._fn_has_any_contracts = collect_body and any(
             isinstance(inst, (ContractInst, PtrContractInst))
             for blk in fn.blocks
             for inst in blk.instructions
@@ -1668,6 +1676,7 @@ class ModuleVerifier:
         if relevant:
             bmap = fn.block_map()
             loops = _find_natural_loops(fn)
+            fn_ipdom = _compute_ipdom(fn)
             env, _ = self._make_initial_env(fn, tag_prefix="arg")
             path_counter = [0]
             self._exec_block(
@@ -1675,6 +1684,7 @@ class ModuleVerifier:
                 bmap=bmap,
                 loops=loops,
                 relevant=relevant,
+                fn_ipdom=fn_ipdom,
                 block_label=fn.blocks[0].label,
                 prev_label=None,
                 env=env,
@@ -1817,6 +1827,50 @@ class ModuleVerifier:
             if disjuncts:
                 pc.append(cast(z3.BoolRef, z3.Or(*disjuncts)))
 
+    def _can_collapse_fn_diamond(
+        self,
+        bmap: dict[str, BasicBlock],
+        loops: dict[str, _NaturalLoop],
+        branch_blk: str,
+        join_blk: str,
+    ) -> bool:
+        """Return True iff every block strictly between `branch_blk` and `join_blk`
+        is an acyclic, obligation-free boilerplate diamond (e.g. inlined stdlib
+        `List.__init__` / allocator checks) with no user calls, no loops, and no
+        `phi` nodes at `join_blk`.
+        """
+        blk = bmap[branch_blk]
+        visited: set[str] = set()
+        has_any_call = False
+        stack = [s for s in _cfg_succs(blk) if s != join_blk]
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            if cur in loops or cur not in bmap:
+                return False
+            visited.add(cur)
+            cblk = bmap[cur]
+            for inst in cblk.instructions:
+                if isinstance(inst, (ContractInst, PtrContractInst)):
+                    return False
+                if isinstance(inst, CallInst):
+                    has_any_call = True
+                    if inst.callee in self._summaries:
+                        return False
+            succs = _cfg_succs(cblk)
+            if not succs:
+                return False
+            for s in succs:
+                if s != join_blk:
+                    stack.append(s)
+        if self._fn_has_any_contracts and not has_any_call and len(visited) <= 4:
+            return False
+        jblk = bmap.get(join_blk)
+        if jblk is None:
+            return False
+        return all(not isinstance(inst, PhiInst) for inst in jblk.instructions)
+
     def _exec_block(
         self,
         *,
@@ -1824,6 +1878,7 @@ class ModuleVerifier:
         bmap: dict[str, BasicBlock],
         loops: dict[str, _NaturalLoop],
         relevant: set[str],
+        fn_ipdom: dict[str, str],
         block_label: str,
         prev_label: str | None,
         env: _SymbolicEnv,
@@ -1841,6 +1896,7 @@ class ModuleVerifier:
                 bmap=bmap,
                 loops=loops,
                 relevant=relevant,
+                fn_ipdom=fn_ipdom,
                 loop=loops[block_label],
                 entry_pred=prev_label,
                 entry_env=env,
@@ -1955,6 +2011,7 @@ class ModuleVerifier:
                 bmap=bmap,
                 loops=loops,
                 relevant=relevant,
+                fn_ipdom=fn_ipdom,
                 block_label=term.target,
                 prev_label=block_label,
                 env=cur_env,
@@ -1966,12 +2023,33 @@ class ModuleVerifier:
         if isinstance(term, CondBrTerm):
             cond_b = _as_bool(_eval_operand(term.cond, cur_env, self.fresh))
             self._observe_branch(term, cond_b, cur_pc, loops, block_label)
+            join = fn_ipdom.get(block_label)
+            if (
+                join is not None
+                and join in relevant
+                and self._can_collapse_fn_diamond(bmap, loops, block_label, join)
+            ):
+                self._exec_block(
+                    fn=fn,
+                    bmap=bmap,
+                    loops=loops,
+                    relevant=relevant,
+                    fn_ipdom=fn_ipdom,
+                    block_label=join,
+                    prev_label=block_label,
+                    env=cur_env,
+                    pc=cur_pc,
+                    active_loops=active_loops,
+                    path_counter=path_counter,
+                )
+                return
             if term.true_target in relevant and self._is_sat([*cur_pc, cond_b]):
                 self._exec_block(
                     fn=fn,
                     bmap=bmap,
                     loops=loops,
                     relevant=relevant,
+                    fn_ipdom=fn_ipdom,
                     block_label=term.true_target,
                     prev_label=block_label,
                     env=cur_env,
@@ -1985,6 +2063,7 @@ class ModuleVerifier:
                     bmap=bmap,
                     loops=loops,
                     relevant=relevant,
+                    fn_ipdom=fn_ipdom,
                     block_label=term.false_target,
                     prev_label=block_label,
                     env=cur_env,
@@ -2004,6 +2083,7 @@ class ModuleVerifier:
         bmap: dict[str, BasicBlock],
         loops: dict[str, _NaturalLoop],
         relevant: set[str],
+        fn_ipdom: dict[str, str],
         loop: _NaturalLoop,
         entry_pred: str | None,
         entry_env: _SymbolicEnv,
@@ -2297,6 +2377,7 @@ class ModuleVerifier:
                     bmap=bmap,
                     loops=loops,
                     relevant=relevant,
+                    fn_ipdom=fn_ipdom,
                     loop=loops[inner_hdr],
                     entry_pred=inner_pred,
                     entry_env=inner_env,
@@ -2443,6 +2524,7 @@ class ModuleVerifier:
                     bmap=bmap,
                     loops=loops,
                     relevant=relevant,
+                    fn_ipdom=fn_ipdom,
                     block_label=exit_target,
                     prev_label=loop.header,
                     env=havoc_env,

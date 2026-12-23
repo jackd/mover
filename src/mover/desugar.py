@@ -29,7 +29,8 @@ _AXIOM_DISJOINT_ARG_RE = re.compile(r'^\s*\[\s*"([^"]*)"\s*\]\s*\((.+)\)\s*$')
 
 _MOVER_IMPORT_LINE = (
     "from mover import axiom, axiom_aligned, axiom_disjoint, ensures, ensuring, "
-    "invariant, prove, requires, requires_aligned, requires_disjoint"
+    "gpu_launch_bounds, invariant, prove, prove_aligned, requires, "
+    "requires_aligned, requires_disjoint"
 )
 
 
@@ -47,16 +48,20 @@ def _rewrite_directive(kind: str, rest: str) -> str | None:
     expr = rest.strip()
     if kind in ("requires", "ensures", "prove", "invariant"):
         return f"{kind}({expr})"
+    if kind == "gpu_launch_bounds":
+        if expr.startswith("(") and expr.endswith(")"):
+            return f"gpu_launch_bounds{expr}"
+        return f"gpu_launch_bounds({expr})"
     if kind == "axiom":
         m = _AXIOM_ARG_RE.match(expr)
         if m:
             reason, cond = m.group(1), m.group(2).strip()
             return f'axiom["{reason}"]({cond})'
         return None
-    if kind == "requires_aligned":
+    if kind in ("requires_aligned", "prove_aligned"):
         m = _ALIGN_ARG_RE.match(expr)
         if m:
-            return f"requires_aligned[{m.group(1)}]({m.group(2).strip()})"
+            return f"{kind}[{m.group(1)}]({m.group(2).strip()})"
         return None
     if kind == "axiom_aligned":
         m = _AXIOM_ALIGN_ARG_RE.match(expr)

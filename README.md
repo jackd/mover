@@ -34,6 +34,9 @@ uv run mover lower tests/fixtures/phase2_gpu_kernels.mojo -o tmp/gpu.ptx --emit 
 # Run the unified 6-kernel NN benchmark & verification report
 uv run python benchmarks/run_all.py
 
+# Phase 3: Run the real upstream MAX kernel evaluation (TileTensor CPU + GPU sm_80)
+uv run python benchmarks/max_kernels/run_max_eval.py
+
 # Or verify/build a zero-dependency structured-comment file (for MAX forks)
 uv run mover verify --comments tests/fixtures/comment_contracts_valid.mojo
 
@@ -56,4 +59,5 @@ uvx prek run --all-files
 - [docs/research/04-tile-kernels-lints-and-soundness.md](docs/research/04-tile-kernels-lints-and-soundness.md) — `TileView2D` SwiGLU, 4-loop MHA `QK^T`, compiler-hint lints, and differential soundness fuzzing
 - [docs/research/05-gpu-hint-benchmarks.md](docs/research/05-gpu-hint-benchmarks.md) — 13-kernel NVIDIA GPU benchmark study (Tesla T4 hardware timings + `sm_75`/`sm_80`/`sm_90a` SASS)
 - [docs/research/06-phase2-verified-ir-lowering.md](docs/research/06-phase2-verified-ir-lowering.md) — Phase 2A verified LLVM IR lowering (`mover lower`) & Phase 2B `modular/modular` C++ pass blueprint
+- [docs/research/07-phase3-max-kernel-evaluation.md](docs/research/07-phase3-max-kernel-evaluation.md) — Phase 3 evaluation on 5 real upstream MAX kernels (`TileTensor` CPU + GPU `sm_80`), Axiom Audit, and LLVM Pitfall 4
 - [docs/decisions/README.md](docs/decisions/README.md) — Architectural Decision Records (ADRs)

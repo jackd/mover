@@ -4,8 +4,13 @@
 
 ## Current State
 
-- **Active Phase:** **Phase 2A Complete** (Verified LLVM IR Lowering Pass solving all 3 empirically isolated compiler gaps on stock `mojo 1.3.0` + LLVM 20); ready for **Phase 2B** (upstream `modular/modular` C++ LLVM pass) or **Phase 3** (real MAX kernel fork evaluation).
-- **Overall Status:** All quality gates (`prek`, `ruff`, `ty`, `pytest` **54/54 passing**) are green on Linux x86_64.
+- **Active Phase:** **Phase 3 Complete** (Real Upstream MAX Kernel Evaluation on 5 kernels from `modular/modular @ 342bd6a4`, Research Note 07); ready for **Phase 2B** (upstream `modular/modular` C++ `ApplyMoverFactsPass` on a high-memory build host).
+- **Overall Status:** All quality gates (`prek`, `ruff`, `ty`, `pytest` **58/58 passing**) are green on Linux x86_64.
+  - **Phase 3 Real Upstream MAX Kernel Evaluation (`benchmarks/max_kernels/`, Research Note 07):**
+    - Evaluated **5 real upstream MAX kernels** (`max_rms_norm_cpu`, `max_softmax_step3_cpu`, `max_rope_apply_cpu`, `max_gather_checked_cpu`, `max_rms_norm_gpu_block`) using real `layout.TileTensor` & `max.gpu`, annotated with zero-dependency `--comments` (zero `BUILD.bazel` or runtime edits, zero `mojo build` warnings).
+    - **Verification & Axiom Audit:** `36/36` CPU obligations proven (`0` failed, `0` unknown, `0` warnings) + full Rattle-style Axiom Audit surfacing 1 domain axiom (gather token range), 14 host-allocator axioms, 1 GPU hardware axiom, and 6 GPU kernel entrypoint contracts.
+    - **Codegen impact:** CPU x86_64 AVX-512 instruction counts cut **-48.6% to -65.8%**, with Phase 2A `mover lower` automatically upgrading **19** hardcoded `alignment=1` `TileTensor` loads/stores to `align 16` and folding `2` branches. On GPU `sm_80` (`max_rms_norm_gpu_block`), Phase 2A turned **64** 1-byte global ops (`48` `ld.global.b8` + `16` `st.global.b8`) into **`9` `ld.global.v4.f32` + `3` `st.global.v4.f32`**, eliminated both 64-bit integer divisions (`2 -> 0`), and folded both inner-loop `if offset < num_cols` checks (`branches_folded=2`).
+    - **Honest CPU runtime finding (Pitfall 4):** Documented LLVM `LoopIdiomRecognize` turning `max_gather_checked_cpu`'s inline AVX-512 copy loop into `callq memcpy@PLT` under Phase 1 `separate_storage` (`0.85x`), contrasted with Phase 2A folding the negative-wrap + OOB bounds guard directly.
   - **Phase 2A Verified IR Lowering (`mover lower`, ADR-0006, Research Note 06):**
     - **Gap 1 solved (Pure `@no_inline` helpers):** Pure helpers get LLVM `range` signature attrs with zero `@llvm.assume` calls → preserves `memory(none)`, compiles `x // 4 -> lshr 2`, restores caller DCE (`0` dead calls) and caller LICM (`O(1)` hoisted multiply vs. `O(n)` loop under `MOVER_MODE=assume`).
     - **Gap 2 solved (Automatic NVPTX `align 16`):** Automatically upgrades `align 4 -> align 16` directly on Z3-proven `load`/`store` instructions → emits `ld.global.v4.b32`/`st.global.v4.b32` with **zero manual `prove_aligned[16]` annotations** (and automatically upgrades **22 vector loads/stores** across all 6 Transformer GPU kernels).
@@ -63,6 +68,12 @@
 - [x] Implement verified LLVM IR lowering pass (`src/mover/ir_lower.py`), LLVM 22→20 syntax shim, `opt-20 -passes=verify` gate, `lower_verified` pipeline (`src/mover/pipeline.py`), and `mover lower` CLI (`src/mover/cli.py`)
 - [x] Empirically verify all 3 compiler fixes on CPU x86_64 and NVPTX `sm_80` (plus all 13 GPU benchmark kernels), add `tests/test_ir_lower.py` and Research Note 06 (`docs/research/06-phase2-verified-ir-lowering.md`) with Phase 2B C++ pass mapping
 
+### Phase 3: Real Upstream MAX Kernel Evaluation (Complete)
+- [x] Audit 4 real upstream MAX kernel files (`modular/modular @ 342bd6a4`: `nn/normalization.mojo`, `nn/softmax.mojo`, `nn/rope.mojo`, `nn/gather_scatter.mojo`) handling dynamic `TileTensor` shapes/strides
+- [x] Build zero-dependency (`--comments`) verified MAX kernel suite (`benchmarks/max_kernels/max_cpu_kernels.mojo`, `max_gpu_rmsnorm.mojo`, `run_max_eval.py`) using real `layout.TileTensor` & `max.gpu`
+- [x] Add `# @gpu_launch_bounds` / `# @prove_aligned` comment desugaring (`src/mover/desugar.py`) and sound function-level `ipdom` boilerplate-diamond collapsing (`src/mover/prover.py`) for real stdlib `List`/`TileTensor` callers
+- [x] Publish full Rattle-style Axiom Audit, Phase 1 vs. Phase 2A CPU/GPU codegen tables, honest interleaved x86_64 timings, and LLVM Pitfall 4 (`LoopIdiomRecognize` `memcpy@PLT`) in Research Note 07 (`docs/research/07-phase3-max-kernel-evaluation.md`) + automated tests (`tests/test_max_kernels.py`)
+
 ## Resolved Alignment Decisions
 
 1. **Target hardware (2026-12-23):** Multi-target — local Apple Silicon CPU + remote NVIDIA GPU agents.
@@ -71,6 +82,14 @@
 4. **Phase 2 integration strategy (ADR-0006):** Build and empirically validate Phase 2A verified LLVM IR lowering on stock `mojo 1.3.0` + `llvm-20` first, then port the exact `ProvenModuleFacts` pass specification to `modular/modular` C++ (`Mojo/lib/Compiler/ObjectCompiler/LLVM/Transforms/`) in Phase 2B.
 
 ## Session Log
+
+### 2026-12-23 (Session 4) — Phase 3 Real Upstream MAX Kernel Evaluation
+- **Completed:**
+  - Audited 4 real upstream MAX kernel files from `modular/modular @ 342bd6a4` (`nn/normalization.mojo`, `nn/softmax.mojo`, `nn/rope.mojo`, `nn/gather_scatter.mojo`) and built a 5-kernel zero-dependency (`--comments`) evaluation suite (`benchmarks/max_kernels/`) using real `layout.TileTensor`, `layout.Coord`, and `max.gpu`.
+  - Extended `src/mover/desugar.py` (`# @gpu_launch_bounds`, `# @prove_aligned`) and hardened `src/mover/prover.py` with sound function-level `ipdom` boilerplate-diamond collapsing (`_can_collapse_fn_diamond`) so multi-buffer `List`/`TileTensor` callers verify without hitting `max_paths=128`.
+  - Verified all 5 kernels (`36/36` CPU obligations, `0` warnings across CPU & GPU) with complete Rattle-style Axiom & Trust Boundary Audits, Phase 1 `mover diff` (`-48.6%` to `-65.8%` CPU insns; `-52.2%` GPU PTX), Phase 2A `mover lower` (`19` CPU + `4` GPU `alignment=1 -> align 16` upgrades; `64` 1-byte `ld/st.global.b8` → `9` `ld.global.v4.f32` + `3` `st.global.v4.f32`, `0` integer divs, `2` inner-loop bounds folds on `max_rms_norm_gpu_block`), and honest interleaved x86_64 CPU timings surfacing LLVM Pitfall 4 (`LoopIdiomRecognize` `memcpy@PLT` regression on `max_gather_checked_cpu`).
+  - Added automated tests (`tests/test_max_kernels.py`) and Research Note 07 (`docs/research/07-phase3-max-kernel-evaluation.md`).
+- **Next:** Execute **Phase 2B** (`ApplyMoverFactsPass` C++ integration inside `modular/modular/Mojo/lib/Compiler/ObjectCompiler/LLVMPassesPipeline.cpp`) on a high-memory build host, or evaluate additional MAX GPU kernels (`softmax`, `rope`, `gather`) on NVIDIA GPU hardware via Phase 2B native cubin lowering.
 
 ### 2026-12-23 (Session 3) — Phase 2A Verified LLVM IR Lowering Pass (`mover lower`)
 - **Completed:**
