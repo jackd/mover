@@ -76,21 +76,25 @@
 
 ---
 
-## Phase 2: MLIR Compiler Integration & Target-Specific Lowering
+## Phase 2: Compiler Integration & Target-Specific Lowering *(Phase 2A Complete; Phase 2B Planned)*
 
-**Goal:** Move verification and hint-lowering into Mojo's MLIR stack (`modular/modular` fork) to solve the compiler-level gaps that pure Mojo user code cannot address alone.
+**Goal:** Solve the three empirically isolated compiler-level gaps that source-level `@llvm.assume` hints cannot address alone, first via a standalone Verified LLVM IR Lowering Pass on stock Mojo (Phase 2A) and then via an upstream C++ LLVM pass inside `modular/modular` (Phase 2B).
 
-### Deliverables
-1. **Modular compiler fork setup** (built with Bazel in gitignored `external/` or tracked patch series).
-2. **Native MLIR pass (`pop`/`kgen`/`llvm` dialects):**
-   - Feeds post-elaboration MLIR directly into `mover`'s existing VIR → Z3 prover (reusing Phase 1–1.75's solver core unchanged!).
-   - Integrates with MLIR's `IntegerRangeAnalysis` / `ValueBoundsOpInterface` for fast local bound propagation.
-3. **Target-specific lowering fixes (driven by empirical data from Phases 0–1.75):**
-   - **Solve Phase 0 Pitfall 1:** Preserve `memory(none)` / `memory(argmem: read)` on pure verified helpers (by encoding proven facts as pure LLVM parameter/return attributes like `range`, `noundef`, `align`, `noalias` or stripping consumed `@llvm.assume` late so caller LICM is never blocked!).
-   - **Address any NVPTX/AMDGPU lowering gaps** uncovered in Phase 1.75 (e.g., warp-uniformity checks before emitting GPU `llvm.assume`, ensuring `align 16` lowers to `ld.global.v4`).
+### Phase 2A Completed Deliverables ([ADR-0006](decisions/ADR-0006-phase2-verified-ir-lowering.md), [Research Note 06](research/06-phase2-verified-ir-lowering.md))
+- **Structured `ProvenModuleFacts` export (`src/mover/prover.py`):** Exports Z3-proven pure function signature bounds (`range`, `align`, `nonnull`), path-intersected per-instruction `load`/`store` alignment upgrades (with symbolic power-of-2 loop strides), non-loop-header constant branch folds, and warp-divergent contract line sets.
+- **Verified LLVM IR Lowering Pass (`src/mover/ir_lower.py`, `mover lower` CLI):**
+  - **Gap 1 solved (Pure `@no_inline` helpers):** Emits pure `range`/`align`/`nonnull` signature attributes and strips `__mover_*` markers with zero `@llvm.assume` calls, preserving LLVM `memory(none)`, folding `x // 4 -> lshr 2`, and restoring caller DCE and caller LICM (`O(1)` hoisted multiply vs. `O(n)` loop).
+  - **Gap 2 solved (Automatic NVPTX `align 16`):** Upgrades `align 4 -> align 16` directly on proven vector loads/stores, emitting `ld/st.global.v4.b32` with zero manual `prove_aligned[16]` annotations (22 automatic vector alignment upgrades across all 6 Transformer GPU kernels).
+  - **Gap 3 solved (Direct GPU bounds-check elimination):** Rewrites proven inner-loop `br i1 %cond` to `br i1 true`/`false` so `SimplifyCFG` eliminates inner-loop bounds checks and dead `cap` parameter loads with zero `@llvm.assume` calls and zero warp-divergence warnings.
+- **Structural Verification & Coverage:** Every lowered IR module is checked by `opt-20 -passes=verify`; validated across `tests/test_ir_lower.py` and all 13 GPU benchmark kernels (`sm_80` PTX).
+
+### Phase 2B Planned Deliverables (Upstream `modular/modular` C++ Pass)
+1. **In-process C++ LLVM pass (`Mojo/lib/Compiler/ObjectCompiler/LLVM/Transforms/ApplyMoverFacts.cpp`):** Mirror `src/mover/ir_lower.py`'s exact `ProvenModuleFacts` contract directly inside `LLVMPassesPipeline.cpp` (eliminating the LLVM 22→20 syntax shim and enabling single-command native executable & CUDA cubin compilation).
+2. **MLIR-level integration (`pop`/`kgen`/`llvm` dialects):** Optionally feed post-elaboration MLIR directly into `mover`'s VIR → Z3 prover alongside MLIR `IntegerRangeAnalysis`.
 
 ### Exit Criteria
-- `mover` runs natively inside the Mojo compiler pipeline, preserving caller LICM on pure helpers and matching or beating Phase 1.75's GPU/CPU speedups.
+- [x] **Phase 2A:** All three empirically isolated compiler gaps solved and verified with automated CPU x86_64 and NVPTX `sm_80` IR/PTX tests (`tests/test_ir_lower.py`) and documented in Research Note 06.
+- [ ] **Phase 2B:** `mover` lowering pass integrated natively into a `modular/modular` C++ build on a high-memory build host.
 
 ---
 

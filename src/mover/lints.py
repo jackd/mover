@@ -53,29 +53,42 @@ def _is_pure_callee(callee: str) -> bool:
     return callee.startswith(_PURE_INTRINSIC_PREFIXES)
 
 
-def analyze_pure_fn_assumes(fn: VIRFunction) -> list[DivergenceWarning]:
-    """Warn if a pure/read-only non-inlined function emits `@llvm.assume` hints."""
-    if not fn.is_user_defined or not fn.blocks:
-        return []
-    if fn.display_name in ("main", "__mojo_main_prototype"):
-        return []
-    if fn.ret_ty.kind == "void":
-        return []
+def is_pure_value_function(fn: VIRFunction) -> bool:
+    """Return True if `fn` is a pure/read-only value-returning user function.
 
-    first_assume_inst: ContractInst | PtrContractInst | None = None
+    Such functions qualify for LLVM `memory(none)` / `memory(read)` inference if no
+    `@llvm.assume` calls are emitted inside their body.
+    """
+    if not fn.is_user_defined or not fn.blocks:
+        return False
+    if fn.display_name in ("main", "__mojo_main_prototype"):
+        return False
+    if fn.ret_ty.kind == "void":
+        return False
 
     for blk in fn.blocks:
         for inst in blk.instructions:
             if isinstance(inst, UnknownInst):
                 raw = inst.raw.strip()
                 if raw.startswith(_IMPURE_RAW_PREFIXES):
-                    return []
+                    return False
                 if any(tok in raw for tok in _IMPURE_MEM_INTRINSICS):
-                    return []
-            elif isinstance(inst, CallInst):
-                if not _is_pure_callee(inst.callee):
-                    return []
-            elif isinstance(inst, ContractInst):
+                    return False
+            elif isinstance(inst, CallInst) and not _is_pure_callee(inst.callee):
+                return False
+    return True
+
+
+def analyze_pure_fn_assumes(fn: VIRFunction) -> list[DivergenceWarning]:
+    """Warn if a pure/read-only non-inlined function emits `@llvm.assume` hints."""
+    if not is_pure_value_function(fn):
+        return []
+
+    first_assume_inst: ContractInst | PtrContractInst | None = None
+
+    for blk in fn.blocks:
+        for inst in blk.instructions:
+            if isinstance(inst, ContractInst):
                 if first_assume_inst is None:
                     first_assume_inst = inst
             elif isinstance(inst, PtrContractInst):

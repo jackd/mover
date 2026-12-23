@@ -6,19 +6,31 @@ import hashlib
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from mover.desugar import DesugarResult, desugar_mojo_source
 from mover.divergence import DivergenceWarning
+from mover.ir_lower import (
+    IRLoweringError,
+    LoweringStats,
+    compile_llvm_ir_to_asm,
+    lower_llvm_ir,
+    optimize_llvm_ir,
+    verify_llvm_ir_syntax,
+)
 from mover.llvm_parser import parse_llvm_ir
 from mover.prover import (
     AxiomRecord,
     EntrypointPrecondition,
     ObligationResult,
+    ProvenModuleFacts,
     VerificationReport,
     verify_module,
 )
 from mover.vir import SourceLoc
+
+__all__ = ["IRLoweringError"]
 
 
 class MojoCompileError(RuntimeError):
@@ -183,6 +195,7 @@ def _remap_report_locs(
             for w in report.warnings
         ],
         function_symbols=dict(report.function_symbols),
+        proven_facts=report.proven_facts,
     )
 
 
@@ -195,6 +208,7 @@ def verify_file(
     timeout_ms: int = 5000,
     desugar_comments: bool = False,
     target_accelerator: str | None = None,
+    collect_facts: bool = False,
 ) -> VerificationReport:
     """Extract unoptimized LLVM IR from `source` and verify all mover contracts with Z3."""
     compile_src, desugar_res = _prepare_source(
@@ -215,7 +229,7 @@ def verify_file(
         for fn_name, fn_obj in side_mod.functions.items():
             if fn_name not in vir_module.functions or fn_obj.is_user_defined:
                 vir_module.functions[fn_name] = fn_obj
-    report = verify_module(vir_module, timeout_ms=timeout_ms)
+    report = verify_module(vir_module, timeout_ms=timeout_ms, collect_facts=collect_facts)
     if desugar_res is not None:
         return _remap_report_locs(
             report,
@@ -283,3 +297,113 @@ def build_verified(
         msg = proc.stderr.strip() or proc.stdout.strip() or "mojo build failed"
         raise MojoCompileError(f"verified mojo build failed (exit {proc.returncode}):\n{msg}")
     return report
+
+
+@dataclass
+class LowerReport:
+    """Result of `mover lower` (Phase 2A verified LLVM IR lowering + opt/llc)."""
+
+    verification: VerificationReport
+    stats: LoweringStats
+    output_paths: list[Path]
+
+
+def lower_verified(
+    source: Path,
+    output: Path,
+    *,
+    emit: str = "llvm",
+    opt_level: int = 3,
+    cache_dir: Path | None = None,
+    include_dirs: list[Path] | None = None,
+    mojo_bin: Path | None = None,
+    timeout_ms: int = 5000,
+    desugar_comments: bool = False,
+    forbid_axioms: bool = False,
+    deny_warnings: bool = False,
+    target_accelerator: str | None = None,
+) -> LowerReport:
+    """Verify `source`, apply Phase 2A Z3-proven LLVM IR lowering, and run `opt-20`/`llc-20`.
+
+    Refuses to lower or emit any output if verification or policy fails.
+    """
+    if emit not in ("llvm", "asm"):
+        raise ValueError(
+            f"Unsupported `mover lower --emit` mode: {emit!r} (expected 'llvm' or 'asm')"
+        )
+
+    compile_src, desugar_res = _prepare_source(
+        source, desugar_comments=desugar_comments, cache_dir=cache_dir
+    )
+    ll_path = emit_verify_llvm(
+        compile_src,
+        cache_dir=cache_dir,
+        include_dirs=include_dirs,
+        mojo_bin=mojo_bin,
+        target_accelerator=target_accelerator,
+    )
+    target_src_str = str(compile_src.resolve())
+    sidecars = _sidecar_ll_paths(ll_path)
+
+    # Parse host IR + GPU sidecars into a unified VIRModule for sound verification + fact export.
+    host_ir = ll_path.read_text(encoding="utf-8")
+    vir_module = parse_llvm_ir(host_ir, target_source=target_src_str)
+    for sidecar in sidecars:
+        side_mod = parse_llvm_ir(sidecar.read_text(encoding="utf-8"), target_source=target_src_str)
+        for fn_name, fn_obj in side_mod.functions.items():
+            if fn_name not in vir_module.functions or fn_obj.is_user_defined:
+                vir_module.functions[fn_name] = fn_obj
+
+    report = verify_module(vir_module, timeout_ms=timeout_ms, collect_facts=True)
+    if desugar_res is not None:
+        report = _remap_report_locs(
+            report,
+            orig_source=source,
+            shadow_source=compile_src,
+            desugar=desugar_res,
+        )
+
+    agg_stats = LoweringStats()
+    if not report.passes_policy(forbid_axioms=forbid_axioms, deny_warnings=deny_warnings):
+        return LowerReport(verification=report, stats=agg_stats, output_paths=[])
+
+    facts = report.proven_facts or ProvenModuleFacts()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+
+    def _process_one(raw_ir: str, *, accel: str | None) -> str:
+        lowered = lower_llvm_ir(raw_ir, facts)
+        agg_stats.merge(lowered.stats)
+        verify_llvm_ir_syntax(lowered.ir_text)
+        opt_ir = optimize_llvm_ir(lowered.ir_text, opt_level=opt_level)
+        if emit == "asm":
+            return compile_llvm_ir_to_asm(opt_ir, opt_level=opt_level, target_accelerator=accel)
+        return opt_ir
+
+    if target_accelerator and sidecars:
+        if len(sidecars) == 1:
+            rendered = _process_one(
+                sidecars[0].read_text(encoding="utf-8"), accel=target_accelerator
+            )
+            output.write_text(rendered, encoding="utf-8")
+            written.append(output)
+        else:
+            ext = ".ptx" if emit == "asm" else ".ll"
+            prefix = f"{ll_path.stem}_"
+            combined_parts: list[str] = []
+            for sidecar in sidecars:
+                slug = sidecar.stem.removeprefix(prefix).removesuffix(".nvptx")
+                rendered = _process_one(
+                    sidecar.read_text(encoding="utf-8"), accel=target_accelerator
+                )
+                out_p = output.parent / f"{output.stem}_{slug}{ext}"
+                out_p.write_text(rendered, encoding="utf-8")
+                written.append(out_p)
+                combined_parts.append(f"// === {slug} ===\n{rendered}")
+            output.write_text("\n".join(combined_parts), encoding="utf-8")
+    else:
+        rendered = _process_one(host_ir, accel=None)
+        output.write_text(rendered, encoding="utf-8")
+        written.append(output)
+
+    return LowerReport(verification=report, stats=agg_stats, output_paths=written)

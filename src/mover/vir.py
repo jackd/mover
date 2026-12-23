@@ -171,6 +171,7 @@ class PtrContractInst:
     align: int = 0  # Used by *_aligned
     reason: str = ""
     loc: SourceLoc | None = None
+    ir_line: int = 0
 
 
 @dataclass(frozen=True)
@@ -179,6 +180,7 @@ class DivergentMarkInst:
 
     val: Operand
     loc: SourceLoc | None = None
+    ir_line: int = 0
 
 
 @dataclass(frozen=True)
@@ -189,6 +191,7 @@ class ContractInst:
     cond: Operand
     reason: str = ""
     loc: SourceLoc | None = None
+    ir_line: int = 0
 
 
 @dataclass(frozen=True)
@@ -210,6 +213,7 @@ class UnknownInst:
     ty: VIRType
     raw: str
     loc: SourceLoc | None = None
+    ir_line: int = 0
 
 
 Instruction = (
@@ -242,6 +246,7 @@ class CondBrTerm:
     true_target: str
     false_target: str
     loc: SourceLoc | None = None
+    ir_line: int = 0
 
 
 @dataclass(frozen=True)
@@ -280,6 +285,8 @@ class VIRFunction:
     blocks: list[BasicBlock]
     loc: SourceLoc | None = None
     is_user_defined: bool = False
+    ir_define_line: int = 0
+    ir_end_line: int = 0
 
     def block_map(self) -> dict[str, BasicBlock]:
         return {b.label: b for b in self.blocks}

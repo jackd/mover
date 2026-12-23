@@ -404,6 +404,7 @@ def _parse_instruction(
     raw_line: str,
     dbg: _DebugTables,
     env_types: dict[str, VIRType],
+    ir_line: int = 0,
 ) -> tuple[Instruction | None, BrTerm | CondBrTerm | RetTerm | UnreachableTerm | None]:
     cleaned, dbg_id = _extract_dbg_id(raw_line.strip())
     loc = dbg.resolve_loc(dbg_id) if dbg_id is not None else None
@@ -433,6 +434,7 @@ def _parse_instruction(
             true_target=m_cbr.group(2),
             false_target=m_cbr.group(3),
             loc=loc,
+            ir_line=ir_line,
         )
 
     # --- Assignment vs void instruction ---
@@ -616,19 +618,28 @@ def _parse_instruction(
 
             # 1) Mover contract markers
             if callee == "__mover_divergent" and len(args) == 1:
-                return DivergentMarkInst(val=args[0], loc=loc), None
+                return DivergentMarkInst(val=args[0], loc=loc, ir_line=ir_line), None
             if callee == "__mover_requires" and len(args) == 1:
-                return ContractInst(kind="requires", cond=args[0], loc=loc), None
+                return ContractInst(kind="requires", cond=args[0], loc=loc, ir_line=ir_line), None
             if callee == "__mover_ensures" and len(args) == 1:
-                return ContractInst(kind="ensures", cond=args[0], loc=loc), None
+                return ContractInst(kind="ensures", cond=args[0], loc=loc, ir_line=ir_line), None
             if callee == "__mover_prove" and len(args) == 1:
-                return ContractInst(kind="prove", cond=args[0], loc=loc), None
+                return ContractInst(kind="prove", cond=args[0], loc=loc, ir_line=ir_line), None
             if callee == "__mover_invariant" and len(args) == 1:
-                return ContractInst(kind="invariant", cond=args[0], loc=loc), None
+                return (
+                    ContractInst(kind="invariant", cond=args[0], loc=loc, ir_line=ir_line),
+                    None,
+                )
             axiom_reason = _extract_axiom_reason(callee, "__mover_axiom")
             if axiom_reason is not None and len(args) == 1:
                 return (
-                    ContractInst(kind="axiom", cond=args[0], reason=axiom_reason, loc=loc),
+                    ContractInst(
+                        kind="axiom",
+                        cond=args[0],
+                        reason=axiom_reason,
+                        loc=loc,
+                        ir_line=ir_line,
+                    ),
                     None,
                 )
 
@@ -640,6 +651,7 @@ def _parse_instruction(
                         ptr_a=args[0],
                         align=args[1].const_int,
                         loc=loc,
+                        ir_line=ir_line,
                     ),
                     None,
                 )
@@ -650,6 +662,7 @@ def _parse_instruction(
                         ptr_a=args[0],
                         align=args[1].const_int,
                         loc=loc,
+                        ir_line=ir_line,
                     ),
                     None,
                 )
@@ -662,13 +675,22 @@ def _parse_instruction(
                         align=args[1].const_int,
                         reason=align_reason,
                         loc=loc,
+                        ir_line=ir_line,
                     ),
                     None,
                 )
             if callee == "__mover_requires_nonnull" and len(args) == 1:
-                return PtrContractInst(kind="requires_nonnull", ptr_a=args[0], loc=loc), None
+                return (
+                    PtrContractInst(
+                        kind="requires_nonnull", ptr_a=args[0], loc=loc, ir_line=ir_line
+                    ),
+                    None,
+                )
             if callee == "__mover_prove_nonnull" and len(args) == 1:
-                return PtrContractInst(kind="prove_nonnull", ptr_a=args[0], loc=loc), None
+                return (
+                    PtrContractInst(kind="prove_nonnull", ptr_a=args[0], loc=loc, ir_line=ir_line),
+                    None,
+                )
             nonnull_reason = _extract_axiom_reason(callee, "__mover_axiom_nonnull")
             if nonnull_reason is not None and len(args) == 1:
                 return (
@@ -677,19 +699,30 @@ def _parse_instruction(
                         ptr_a=args[0],
                         reason=nonnull_reason,
                         loc=loc,
+                        ir_line=ir_line,
                     ),
                     None,
                 )
             if callee == "__mover_requires_disjoint" and len(args) == 2:
                 return (
                     PtrContractInst(
-                        kind="requires_disjoint", ptr_a=args[0], ptr_b=args[1], loc=loc
+                        kind="requires_disjoint",
+                        ptr_a=args[0],
+                        ptr_b=args[1],
+                        loc=loc,
+                        ir_line=ir_line,
                     ),
                     None,
                 )
             if callee == "__mover_prove_disjoint" and len(args) == 2:
                 return (
-                    PtrContractInst(kind="prove_disjoint", ptr_a=args[0], ptr_b=args[1], loc=loc),
+                    PtrContractInst(
+                        kind="prove_disjoint",
+                        ptr_a=args[0],
+                        ptr_b=args[1],
+                        loc=loc,
+                        ir_line=ir_line,
+                    ),
                     None,
                 )
             disjoint_reason = _extract_axiom_reason(callee, "__mover_axiom_disjoint")
@@ -701,6 +734,7 @@ def _parse_instruction(
                         ptr_b=args[1],
                         reason=disjoint_reason,
                         loc=loc,
+                        ir_line=ir_line,
                     ),
                     None,
                 )
@@ -725,6 +759,7 @@ def _parse_instruction(
                         len_b=args[4],
                         elem_bytes_b=args[5].const_int,
                         loc=loc,
+                        ir_line=ir_line,
                     ),
                     None,
                 )
@@ -762,10 +797,10 @@ def _parse_instruction(
         elif rhs.startswith(("alloca ", "getelementptr ")):
             res_ty = PTR_TYPE
         env_types[dest] = res_ty
-        return UnknownInst(dest=dest, ty=res_ty, raw=cleaned, loc=loc), None
+        return UnknownInst(dest=dest, ty=res_ty, raw=cleaned, loc=loc, ir_line=ir_line), None
 
     if rhs.startswith(("store ", "fence ", "atomicrmw ", "cmpxchg ")):
-        return UnknownInst(dest=None, ty=VOID_TYPE, raw=cleaned, loc=loc), None
+        return UnknownInst(dest=None, ty=VOID_TYPE, raw=cleaned, loc=loc, ir_line=ir_line), None
 
     return None, None
 
@@ -873,14 +908,17 @@ def parse_llvm_ir(ir_text: str, target_source: str | None = None) -> VIRModule:
 
         # Entry block label in LLVM unnamed-numbering is `%{len(params)}`
         # (because params take %0 .. %{len(params)-1}, then entry block gets the next number).
+        define_line = i + 1
         entry_label = str(len(params))
         blocks: list[BasicBlock] = [BasicBlock(label=entry_label)]
         env_types: dict[str, VIRType] = {p.name: p.ty for p in params}
 
         i += 1
+        end_line = define_line
         while i < n:
             body_line = lines[i]
             if body_line.startswith("}"):
+                end_line = i + 1
                 i += 1
                 break
             m_lbl = _LABEL_RE.match(body_line)
@@ -891,7 +929,7 @@ def parse_llvm_ir(ir_text: str, target_source: str | None = None) -> VIRModule:
                 else:
                     blocks.append(BasicBlock(label=lbl))
             else:
-                inst, term = _parse_instruction(body_line, dbg, env_types)
+                inst, term = _parse_instruction(body_line, dbg, env_types, ir_line=i + 1)
                 if inst is not None:
                     blocks[-1].instructions.append(inst)
                 if term is not None:
@@ -906,6 +944,8 @@ def parse_llvm_ir(ir_text: str, target_source: str | None = None) -> VIRModule:
             blocks=blocks,
             loc=fn_loc,
             is_user_defined=is_user,
+            ir_define_line=define_line,
+            ir_end_line=end_line,
         )
 
     return module

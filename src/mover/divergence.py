@@ -104,8 +104,10 @@ def _compute_fn_ipdom(fn: VIRFunction) -> dict[str, str]:
     return ipdom
 
 
-def analyze_divergent_assumes(fn: VIRFunction) -> list[DivergenceWarning]:
-    """Return warnings for any `assume`-emitting contract in `fn` that is warp-divergent."""
+def _collect_divergent_contracts(
+    fn: VIRFunction,
+) -> list[tuple[ContractInst | PtrContractInst, DivergenceWarning]]:
+    """Return `(inst, warning)` for every warp-divergent assume-emitting contract in `fn`."""
     if not fn.blocks:
         return []
 
@@ -195,8 +197,7 @@ def analyze_divergent_assumes(fn: VIRFunction) -> list[DivergenceWarning]:
 
     # 4) Flag any contract marker that emits an `assume` on a divergent condition or inside
     # a divergent block (skip `gpu_launch_bounds`'s own hardware axiom).
-    warnings: list[DivergenceWarning] = []
-    seen: set[tuple[SourceLoc | None, str]] = set()
+    matches: list[tuple[ContractInst | PtrContractInst, DivergenceWarning]] = []
     for blk in fn.blocks:
         in_div_blk = blk.label in div_blocks
         for inst in blk.instructions:
@@ -210,10 +211,9 @@ def analyze_divergent_assumes(fn: VIRFunction) -> list[DivergenceWarning]:
                         if in_div_blk
                         else "depends on a warp-divergent thread value"
                     )
-                    key = (inst.loc, inst.kind)
-                    if key not in seen:
-                        seen.add(key)
-                        warnings.append(
+                    matches.append(
+                        (
+                            inst,
                             DivergenceWarning(
                                 function=fn.display_name,
                                 loc=inst.loc,
@@ -222,8 +222,9 @@ def analyze_divergent_assumes(fn: VIRFunction) -> list[DivergenceWarning]:
                                     f"`mover.{inst.kind}` {why}; consider hoisting to a "
                                     "warp-uniform condition for GPU targets"
                                 ),
-                            )
+                            ),
                         )
+                    )
             elif isinstance(inst, PtrContractInst):
                 if inst.kind in ("requires_disjoint_slices", "prove_disjoint_slices"):
                     continue  # Does not emit llvm.assume
@@ -236,10 +237,9 @@ def analyze_divergent_assumes(fn: VIRFunction) -> list[DivergenceWarning]:
                         if in_div_blk
                         else "depends on a warp-divergent pointer"
                     )
-                    key = (inst.loc, inst.kind)
-                    if key not in seen:
-                        seen.add(key)
-                        warnings.append(
+                    matches.append(
+                        (
+                            inst,
                             DivergenceWarning(
                                 function=fn.display_name,
                                 loc=inst.loc,
@@ -248,6 +248,24 @@ def analyze_divergent_assumes(fn: VIRFunction) -> list[DivergenceWarning]:
                                     f"`mover.{inst.kind}` {why}; prefer warp-uniform "
                                     "alignment/disjointness hints on GPU targets"
                                 ),
-                            )
+                            ),
                         )
+                    )
+    return matches
+
+
+def analyze_divergent_assumes(fn: VIRFunction) -> list[DivergenceWarning]:
+    """Return warnings for any `assume`-emitting contract in `fn` that is warp-divergent."""
+    warnings: list[DivergenceWarning] = []
+    seen: set[tuple[SourceLoc | None, str]] = set()
+    for inst, w in _collect_divergent_contracts(fn):
+        key = (inst.loc, inst.kind)
+        if key not in seen:
+            seen.add(key)
+            warnings.append(w)
     return warnings
+
+
+def find_divergent_contract_lines(fn: VIRFunction) -> set[int]:
+    """Return 1-indexed IR line numbers of warp-divergent contract markers in `fn`."""
+    return {inst.ir_line for inst, _ in _collect_divergent_contracts(fn) if inst.ir_line > 0}

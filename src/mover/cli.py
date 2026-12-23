@@ -9,7 +9,14 @@ from pathlib import Path
 from typing import Any
 
 from mover.diff import CodegenDiffReport, diff_verified
-from mover.pipeline import MojoCompileError, build_verified, verify_file
+from mover.ir_lower import IRLoweringError
+from mover.pipeline import (
+    LowerReport,
+    MojoCompileError,
+    build_verified,
+    lower_verified,
+    verify_file,
+)
 from mover.prover import VerificationReport
 
 
@@ -167,6 +174,43 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_diff.add_argument("--json", dest="as_json", action="store_true")
 
+    p_lower = sub.add_parser(
+        "lower",
+        help="Verify contracts, apply Phase 2A Z3-proven LLVM IR lowering, and run opt-20/llc-20.",
+    )
+    p_lower.add_argument("source", type=Path, help="Path to the .mojo source file.")
+    p_lower.add_argument("-o", "--output", type=Path, required=True, help="Output artifact path.")
+    p_lower.add_argument(
+        "--emit",
+        choices=("llvm", "asm"),
+        default="llvm",
+        help="Emit optimized LLVM IR ('llvm') or target assembly/PTX ('asm').",
+    )
+    p_lower.add_argument("-O", "--opt-level", type=int, default=3)
+    p_lower.add_argument("-I", "--include", dest="includes", type=Path, action="append", default=[])
+    p_lower.add_argument("--timeout-ms", type=int, default=5000)
+    p_lower.add_argument(
+        "--comments",
+        action="store_true",
+        help="Desugar `# @requires` / `# @ensures` / `# @axiom` comment contracts first.",
+    )
+    p_lower.add_argument(
+        "--forbid-axioms",
+        action="store_true",
+        help="Refuse to lower if any trusted axiom or uncalled entrypoint precondition exists.",
+    )
+    p_lower.add_argument(
+        "--deny-warnings",
+        action="store_true",
+        help="Refuse to lower if any compiler-hint hazard warning is emitted.",
+    )
+    p_lower.add_argument(
+        "--target-accelerator",
+        default=None,
+        help="Target GPU/accelerator architecture for NVPTX lowering (e.g. sm_75, sm_80, sm_90).",
+    )
+    p_lower.add_argument("--json", dest="as_json", action="store_true")
+
     return parser
 
 
@@ -224,6 +268,70 @@ def main(argv: list[str] | None = None) -> int:
                 ):
                     print(f"  [POLICY] {v}")
             return 0 if passed else 1
+        elif args.command == "lower":
+            lower_report: LowerReport = lower_verified(
+                args.source,
+                args.output,
+                emit=args.emit,
+                opt_level=args.opt_level,
+                include_dirs=args.includes,
+                timeout_ms=args.timeout_ms,
+                desugar_comments=args.comments,
+                forbid_axioms=args.forbid_axioms,
+                deny_warnings=args.deny_warnings,
+                target_accelerator=args.target_accelerator,
+            )
+            passed = lower_report.verification.passes_policy(
+                forbid_axioms=args.forbid_axioms,
+                deny_warnings=args.deny_warnings,
+            )
+            st = lower_report.stats
+            if args.as_json:
+                payload = _report_to_dict(
+                    lower_report.verification,
+                    forbid_axioms=args.forbid_axioms,
+                    deny_warnings=args.deny_warnings,
+                )
+                payload["lowering"] = {
+                    "functions_lowered": st.functions_lowered,
+                    "param_ranges_added": st.param_ranges_added,
+                    "return_ranges_added": st.return_ranges_added,
+                    "param_aligns_added": st.param_aligns_added,
+                    "param_nonnulls_added": st.param_nonnulls_added,
+                    "mem_aligns_upgraded": st.mem_aligns_upgraded,
+                    "branches_folded": st.branches_folded,
+                    "pure_fn_assumes_stripped": st.pure_fn_assumes_stripped,
+                    "divergent_assumes_suppressed": st.divergent_assumes_suppressed,
+                    "uniform_assumes_emitted": st.uniform_assumes_emitted,
+                    "operand_bundles_emitted": st.operand_bundles_emitted,
+                    "outputs": [str(p) for p in lower_report.output_paths],
+                }
+                print(json.dumps(payload, indent=2))
+            else:
+                print(
+                    lower_report.verification.format_text(
+                        forbid_axioms=args.forbid_axioms,
+                        deny_warnings=args.deny_warnings,
+                    )
+                )
+                if passed:
+                    print(
+                        "\nPhase 2A Verified IR Lowering Summary:\n"
+                        f"  Functions lowered: {st.functions_lowered} | "
+                        f"Param/ret ranges: {st.param_ranges_added}/{st.return_ranges_added} | "
+                        f"Param align/nonnull: {st.param_aligns_added}/{st.param_nonnulls_added}\n"
+                        f"  Mem align upgrades: {st.mem_aligns_upgraded} | "
+                        f"Branches folded: {st.branches_folded} | "
+                        f"Pure assumes stripped: {st.pure_fn_assumes_stripped} | "
+                        f"Divergent suppressed: {st.divergent_assumes_suppressed}\n"
+                        f"  Outputs: {', '.join(str(p) for p in lower_report.output_paths)}"
+                    )
+                else:
+                    print(
+                        "\nLowering aborted: refusing to rewrite IR due to policy/proof failure.",
+                        file=sys.stderr,
+                    )
+            return 0 if passed else 1
         else:
             report = build_verified(
                 args.source,
@@ -237,7 +345,7 @@ def main(argv: list[str] | None = None) -> int:
                 deny_warnings=args.deny_warnings,
                 target_accelerator=args.target_accelerator,
             )
-    except (FileNotFoundError, MojoCompileError) as exc:
+    except (FileNotFoundError, MojoCompileError, IRLoweringError, ValueError) as exc:
         print(f"mover error: {exc}", file=sys.stderr)
         return 2
 

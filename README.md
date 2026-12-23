@@ -8,7 +8,7 @@ Mojo 1.0 already excels at **compile-time** constraints (`where` clauses and `co
 
 Writing manual `assume(...)` calls to help the optimizer is error-prone: a single violated assumption introduces silent **undefined behavior (UB)**. Inspired by [Rattle](https://rattlelang.net/), `mover` aims to prove runtime contracts statically and emit optimization hints *only* where mathematically justified (or explicitly audited at trust boundaries).
 
-## Quickstart (`mover` v0.3)
+## Quickstart (`mover` v0.4)
 
 ```bash
 # Install Mojo 1.3.0, Z3, and dev tooling
@@ -27,6 +27,10 @@ uv run mover diff benchmarks/nn_kernels/tile_attention_swiglu.mojo
 uv run mover build benchmarks/nn_kernels/nn_kernels.mojo -o tmp/nn_verified
 ./tmp/nn_verified
 
+# Phase 2A: Verified LLVM IR lowering (pure memory(none) attrs, auto align 16, direct branch folding)
+uv run mover lower tests/fixtures/phase2_pure_helper.mojo -o tmp/pure.ll --emit llvm
+uv run mover lower tests/fixtures/phase2_gpu_kernels.mojo -o tmp/gpu.ptx --emit asm --target-accelerator sm_80
+
 # Run the unified 6-kernel NN benchmark & verification report
 uv run python benchmarks/run_all.py
 
@@ -36,7 +40,7 @@ uv run mover verify --comments tests/fixtures/comment_contracts_valid.mojo
 # Run the full test suite and quality gates
 uv run pytest -v
 uv run ruff check . && uv run ruff format --check . && uv run ty check
-prek run --all-files
+uvx prek run --all-files
 ```
 
 ## Documentation
@@ -50,4 +54,6 @@ prek run --all-files
 - [docs/research/02-phase0-hint-benchmarks.md](docs/research/02-phase0-hint-benchmarks.md) — Phase 0 CPU microbenchmarks and LLVM pitfalls
 - [docs/research/03-phase15-nn-kernels-and-hints.md](docs/research/03-phase15-nn-kernels-and-hints.md) — Verified NN kernels (`RMSNorm`, `Softmax`, `RoPE`, `MatMul`), hybrid SMT, and LLVM operand bundles
 - [docs/research/04-tile-kernels-lints-and-soundness.md](docs/research/04-tile-kernels-lints-and-soundness.md) — `TileView2D` SwiGLU, 4-loop MHA `QK^T`, compiler-hint lints, and differential soundness fuzzing
+- [docs/research/05-gpu-hint-benchmarks.md](docs/research/05-gpu-hint-benchmarks.md) — 13-kernel NVIDIA GPU benchmark study (Tesla T4 hardware timings + `sm_75`/`sm_80`/`sm_90a` SASS)
+- [docs/research/06-phase2-verified-ir-lowering.md](docs/research/06-phase2-verified-ir-lowering.md) — Phase 2A verified LLVM IR lowering (`mover lower`) & Phase 2B `modular/modular` C++ pass blueprint
 - [docs/decisions/README.md](docs/decisions/README.md) — Architectural Decision Records (ADRs)

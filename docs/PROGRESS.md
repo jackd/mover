@@ -4,10 +4,15 @@
 
 ## Current State
 
-- **Active Phase:** **Phase 1.75 Complete** (CPU + NVIDIA GPU verification, PTX/SASS analysis, and hardware benchmarks green); ready to begin **Phase 2: MLIR Compiler Integration** (`modular/modular` fork).
-- **Overall Status:** All quality gates (`prek`, `ruff`, `ty`, `pytest` **49/49 passing**) are green on Linux x86_64 and Apple Silicon.
+- **Active Phase:** **Phase 2A Complete** (Verified LLVM IR Lowering Pass solving all 3 empirically isolated compiler gaps on stock `mojo 1.3.0` + LLVM 20); ready for **Phase 2B** (upstream `modular/modular` C++ LLVM pass) or **Phase 3** (real MAX kernel fork evaluation).
+- **Overall Status:** All quality gates (`prek`, `ruff`, `ty`, `pytest` **54/54 passing**) are green on Linux x86_64.
+  - **Phase 2A Verified IR Lowering (`mover lower`, ADR-0006, Research Note 06):**
+    - **Gap 1 solved (Pure `@no_inline` helpers):** Pure helpers get LLVM `range` signature attrs with zero `@llvm.assume` calls → preserves `memory(none)`, compiles `x // 4 -> lshr 2`, restores caller DCE (`0` dead calls) and caller LICM (`O(1)` hoisted multiply vs. `O(n)` loop under `MOVER_MODE=assume`).
+    - **Gap 2 solved (Automatic NVPTX `align 16`):** Automatically upgrades `align 4 -> align 16` directly on Z3-proven `load`/`store` instructions → emits `ld.global.v4.b32`/`st.global.v4.b32` with **zero manual `prove_aligned[16]` annotations** (and automatically upgrades **22 vector loads/stores** across all 6 Transformer GPU kernels).
+    - **Gap 3 solved (Direct GPU bounds-check folding):** Directly folds Z3-proven inner-loop `if idx >= 0 and idx < cap` branches to `br i1 true` → eliminates the bounds check and `cap` parameter load in `sm_80` PTX with **zero `@llvm.assume` calls** and **zero divergence warnings**, while preserving unproven bounds checks on negative soundness controls.
+    - All **13 real GPU benchmark kernels** (7 Phase 0 + 6 Transformer kernels) pass `mover lower --emit asm --target-accelerator sm_80` (`opt-20 -passes=verify` + `opt-20 -O3` + `llc-20`).
   - **CPU (Apple M4, `-O3`):** Across 6 NN kernels, `mover` proves **31/31 obligations**, zero warnings, up to **1.76x** (`RoPE`) / **1.37x** (`MHA QK^T`).
-  - **NVIDIA GPU (Tesla T4 `sm_75` + `sm_80`/`sm_90a` `ptxas`, `-O3`):** Across **13 GPU kernels** (7 Phase 0 + 6 Transformer kernels), `mover` proves **24/24 obligations**, **0 warnings** (`--deny-warnings`), **0 regressions**, **100% upgrade to 128-bit `ld/st.global.v4.b32`** across all 6 NN kernels, **0 register spills** across `sm_75`/`sm_80`/`sm_90a`, and up to **7.90x** (`gpu_disjoint_store_hoist`), **4.96x** (`gpu_runtime_pow2`), **3.97x** (`gpu_div_mod_const`), **1.68x** (`gpu_matmul`), **1.63x** (`gpu_mha_qk`), and **1.19x** (`gpu_align16_vec4`, ~230 GB/s GDDR6).
+  - **NVIDIA GPU (Tesla T4 `sm_75` + `sm_80`/`sm_90a` `ptxas`, `-O3`):** Across **13 GPU kernels**, `mover` proves **24/24 obligations**, **0 warnings** (`--deny-warnings`), **0 regressions**, **100% upgrade to 128-bit `ld/st.global.v4.b32`**, **0 register spills**, and up to **7.90x** (`gpu_disjoint_store_hoist`), **4.96x** (`gpu_runtime_pow2`), **3.97x** (`gpu_div_mod_const`), **1.68x** (`gpu_matmul`), **1.63x** (`gpu_mha_qk`), and **1.19x** (`gpu_align16_vec4`, ~230 GB/s GDDR6).
 
 ## Milestone Checklist
 
@@ -52,13 +57,29 @@
 - [x] Record ADR-0005 (`docs/decisions/ADR-0005-subslice-gpu-and-cli-workbench.md`), Research Note 04 (`docs/research/04-tile-kernels-lints-and-soundness.md`), and GPU benchmark suite (`benchmarks/gpu_kernels/`)
 - [x] Run Phase 0 + 6 NN GPU kernels on real NVIDIA GPU hardware (Tesla T4 `sm_75` + `sm_80`/`sm_90a` `ptxas`); measure PTX/SASS register counts, `v4` vectorization, and GPU speedups (`docs/research/05-gpu-hint-benchmarks.md`)
 
+### Phase 2A: Verified LLVM IR Lowering Pass (Complete)
+- [x] Record ADR-0006 (`docs/decisions/ADR-0006-phase2-verified-ir-lowering.md`) defining two-stage Phase 2 (Phase 2A standalone IR lowering + Phase 2B upstream `modular/modular` C++ pass)
+- [x] Add 1-indexed IR line spans to VIR (`src/mover/vir.py`, `src/mover/llvm_parser.py`) and structured `ProvenModuleFacts` export (`collect_facts=True`) to `src/mover/prover.py` (with path-intersected alignment upgrades, constant branch folds, symbolic power-of-2 loop strides, and hybrid SMT loop auto-invariants)
+- [x] Implement verified LLVM IR lowering pass (`src/mover/ir_lower.py`), LLVM 22→20 syntax shim, `opt-20 -passes=verify` gate, `lower_verified` pipeline (`src/mover/pipeline.py`), and `mover lower` CLI (`src/mover/cli.py`)
+- [x] Empirically verify all 3 compiler fixes on CPU x86_64 and NVPTX `sm_80` (plus all 13 GPU benchmark kernels), add `tests/test_ir_lower.py` and Research Note 06 (`docs/research/06-phase2-verified-ir-lowering.md`) with Phase 2B C++ pass mapping
+
 ## Resolved Alignment Decisions
 
 1. **Target hardware (2026-12-23):** Multi-target — local Apple Silicon CPU + remote NVIDIA GPU agents.
 2. **Contract frontend (ADR-0002):** Pure-Mojo markers primary, optional `--comments` desugaring adapter for zero-dependency MAX forks.
 3. **Toolchain (`uv` + `ruff` + `ty` + `prek`):** Unified `pyproject.toml` + `uv.lock` manages both Mojo and Python; `ty` runs as Gate 2 (outside `prek`).
+4. **Phase 2 integration strategy (ADR-0006):** Build and empirically validate Phase 2A verified LLVM IR lowering on stock `mojo 1.3.0` + `llvm-20` first, then port the exact `ProvenModuleFacts` pass specification to `modular/modular` C++ (`Mojo/lib/Compiler/ObjectCompiler/LLVM/Transforms/`) in Phase 2B.
 
 ## Session Log
+
+### 2026-12-23 (Session 3) — Phase 2A Verified LLVM IR Lowering Pass (`mover lower`)
+- **Completed:**
+  - Accepted **ADR-0006** (`docs/decisions/ADR-0006-phase2-verified-ir-lowering.md`) and installed `llvm-20` (`opt-20`, `llc-20`).
+  - Added 1-indexed IR line tracking to VIR (`src/mover/vir.py`, `src/mover/llvm_parser.py`), exported `is_pure_value_function` (`src/mover/lints.py`) and `find_divergent_contract_lines` (`src/mover/divergence.py`), and implemented structured `ProvenModuleFacts` export (`collect_facts=True`) in `src/mover/prover.py` (including root-pointer + offset alignment splitting, symbolic power-of-2 loop-stride congruence invariants, and deterministic hybrid-SMT loop auto-invariants).
+  - Implemented `src/mover/ir_lower.py` (`lower_llvm_ir`, `downgrade_llvm_ir_for_opt20`, `verify_llvm_ir_syntax`, `optimize_llvm_ir`, `compile_llvm_ir_to_asm`), `lower_verified` in `src/mover/pipeline.py`, and `mover lower` in `src/mover/cli.py`.
+  - Empirically verified all 3 compiler fixes via new fixtures (`tests/fixtures/phase2_pure_helper.mojo`, `tests/fixtures/phase2_gpu_kernels.mojo`), automated tests (`tests/test_ir_lower.py`), and full lowering of all 13 GPU benchmark kernels (`benchmarks/gpu_kernels/gpu_phase0_hints.mojo`, `gpu_nn_kernels.mojo`).
+  - Wrote Research Note 06 (`docs/research/06-phase2-verified-ir-lowering.md`) with plain-English walkthroughs, IR/PTX diffs, and a 1-to-1 Phase 2B C++ pass blueprint for `modular/modular`.
+- **Next:** Either (a) execute **Phase 2B** C++ `ApplyMoverFactsPass` inside `modular/modular/Mojo/lib/Compiler/ObjectCompiler/LLVMPassesPipeline.cpp` on a high-memory host, or (b) proceed to **Phase 3** (audit and verify 2–4 real upstream MAX kernels using `mover verify`/`mover lower`/`--comments`).
 
 ### 2026-12-23 (Session 2) — NVIDIA GPU Benchmarks, First-Class NVPTX Support & Phase 1.75 Completion
 - **Completed:**
@@ -77,7 +98,6 @@
   - `gpu_vec4_tail`: **1.16x** (`-41.1%` PTX insns, `v4` `0 -> 2`)
   - `gpu_rmsnorm` (**1.07x**, `v4` `0 -> 4`), `gpu_rope` (**1.05x**, -25.8% PTX, regs `48 -> 40`, `v4` `0 -> 6`), `gpu_swiglu` (**1.02x**, zero-axiom split, `v4` `0 -> 3`), `gpu_softmax` (**1.01x**, regs `32 -> 26`, `v4` `0 -> 5`).
   - Empirical `[WARN: DIVERGENT_ASSUME]` probe (`bounds_divergent_prove`): confirmed a **0.94x** slowdown (`38.3 -> 40.7 us`) from emitting divergent per-element `assume` inside a GPU loop.
-- **Next:** Begin **Phase 2 (MLIR Compiler Integration)** in a `modular/modular` fork to solve the 3 empirically isolated compiler gaps: (1) automatic `align 16` propagation across dynamic `r * cols` row offsets, (2) direct MLIR elimination of proven multi-term bounds checks without divergent `llvm.assume`, and (3) pure LLVM attribute lowering (`range`, `align`, `noalias`, `noundef`) to preserve `memory(none)` on pure `@no_inline` helpers.
 
 ### 2026-12-23 (Session 1) — Bootstrap through Phase 1.75 (CPU/Prover Complete, 6 Verified NN Kernels)
 - **Completed:**

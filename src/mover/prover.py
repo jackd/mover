@@ -16,16 +16,22 @@ Soundness principles:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Literal, cast
 
 import z3
 
 from mover.diagnostics import extract_mojo_param_names, read_source_snippet
-from mover.divergence import DivergenceWarning, analyze_divergent_assumes
-from mover.lints import analyze_pure_fn_assumes
+from mover.divergence import (
+    DivergenceWarning,
+    analyze_divergent_assumes,
+    find_divergent_contract_lines,
+)
+from mover.lints import analyze_pure_fn_assumes, is_pure_value_function
 from mover.smt_hybrid import try_prove_bv_via_guarded_int
 from mover.vir import (
+    PTR_TYPE,
     BasicBlock,
     BinOpInst,
     BrTerm,
@@ -88,6 +94,38 @@ class EntrypointPrecondition:
 
 
 @dataclass
+class ProvenFunctionFacts:
+    """Z3-proven optimization facts exported for Phase 2 verified LLVM IR lowering."""
+
+    linkage_name: str
+    display_name: str
+    ir_define_line: int = 0
+    ir_end_line: int = 0
+    is_pure_value_fn: bool = False
+    # Integer param index -> (bits, lo_inclusive, hi_exclusive) for LLVM `range(iN lo, hi)`
+    param_ranges: dict[int, tuple[int, int, int]] = field(default_factory=dict)
+    # Return value LLVM `range(iN lo, hi)` when proven across all return paths
+    return_range: tuple[int, int, int] | None = None
+    # Pointer param index -> proven byte alignment (>= 4)
+    param_align: dict[int, int] = field(default_factory=dict)
+    # Pointer param indices proven non-null
+    param_nonnull: set[int] = field(default_factory=set)
+    # 1-indexed IR line of a `load`/`store` -> proven alignment upgrade (> current align)
+    mem_align_upgrades: dict[int, int] = field(default_factory=dict)
+    # 1-indexed IR line of a non-loop-header `CondBrTerm` -> proven constant bool
+    branch_folds: dict[int, bool] = field(default_factory=dict)
+    # 1-indexed IR lines of warp-divergent contract markers (suppress `@llvm.assume`)
+    divergent_ir_lines: set[int] = field(default_factory=set)
+
+
+@dataclass
+class ProvenModuleFacts:
+    """Collection of Z3-proven facts keyed by LLVM function linkage name."""
+
+    functions: dict[str, ProvenFunctionFacts] = field(default_factory=dict)
+
+
+@dataclass
 class VerificationReport:
     source_file: str
     functions_checked: list[str] = field(default_factory=list)
@@ -96,6 +134,7 @@ class VerificationReport:
     entrypoint_preconditions: list[EntrypointPrecondition] = field(default_factory=list)
     warnings: list[DivergenceWarning] = field(default_factory=list)
     function_symbols: dict[str, str] = field(default_factory=dict)
+    proven_facts: ProvenModuleFacts | None = None
 
     @property
     def ok(self) -> bool:
@@ -433,6 +472,7 @@ class _SymbolicEnv:
     named_inputs: dict[str, Z3Val]  # human-friendly names for counterexamples
     ptr_bases: dict[str, z3.BitVecRef] = field(default_factory=dict)
     ptr_offsets: dict[str, z3.BitVecRef] = field(default_factory=dict)
+    ptr_root_addrs: dict[str, z3.BitVecRef] = field(default_factory=dict)
     struct_ptr_bases: dict[tuple[str, tuple[int, ...]], z3.BitVecRef] = field(default_factory=dict)
     struct_ptr_offsets: dict[tuple[str, tuple[int, ...]], z3.BitVecRef] = field(
         default_factory=dict
@@ -446,6 +486,7 @@ class _SymbolicEnv:
             named_inputs=dict(self.named_inputs),
             ptr_bases=dict(self.ptr_bases),
             ptr_offsets=dict(self.ptr_offsets),
+            ptr_root_addrs=dict(self.ptr_root_addrs),
             struct_ptr_bases=dict(self.struct_ptr_bases),
             struct_ptr_offsets=dict(self.struct_ptr_offsets),
             symbolic_ptr_offsets=self.symbolic_ptr_offsets,
@@ -678,11 +719,14 @@ def _eval_pure_inst(
     if isinstance(inst, GepInst):
         base_addr = _as_bv(_eval_operand(inst.base, env, fresh), 64)
         base_off = _get_ptr_offset(inst.base, env, fresh)
+        base_key = inst.base.var or str(inst.base)
+        root_addr = env.ptr_root_addrs.get(base_key, base_addr)
         idx_bv = _as_bv(_eval_operand(inst.index, env, fresh), 64)
         byte_delta = idx_bv * z3.BitVecVal(inst.elem_bytes, 64)
         env.values[inst.dest] = base_addr + byte_delta
         env.ptr_bases[inst.dest] = _get_ptr_base(inst.base, env, fresh)
         env.ptr_offsets[inst.dest] = base_off + byte_delta
+        env.ptr_root_addrs[inst.dest] = root_addr
         return
 
     if isinstance(inst, IntrinsicInst):
@@ -769,6 +813,82 @@ def _eval_icmp(pred: str, a: z3.BitVecRef, b: z3.BitVecRef) -> z3.BoolRef:
 
 
 # ---------------------------------------------------------------------------
+# Phase 2 IR Fact Extraction Helpers
+# ---------------------------------------------------------------------------
+
+_LOAD_STORE_PTR_RE = re.compile(
+    r",\s*ptr\s+(?:addrspace\(\d+\)\s+)?(%[A-Za-z0-9_.$-]+),\s*align\s+(\d+)"
+)
+
+
+def _parse_load_store_ptr(raw: str) -> tuple[str, int] | None:
+    """Extract `(ptr_ssa_name, current_align)` from an LLVM `load`/`store` line."""
+    s = raw.strip()
+    is_load = bool(re.match(r"^%[A-Za-z0-9_.$-]+\s*=\s*load\s+(?:volatile\s+)?", s))
+    is_store = s.startswith("store ") and not s.startswith("store atomic ")
+    if not (is_load or is_store):
+        return None
+    if "load atomic " in s:
+        return None
+    m = _LOAD_STORE_PTR_RE.search(s)
+    if not m:
+        return None
+    return m.group(1), int(m.group(2))
+
+
+def _collect_bv_const_bounds(
+    formulas: list[z3.BoolRef], target: z3.BitVecRef
+) -> tuple[set[int], set[int]]:
+    """Collect candidate signed lower/upper integer bounds for `target` from Z3 formulas."""
+    bits = target.size()
+    min_v = -(1 << (bits - 1))
+    max_v = (1 << (bits - 1)) - 1
+    lows: set[int] = {0, 1}
+    highs: set[int] = {max_v}
+
+    visited: set[int] = set()
+    stack: list[z3.ExprRef] = list(formulas)
+    while stack:
+        expr = stack.pop()
+        eid = expr.get_id()
+        if eid in visited:
+            continue
+        visited.add(eid)
+        kind = expr.decl().kind()
+        if kind in (z3.Z3_OP_SLT, z3.Z3_OP_SLEQ, z3.Z3_OP_SGT, z3.Z3_OP_SGEQ, z3.Z3_OP_EQ):
+            a0, a1 = expr.arg(0), expr.arg(1)
+            if a0.eq(target) and z3.is_bv_value(a1):
+                c = cast(z3.BitVecNumRef, a1).as_signed_long()
+                if kind == z3.Z3_OP_SGEQ:
+                    lows.add(c)
+                elif kind == z3.Z3_OP_SGT and c < max_v:
+                    lows.add(c + 1)
+                elif kind == z3.Z3_OP_SLEQ:
+                    highs.add(c)
+                elif kind == z3.Z3_OP_SLT and c > min_v:
+                    highs.add(c - 1)
+                elif kind == z3.Z3_OP_EQ:
+                    lows.add(c)
+                    highs.add(c)
+            elif a1.eq(target) and z3.is_bv_value(a0):
+                c = cast(z3.BitVecNumRef, a0).as_signed_long()
+                if kind == z3.Z3_OP_SLEQ:
+                    lows.add(c)
+                elif kind == z3.Z3_OP_SLT and c < max_v:
+                    lows.add(c + 1)
+                elif kind == z3.Z3_OP_SGEQ:
+                    highs.add(c)
+                elif kind == z3.Z3_OP_SGT and c > min_v:
+                    highs.add(c - 1)
+                elif kind == z3.Z3_OP_EQ:
+                    lows.add(c)
+                    highs.add(c)
+        else:
+            stack.extend(expr.children())
+    return lows, highs
+
+
+# ---------------------------------------------------------------------------
 # Main Verifier Class
 # ---------------------------------------------------------------------------
 
@@ -776,16 +896,34 @@ def _eval_icmp(pred: str, a: z3.BitVecRef, b: z3.BitVecRef) -> z3.BoolRef:
 class ModuleVerifier:
     """Verifies all user-defined functions in a `VIRModule` with Z3."""
 
-    def __init__(self, module: VIRModule, timeout_ms: int = 5000, max_paths: int = 128) -> None:
+    def __init__(
+        self,
+        module: VIRModule,
+        timeout_ms: int = 5000,
+        max_paths: int = 128,
+        *,
+        collect_facts: bool = False,
+    ) -> None:
         self.module = module
         self.timeout_ms = timeout_ms
         self.max_paths = max_paths
+        self.collect_facts = collect_facts
         self.fresh = _FreshGen("m")
-        self.report = VerificationReport(source_file=module.source_file)
+        self.report = VerificationReport(
+            source_file=module.source_file,
+            proven_facts=ProvenModuleFacts() if collect_facts else None,
+        )
         self._summaries: dict[str, _FunctionSummary] = {}
         self._called_functions: set[str] = set()
         self._seen_axioms: set[tuple[str, SourceLoc | None, str]] = set()
         self._seen_obligations: set[tuple[ObligationKind, str, SourceLoc | None, str]] = set()
+        # Per-function fact-collection state (reset in `_verify_function`).
+        self._fn_facts_truncated: bool = False
+        self._fn_align_states: dict[int, int] = {}
+        self._fn_branch_states: dict[int, bool | Literal["BOTH"]] = {}
+        self._fn_has_align_contracts: bool = False
+        self._fn_max_contract_align: int = 16
+        self._fn_has_any_contracts: bool = False
 
     def verify(self) -> VerificationReport:
         user_fns = [fn for fn in self.module.functions.values() if fn.is_user_defined]
@@ -830,6 +968,209 @@ class ModuleVerifier:
         for c in constraints:
             s.add(c)
         return s.check() != z3.unsat
+
+    def _check_entails(self, assumptions: list[z3.BoolRef], goal: z3.BoolRef) -> bool:
+        """Return True ONLY if Z3 (or overflow-guarded Int) proves `assumptions => goal`."""
+        s = z3.Solver()
+        s.set("timeout", min(self.timeout_ms, 300))
+        for a in assumptions:
+            s.add(a)
+        s.add(z3.Not(goal))
+        res = s.check()
+        if res == z3.unsat:
+            return True
+        if res == z3.sat:
+            return False
+        hybrid_status, _ = try_prove_bv_via_guarded_int(
+            assumptions, goal, {}, timeout_ms=min(self.timeout_ms, 1000)
+        )
+        return hybrid_status == "PROVEN"
+
+    def _extract_fn_signature_facts(self, fn: VIRFunction) -> ProvenFunctionFacts:
+        """Derive sound parameter/return LLVM attributes from `fn`'s entry contracts."""
+        facts = ProvenFunctionFacts(
+            linkage_name=fn.name,
+            display_name=fn.display_name,
+            ir_define_line=fn.ir_define_line,
+            ir_end_line=fn.ir_end_line,
+            is_pure_value_fn=is_pure_value_function(fn),
+            divergent_ir_lines=find_divergent_contract_lines(fn),
+        )
+        summary = self._summaries.get(fn.name)
+        if summary is None:
+            return facts
+
+        entry_assumps = [f for f, _ in summary.requires_formulas]
+        has_align_req = any(
+            isinstance(inst, PtrContractInst) and inst.kind == "requires_aligned"
+            for blk in fn.blocks
+            for inst in blk.instructions
+        )
+        has_nonnull_req = any(
+            isinstance(inst, PtrContractInst) and inst.kind == "requires_nonnull"
+            for blk in fn.blocks
+            for inst in blk.instructions
+        )
+
+        if entry_assumps:
+            for idx, (param, p_sym) in enumerate(
+                zip(fn.params, summary.summary_param_syms, strict=False)
+            ):
+                if param.ty.kind == "int" and param.ty.bits in (8, 16, 32, 64):
+                    bits = param.ty.bits
+                    p_bv = _as_bv(p_sym, bits)
+                    min_v = -(1 << (bits - 1))
+                    max_v = (1 << (bits - 1)) - 1
+                    low_cands, high_cands = _collect_bv_const_bounds(entry_assumps, p_bv)
+
+                    proven_lo = min_v
+                    for lo in sorted(low_cands, reverse=True):
+                        if lo <= min_v or lo > max_v:
+                            continue
+                        if self._check_entails(
+                            entry_assumps, cast(z3.BoolRef, p_bv >= z3.BitVecVal(lo, bits))
+                        ):
+                            proven_lo = lo
+                            break
+
+                    proven_hi = max_v
+                    for hi in sorted(high_cands):
+                        if hi < proven_lo or hi >= max_v:
+                            continue
+                        if self._check_entails(
+                            entry_assumps, cast(z3.BoolRef, p_bv <= z3.BitVecVal(hi, bits))
+                        ):
+                            proven_hi = hi
+                            break
+
+                    if proven_lo > min_v or proven_hi < max_v:
+                        hi_excl = min_v if proven_hi == max_v else proven_hi + 1
+                        if proven_lo != hi_excl:
+                            facts.param_ranges[idx] = (bits, proven_lo, hi_excl)
+
+                elif param.ty.kind == "ptr":
+                    p_bv = _as_bv(p_sym, 64)
+                    if has_align_req:
+                        for align in (64, 32, 16, 8, 4):
+                            mask = z3.BitVecVal(align - 1, 64)
+                            if self._check_entails(
+                                entry_assumps,
+                                cast(z3.BoolRef, (p_bv & mask) == z3.BitVecVal(0, 64)),
+                            ):
+                                facts.param_align[idx] = align
+                                break
+                    if has_nonnull_req and self._check_entails(
+                        entry_assumps, cast(z3.BoolRef, p_bv != z3.BitVecVal(0, 64))
+                    ):
+                        facts.param_nonnull.add(idx)
+
+        # Return-value range attribute when proven across every return summary path.
+        if (
+            fn.ret_ty.kind == "int"
+            and fn.ret_ty.bits in (8, 16, 32, 64)
+            and summary.return_summaries
+            and all(ret_v is not None for _, ret_v, _ in summary.return_summaries)
+        ):
+            bits = fn.ret_ty.bits
+            min_v = -(1 << (bits - 1))
+            for cand_lo in (1, 0):
+                all_hold = True
+                for path_f, ret_v, ens_list in summary.return_summaries:
+                    assert ret_v is not None
+                    r_bv = _as_bv(ret_v, bits)
+                    path_assumps = [path_f, *ens_list]
+                    if not self._is_sat(path_assumps):
+                        continue
+                    if not self._check_entails(
+                        path_assumps, cast(z3.BoolRef, r_bv >= z3.BitVecVal(cand_lo, bits))
+                    ):
+                        all_hold = False
+                        break
+                if all_hold:
+                    facts.return_range = (bits, cand_lo, min_v)
+                    break
+
+        return facts
+
+    def _observe_mem_inst(
+        self,
+        inst: UnknownInst,
+        env: _SymbolicEnv,
+        pc: list[z3.BoolRef],
+    ) -> None:
+        """Record proven alignment upgrades for a `load`/`store` instruction."""
+        if not (self.collect_facts and self._fn_has_align_contracts and inst.ir_line > 0):
+            return
+        parsed = _parse_load_store_ptr(inst.raw)
+        if parsed is None:
+            return
+        ptr_var, cur_align = parsed
+        if cur_align >= self._fn_max_contract_align:
+            return
+        if self._fn_align_states.get(inst.ir_line) == 0:
+            return
+
+        addr = _as_bv(_eval_operand(Operand(var=ptr_var, ty=PTR_TYPE), env, self.fresh), 64)
+        root_addr = env.ptr_root_addrs.get(ptr_var)
+        ptr_off = env.ptr_offsets.get(ptr_var)
+        z0 = z3.BitVecVal(0, 64)
+
+        proven_a = 0
+        for cand_a in (64, 32, 16, 8):
+            if cand_a > self._fn_max_contract_align or cand_a <= cur_align:
+                continue
+            mask = z3.BitVecVal(cand_a - 1, 64)
+            if self._check_entails(pc, cast(z3.BoolRef, (addr & mask) == z0)):
+                proven_a = cand_a
+                break
+            if (
+                root_addr is not None
+                and ptr_off is not None
+                and self._check_entails(pc, cast(z3.BoolRef, (root_addr & mask) == z0))
+                and self._check_entails(pc, cast(z3.BoolRef, (ptr_off & mask) == z0))
+            ):
+                proven_a = cand_a
+                break
+
+        prev = self._fn_align_states.get(inst.ir_line)
+        if prev is None:
+            self._fn_align_states[inst.ir_line] = proven_a
+        else:
+            self._fn_align_states[inst.ir_line] = min(prev, proven_a)
+
+    def _observe_branch(
+        self,
+        term: CondBrTerm,
+        cond_b: z3.BoolRef,
+        pc: list[z3.BoolRef],
+        loops: dict[str, _NaturalLoop],
+        block_label: str,
+    ) -> None:
+        """Record whether a non-loop-header `CondBrTerm` is provably constant on this path."""
+        if not (
+            self.collect_facts
+            and self._fn_has_any_contracts
+            and term.ir_line > 0
+            and not term.cond.is_const
+        ):
+            return
+        if block_label in loops:
+            return
+        if self._fn_branch_states.get(term.ir_line) == "BOTH":
+            return
+
+        if self._check_entails(pc, cond_b):
+            obs: bool | Literal["BOTH"] = True
+        elif self._check_entails(pc, cast(z3.BoolRef, z3.Not(cond_b))):
+            obs = False
+        else:
+            obs = "BOTH"
+
+        prev = self._fn_branch_states.get(term.ir_line)
+        if prev is None:
+            self._fn_branch_states[term.ir_line] = obs
+        elif prev != obs:
+            self._fn_branch_states[term.ir_line] = "BOTH"
 
     def _prove_obligation(
         self,
@@ -1259,8 +1600,13 @@ class ModuleVerifier:
     # ------------------------------------------------------------------
 
     def _relevant_blocks(self, fn: VIRFunction) -> set[str]:
-        """Return CFG blocks that can reach at least one contract or checked call."""
+        """Return CFG blocks that can reach at least one contract, checked call, or lowered fact."""
         _, preds = _compute_dominators(fn)
+        has_any_contract = any(
+            isinstance(inst, (ContractInst, PtrContractInst))
+            for blk in fn.blocks
+            for inst in blk.instructions
+        )
         seeds: set[str] = set()
         for blk in fn.blocks:
             for inst in blk.instructions:
@@ -1272,6 +1618,16 @@ class ModuleVerifier:
                     if callee_sum is not None and callee_sum.requires_formulas:
                         seeds.add(blk.label)
                         break
+                if (
+                    self.collect_facts
+                    and has_any_contract
+                    and isinstance(inst, UnknownInst)
+                    and _parse_load_store_ptr(inst.raw) is not None
+                ):
+                    seeds.add(blk.label)
+                    break
+            if self.collect_facts and has_any_contract and isinstance(blk.terminator, CondBrTerm):
+                seeds.add(blk.label)
         relevant = set(seeds)
         worklist = list(seeds)
         while worklist:
@@ -1285,25 +1641,57 @@ class ModuleVerifier:
     def _verify_function(self, fn: VIRFunction) -> None:
         if not fn.blocks:
             return
-        relevant = self._relevant_blocks(fn)
-        if not relevant:
-            return
-        bmap = fn.block_map()
-        loops = _find_natural_loops(fn)
-        env, _ = self._make_initial_env(fn, tag_prefix="arg")
-        path_counter = [0]
-        self._exec_block(
-            fn=fn,
-            bmap=bmap,
-            loops=loops,
-            relevant=relevant,
-            block_label=fn.blocks[0].label,
-            prev_label=None,
-            env=env,
-            pc=[],
-            active_loops=set(),
-            path_counter=path_counter,
+        self._fn_facts_truncated = False
+        self._fn_align_states = {}
+        self._fn_branch_states = {}
+        align_contracts = [
+            inst.align
+            for blk in fn.blocks
+            for inst in blk.instructions
+            if isinstance(inst, PtrContractInst)
+            and inst.kind.endswith("_aligned")
+            and inst.align > 0
+        ]
+        self._fn_has_align_contracts = bool(align_contracts)
+        self._fn_max_contract_align = max(align_contracts) if align_contracts else 16
+        self._fn_has_any_contracts = any(
+            isinstance(inst, (ContractInst, PtrContractInst))
+            for blk in fn.blocks
+            for inst in blk.instructions
         )
+
+        fn_facts: ProvenFunctionFacts | None = None
+        if self.collect_facts:
+            fn_facts = self._extract_fn_signature_facts(fn)
+
+        relevant = self._relevant_blocks(fn)
+        if relevant:
+            bmap = fn.block_map()
+            loops = _find_natural_loops(fn)
+            env, _ = self._make_initial_env(fn, tag_prefix="arg")
+            path_counter = [0]
+            self._exec_block(
+                fn=fn,
+                bmap=bmap,
+                loops=loops,
+                relevant=relevant,
+                block_label=fn.blocks[0].label,
+                prev_label=None,
+                env=env,
+                pc=[],
+                active_loops=set(),
+                path_counter=path_counter,
+            )
+
+        if self.collect_facts and fn_facts is not None and self.report.proven_facts is not None:
+            if not self._fn_facts_truncated:
+                fn_facts.mem_align_upgrades = {
+                    ln: align for ln, align in self._fn_align_states.items() if align > 0
+                }
+                fn_facts.branch_folds = {
+                    ln: val for ln, val in self._fn_branch_states.items() if isinstance(val, bool)
+                }
+            self.report.proven_facts.functions[fn.name] = fn_facts
 
     def _build_callee_subs(
         self,
@@ -1464,6 +1852,7 @@ class ModuleVerifier:
 
         path_counter[0] += 1
         if path_counter[0] > self.max_paths:
+            self._fn_facts_truncated = True
             self.report.obligations.append(
                 ObligationResult(
                     kind="prove",
@@ -1553,6 +1942,8 @@ class ModuleVerifier:
             elif isinstance(inst, CallInst):
                 self._handle_call(fn, inst, cur_env, cur_pc)
             else:
+                if isinstance(inst, UnknownInst):
+                    self._observe_mem_inst(inst, cur_env, cur_pc)
                 _eval_pure_inst(inst, cur_env, self.fresh)
 
         term = blk.terminator
@@ -1574,6 +1965,7 @@ class ModuleVerifier:
             return
         if isinstance(term, CondBrTerm):
             cond_b = _as_bool(_eval_operand(term.cond, cur_env, self.fresh))
+            self._observe_branch(term, cond_b, cur_pc, loops, block_label)
             if term.true_target in relevant and self._is_sat([*cur_pc, cond_b]):
                 self._exec_block(
                     fn=fn,
@@ -1670,6 +2062,7 @@ class ModuleVerifier:
         havoc_guard, _, _ = eval_header_guard(phi_havoc_syms)
 
         if base_guard is None or havoc_guard is None or body_entry is None or exit_target is None:
+            self._fn_facts_truncated = True
             self.report.obligations.append(
                 ObligationResult(
                     kind="loop_unsupported",
@@ -1714,25 +2107,24 @@ class ModuleVerifier:
             pc=[*entry_pc, havoc_guard],
         )
 
-        # Collect constant positive strides added to loop phis for modular auto-invariants.
+        # Collect constant positive strides (and power-of-2 candidates for symbolic strides
+        # such as `step = block_dim * 4`) added to loop phis for modular auto-invariants.
         detected_strides: dict[str, set[int]] = {}
         for blk_lbl in loop.body:
             if blk_lbl not in bmap:
                 continue
             for inst in bmap[blk_lbl].instructions:
                 if isinstance(inst, BinOpInst) and inst.op == "add":
-                    if (
-                        inst.lhs.var in phi_havoc_syms
-                        and inst.rhs.const_int is not None
-                        and inst.rhs.const_int > 1
-                    ):
-                        detected_strides.setdefault(inst.lhs.var, set()).add(inst.rhs.const_int)
-                    elif (
-                        inst.rhs.var in phi_havoc_syms
-                        and inst.lhs.const_int is not None
-                        and inst.lhs.const_int > 1
-                    ):
-                        detected_strides.setdefault(inst.rhs.var, set()).add(inst.lhs.const_int)
+                    if inst.lhs.var in phi_havoc_syms:
+                        if inst.rhs.const_int is not None and inst.rhs.const_int > 1:
+                            detected_strides.setdefault(inst.lhs.var, set()).add(inst.rhs.const_int)
+                        elif inst.rhs.var is not None and self._fn_has_align_contracts:
+                            detected_strides.setdefault(inst.lhs.var, set()).update((4, 8, 16))
+                    elif inst.rhs.var in phi_havoc_syms:
+                        if inst.lhs.const_int is not None and inst.lhs.const_int > 1:
+                            detected_strides.setdefault(inst.rhs.var, set()).add(inst.lhs.const_int)
+                        elif inst.lhs.var is not None and self._fn_has_align_contracts:
+                            detected_strides.setdefault(inst.rhs.var, set()).update((4, 8, 16))
 
         # 3) Auto-infer monotone lower-bound (`phi >= start`) and step congruence
         # (`(phi - start) % step == 0`) invariants — ONLY assumed if Z3 proves both
@@ -1796,14 +2188,8 @@ class ModuleVerifier:
 
             for cand_havoc, cand_base, cand_kind, cand_param in candidates:
                 # Base case MUST hold unconditionally under `entry_pc`!
-                if not z3.is_true(cand_base):
-                    sb = z3.Solver()
-                    sb.set("timeout", min(self.timeout_ms, 500))
-                    for a in entry_pc:
-                        sb.add(a)
-                    sb.add(z3.Not(cand_base))
-                    if sb.check() != z3.unsat:
-                        continue
+                if not z3.is_true(cand_base) and not self._check_entails(entry_pc, cand_base):
+                    continue
 
                 all_preserved = bool(body_paths_havoc)
                 for bpath in body_paths_havoc:
@@ -1826,12 +2212,9 @@ class ModuleVerifier:
                             cand_next = cast(
                                 z3.BoolRef, z3.SRem(next_bv - e_bv, sv) == z3.BitVecVal(0, bits)
                             )
-                    s = z3.Solver()
-                    s.set("timeout", min(self.timeout_ms, 500))
-                    for a in [*bpath.path_pc, *verified_auto_invs, cand_havoc]:
-                        s.add(a)
-                    s.add(z3.Not(cand_next))
-                    if s.check() != z3.unsat:
+                    if not self._check_entails(
+                        [*bpath.path_pc, *verified_auto_invs, cand_havoc], cand_next
+                    ):
                         all_preserved = False
                         break
                 if all_preserved:
@@ -1854,6 +2237,16 @@ class ModuleVerifier:
 
         # 5) Verify body obligations + backedge invariant preservation under havoc state!
         for bpath in body_paths_havoc:
+            if self.collect_facts:
+                for br_term, br_cond, br_pc, br_invs, br_lbl in bpath.branches:
+                    br_assumps = [*br_pc, *verified_auto_invs, *br_invs]
+                    if self._is_sat(br_assumps):
+                        self._observe_branch(br_term, br_cond, br_assumps, loops, br_lbl)
+                for mem_inst, mem_env, mem_pc, mem_invs in bpath.mem_ops:
+                    mem_assumps = [*mem_pc, *verified_auto_invs, *mem_invs]
+                    if self._is_sat(mem_assumps):
+                        self._observe_mem_inst(mem_inst, mem_env, mem_assumps)
+
             assumptions = [*bpath.path_pc, *verified_auto_invs]
             if not self._is_sat(assumptions):
                 continue
@@ -2105,6 +2498,7 @@ class ModuleVerifier:
         """
         blk = bmap[branch_blk]
         visited: set[str] = set()
+        has_any_call = False
         stack = [s for s in _cfg_succs(blk) if s != join_blk]
         while stack:
             cur = stack.pop()
@@ -2119,14 +2513,21 @@ class ModuleVerifier:
             for inst in cblk.instructions:
                 if isinstance(inst, (ContractInst, PtrContractInst)):
                     return False
-                if isinstance(inst, CallInst) and inst.callee in self._summaries:
-                    return False
+                if isinstance(inst, CallInst):
+                    has_any_call = True
+                    if inst.callee in self._summaries:
+                        return False
             succs = _cfg_succs(cblk)
             if not succs:
                 return False
             for s in succs:
                 if s != join_blk:
                     stack.append(s)
+        # When collecting Phase 2 IR lowering facts, keep small call-free user `if`
+        # diamonds (e.g. `if idx >= 0 and idx < cap: load/store`) uncollapsed so we
+        # can prove constant branches and memory alignments inside them.
+        if self.collect_facts and not has_any_call and len(visited) <= 4:
+            return False
         # Ensure `join_blk` does not need concrete incoming values from skipped blocks.
         jblk = bmap.get(join_blk)
         if jblk is None:
@@ -2163,6 +2564,8 @@ class ModuleVerifier:
             axioms=[],
             calls=[],
             inner_loops=[],
+            mem_ops=[],
+            branches=[],
             out=results,
             depth=0,
         )
@@ -2186,10 +2589,15 @@ class ModuleVerifier:
         axioms: list[ContractInst],
         calls: list[CallInst],
         inner_loops: list[tuple[str, str, _SymbolicEnv, list[z3.BoolRef]]],
+        mem_ops: list[tuple[UnknownInst, _SymbolicEnv, list[z3.BoolRef], list[z3.BoolRef]]],
+        branches: list[tuple[CondBrTerm, z3.BoolRef, list[z3.BoolRef], list[z3.BoolRef], str]],
         out: list[_LoopBodyPath],
         depth: int,
     ) -> None:
-        if depth > 32 or len(out) > 64 or block_label not in bmap or block_label not in useful:
+        if depth > 32 or len(out) > 64:
+            self._fn_facts_truncated = True
+            return
+        if block_label not in bmap or block_label not in useful:
             return
 
         # If we reach a direct nested child loop header, record it for recursive
@@ -2231,6 +2639,8 @@ class ModuleVerifier:
                     axioms=axioms,
                     calls=calls,
                     inner_loops=next_inner_loops,
+                    mem_ops=mem_ops,
+                    branches=branches,
                     out=out,
                     depth=depth + 1,
                 )
@@ -2246,6 +2656,8 @@ class ModuleVerifier:
                         axioms=axioms,
                         calls=calls,
                         inner_loops=next_inner_loops,
+                        mem_ops=mem_ops,
+                        branches=branches,
                     )
                 )
             return
@@ -2259,6 +2671,8 @@ class ModuleVerifier:
         cur_axioms = list(axioms)
         cur_calls = list(calls)
         cur_inner = list(inner_loops)
+        cur_mem_ops = list(mem_ops)
+        cur_branches = list(branches)
 
         for inst in blk.instructions:
             if isinstance(inst, PhiInst):
@@ -2319,6 +2733,21 @@ class ModuleVerifier:
                     else:
                         cur_env.values[inst.dest] = self.fresh.for_type(inst.ret_ty, tag="lcall")
             else:
+                if (
+                    self.collect_facts
+                    and self._fn_has_align_contracts
+                    and isinstance(inst, UnknownInst)
+                    and inst.ir_line > 0
+                    and _parse_load_store_ptr(inst.raw) is not None
+                ):
+                    cur_mem_ops.append(
+                        (
+                            inst,
+                            cur_env.copy(),
+                            list(cur_pc),
+                            [ic for _, ic, _ in cur_invs],
+                        )
+                    )
                 _eval_pure_inst(inst, cur_env, self.fresh)
 
         term = blk.terminator
@@ -2335,6 +2764,8 @@ class ModuleVerifier:
                         axioms=cur_axioms,
                         calls=cur_calls,
                         inner_loops=cur_inner,
+                        mem_ops=cur_mem_ops,
+                        branches=cur_branches,
                     )
                 )
             elif term.target in loop.body:
@@ -2354,6 +2785,8 @@ class ModuleVerifier:
                     axioms=cur_axioms,
                     calls=cur_calls,
                     inner_loops=cur_inner,
+                    mem_ops=cur_mem_ops,
+                    branches=cur_branches,
                     out=out,
                     depth=depth + 1,
                 )
@@ -2369,9 +2802,23 @@ class ModuleVerifier:
                         axioms=cur_axioms,
                         calls=cur_calls,
                         inner_loops=cur_inner,
+                        mem_ops=cur_mem_ops,
+                        branches=cur_branches,
                     )
                 )
         elif isinstance(term, CondBrTerm):
+            c = _as_bool(_eval_operand(term.cond, cur_env, self.fresh))
+            if self.collect_facts and self._fn_has_any_contracts and term.ir_line > 0:
+                cur_branches.append(
+                    (
+                        term,
+                        c,
+                        list(cur_pc),
+                        [ic for _, ic, _ in cur_invs],
+                        block_label,
+                    )
+                )
+
             # Soundly collapse obligation-free boilerplate diamonds (such as inlined
             # `Span.__getitem__` bounds-error formatters) directly to their join block!
             join = ipdom.get(block_label)
@@ -2392,12 +2839,13 @@ class ModuleVerifier:
                     axioms=cur_axioms,
                     calls=cur_calls,
                     inner_loops=cur_inner,
+                    mem_ops=cur_mem_ops,
+                    branches=cur_branches,
                     out=out,
                     depth=depth + 1,
                 )
                 return
 
-            c = _as_bool(_eval_operand(term.cond, cur_env, self.fresh))
             for tgt, branch_c in ((term.true_target, c), (term.false_target, z3.Not(c))):
                 next_pc = [*cur_pc, branch_c]
                 if tgt == loop.header:
@@ -2412,6 +2860,8 @@ class ModuleVerifier:
                             axioms=cur_axioms,
                             calls=cur_calls,
                             inner_loops=cur_inner,
+                            mem_ops=cur_mem_ops,
+                            branches=cur_branches,
                         )
                     )
                 elif tgt in loop.body and tgt in useful:
@@ -2431,6 +2881,8 @@ class ModuleVerifier:
                         axioms=cur_axioms,
                         calls=cur_calls,
                         inner_loops=cur_inner,
+                        mem_ops=cur_mem_ops,
+                        branches=cur_branches,
                         out=out,
                         depth=depth + 1,
                     )
@@ -2446,6 +2898,8 @@ class ModuleVerifier:
                             axioms=cur_axioms,
                             calls=cur_calls,
                             inner_loops=cur_inner,
+                            mem_ops=cur_mem_ops,
+                            branches=cur_branches,
                         )
                     )
         else:
@@ -2460,6 +2914,8 @@ class ModuleVerifier:
                     axioms=cur_axioms,
                     calls=cur_calls,
                     inner_loops=cur_inner,
+                    mem_ops=cur_mem_ops,
+                    branches=cur_branches,
                 )
             )
 
@@ -2475,10 +2931,25 @@ class _LoopBodyPath:
     axioms: list[ContractInst]
     calls: list[CallInst]
     inner_loops: list[tuple[str, str, _SymbolicEnv, list[z3.BoolRef]]] = field(default_factory=list)
+    mem_ops: list[tuple[UnknownInst, _SymbolicEnv, list[z3.BoolRef], list[z3.BoolRef]]] = field(
+        default_factory=list
+    )
+    branches: list[tuple[CondBrTerm, z3.BoolRef, list[z3.BoolRef], list[z3.BoolRef], str]] = field(
+        default_factory=list
+    )
 
 
 def verify_module(
-    module: VIRModule, *, timeout_ms: int = 5000, max_paths: int = 128
+    module: VIRModule,
+    *,
+    timeout_ms: int = 5000,
+    max_paths: int = 128,
+    collect_facts: bool = False,
 ) -> VerificationReport:
     """Verify all user-defined functions in `module` and return a `VerificationReport`."""
-    return ModuleVerifier(module, timeout_ms=timeout_ms, max_paths=max_paths).verify()
+    return ModuleVerifier(
+        module,
+        timeout_ms=timeout_ms,
+        max_paths=max_paths,
+        collect_facts=collect_facts,
+    ).verify()
