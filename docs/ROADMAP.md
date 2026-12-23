@@ -1,99 +1,104 @@
 # Roadmap
 
-`mover` follows a **hypothesis-driven roadmap**: prove that compiler hints deliver real speedups first (Phase 0), then build the smallest sound end-to-end verifier (Phase 1), then integrate deeply into Mojo/MLIR and MAX kernels (Phases 2–3).
+`mover` follows a **hypothesis-driven roadmap**: prove that compiler hints deliver real speedups first (Phase 0), build a rock-solid end-to-end verifier on stock Mojo (Phases 1–1.75), then integrate into Mojo's MLIR compiler and real MAX kernels (Phases 2–3).
 
 ---
 
-## Phase 0: Hint-Effectiveness Study & Environment Setup
+## Phase 0: Hint-Effectiveness Study & Environment Setup *(CPU Complete; GPU Deferred to Remote Host)*
 
 **Goal:** Empirically answer *"Which runtime assumptions actually make Mojo kernels faster, and what IR hint form (`assume(bool)` vs. LLVM operand bundles vs. IR attributes) does the backend actually exploit?"*
 
-### Deliverables
-1. **Toolchain setup** inside the repo (`uv` for Python/Z3 tooling + `pixi.toml` or documented Mojo setup) and hardware baseline notes.
-2. **Microbenchmark suite (`benchmarks/phase0/`)** with 4–5 small, realistic Mojo kernels using runtime values:
-   - **Divisibility & vectorization:** Dynamic-length vector loop where `n % width == 0` (eliminating scalar tail loop).
-   - **Alignment:** Dynamic pointer load/store where `ptr` is 16-byte / 32-byte aligned.
-   - **Bounds & branch elimination:** Indexed access / tiled loop where `0 <= idx < len` removes bounds checks or predication.
-   - **Division/modulo strength reduction:** Runtime positive/multiple-of-power-of-2 index calculations (`idx // tile`, `idx % tile`).
-   - **Pointer disjointness (`noalias` / `separate_storage`):** Elementwise or fused op (`out[i] = f(a[i], b[i])`) where `out` does not alias `a`/`b`.
-3. **IR & Assembly study report (`docs/research/02-phase0-hint-benchmarks.md`):**
-   - Diff of `--emit=llvm` and `--emit=asm` for baseline vs. `assume(bool)` vs. `__mlir_op` operand bundles.
-   - Measured speedups (and honest documentation of any cases where LLVM ignores hints—these become Phase 2 lowering targets!).
-4. **ADRs locking Phase 1 design:**
-   - `ADR-0002`: Contract frontend syntax (Pure-Mojo markers vs. structured comments vs. hybrid).
-   - `ADR-0003`: Verification IR target for Phase 1 (`--emit=llvm` vs. source AST vs. MLIR).
-
-### Exit Criteria
-- At least 2–3 benchmark patterns show clear, reproducible IR simplification and measurable speedup from runtime hints (or clearly documented lowering gaps that explain *why* not).
-- Phase 1 contract syntax and IR layer are decided and recorded in ADRs.
+### Completed Deliverables
+- Unified `uv` toolchain ([pyproject.toml](../pyproject.toml), [uv.lock](../uv.lock)): `mojo 1.3.0`, `z3-solver 5.5.0`, `ruff`, `ty`, `pytest`, plus `prek` pre-commit hygiene hooks.
+- CPU microbenchmark suite ([benchmarks/phase0/cpu_hints.mojo](../benchmarks/phase0/cpu_hints.mojo)) and empirical study ([docs/research/02-phase0-hint-benchmarks.md](research/02-phase0-hint-benchmarks.md)):
+  - **2.02x** on static power-of-2 index unpacking (`idx // 64`, `idx % 64`), **2.24x** on runtime power-of-2 coordinate unpacking (`sdiv` eliminated), **1.33x** on checked `Span` gather, and **54%–98.4%** assembly reduction.
+  - Uncovered **two real LLVM pitfalls**: (1) `@llvm.assume` downgrades pure functions to `memory(inaccessiblemem: write)`, blocking caller LICM; (2) boolean `assume((Int(p) & 15) == 0)` fails to emit `align 16` and leaks `ptrtoint`.
+- Accepted [ADR-0002](decisions/ADR-0002-contract-frontend-syntax.md) (pure-Mojo primary surface + optional comment desugaring) and [ADR-0003](decisions/ADR-0003-phase1-verification-ir.md) (`--emit llvm -g1` + Z3).
 
 ---
 
-## Phase 1: End-to-End Prototype Verifier (`mover` v0.1)
+## Phase 1: End-to-End Prototype Verifier (`mover` v0.1) *(Complete)*
 
-**Goal:** Build a small, rock-solid, end-to-end verifier that takes annotated Mojo code, proves runtime contracts with Z3, reports counterexamples on bugs, audits trusted axioms, and emits verified compiler hints.
+**Goal:** Build a sound end-to-end verifier on stock `mojo 1.3.0` that proves runtime contracts with Z3, reports counterexamples, audits trusted axioms, and refuses to emit hints if any obligation fails.
 
-### Scope (Intentionally Narrow & Sound)
-- **Contract primitives:**
-  - `requires(cond)` / `ensures(cond)` for integer/index expressions
-  - `requires_aligned(ptr, bytes)`
-  - `requires_disjoint(ptr_a, ptr_b)`
-  - `axiom_*(..., reason)` for explicit trust boundaries
-- **Supported code subset:**
-  - Scalar integer & index arithmetic (exact fixed-width bitvectors for overflow soundness)
-  - Conditional branches (`if`/`else`) and guard propagation
-  - Simple structured `for` loops (automatic induction invariants for `range(0, n, step)`)
-  - Interprocedural call verification (caller must prove callee's `requires`; caller gets to assume callee's `ensures`)
-- **Conservative fallback:** Any unsupported instruction or alias pattern produces `UNKNOWN` (verification fails safely; never emits an unverified hint).
+### Completed Deliverables
+- Pure-Mojo contract module ([mojo/mover/contracts.mojo](../mojo/mover/contracts.mojo)) with `-D MOVER_MODE={off,debug_assert,verify,assume}`.
+- Decoupled Verification IR ([src/mover/vir.py](../src/mover/vir.py)) + LLVM IR parser ([src/mover/llvm_parser.py](../src/mover/llvm_parser.py)) with `!DILocation` source-line unwinding and `Span` (`extractvalue`/`insertvalue`) tracking.
+- Z3 bitvector prover ([src/mover/prover.py](../src/mover/prover.py)) with path-sensitive branching, short-circuit `requires` summaries, inductive natural-loop verification, interprocedural `requires`/`ensures`, concrete counterexamples, and Rattle-style Axiom Audit Report.
+- `mover verify` / `mover build` CLI ([src/mover/pipeline.py](../src/mover/pipeline.py), [src/mover/cli.py](../src/mover/cli.py)) + unit & E2E soundness test suite.
+
+---
+
+## Phase 1.5: NN Kernel Hardening, Pointer Contracts & Comment Desugaring *(Complete)*
+
+**Goal:** Scale `mover` from single-loop microbenchmarks to real multi-loop neural-network kernels, solve Phase 0 Pitfall 2 via native LLVM operand bundles, and prove out zero-dependency MAX-fork comment desugaring.
+
+### Completed Deliverables
+- **Nested & strided loops + Hybrid SMT ([src/mover/smt_hybrid.py](../src/mover/smt_hybrid.py), [ADR-0004](decisions/ADR-0004-hybrid-smt-and-operand-bundles.md)):**
+  - Recursive nested-loop verification (2D/3D) + Z3-verified strided step-$k$ auto-invariants (`i % k == 0`).
+  - Sound non-circular overflow-guarded `BitVec64 → Int` fallback (18.8 ms vs. >3,000 ms timeout on 2D `row * stride + col` bounds).
+  - Post-dominator diamond collapsing (`_compute_ipdom`) eliminating `Span.__getitem__` panic-formatter path explosion.
+  - Real Mojo parameter names & source snippets with carets in failure diagnostics ([src/mover/diagnostics.py](../src/mover/diagnostics.py)).
+- **Verified Pointer Contracts + Native LLVM Operand Bundles:**
+  - `requires_aligned`, `prove_aligned`, `axiom_aligned`, `requires_nonnull`, `requires_disjoint`, `prove_disjoint`, `axiom_disjoint` modeled via `(addr, base_id)` across `getelementptr` offsets and lowered directly to LLVM `["align"]`, `["nonnull"]`, `["separate_storage"]` bundles (solving Phase 0 Pitfall 2!).
+- **4 Verified Neural-Network Kernels ([benchmarks/nn_kernels/nn_kernels.mojo](../benchmarks/nn_kernels/nn_kernels.mojo), [Research Note 03](research/03-phase15-nn-kernels-and-hints.md)):**
+  - `RMSNorm` (**1.11x**, -93.8% insns), `Softmax` (0.98x, -85.1% insns), `RoPE` (**1.56x**, -94.4% insns), `MatMul` (**1.12x**, -93.0% insns) — all 13 obligations proven automatically with zero manual loop invariants.
+- **Optional Comment-to-Marker Desugaring (`--comments`, [src/mover/desugar.py](../src/mover/desugar.py)):**
+  - Zero-dependency `# @requires` / `# @ensures` / `# @axiom` support for MAX forks with exact original file/line remapping.
+
+---
+
+## Phase 1.75: Remote NVIDIA GPU Validation & GPU/Slice Modeling *(Next)*
+
+**Goal:** Validate `mover`'s verified hints on real NVIDIA GPU hardware (remote GPU agent with `max` installed) and add the two remaining kernel-level verification primitives needed for real MAX GPU kernels.
 
 ### Deliverables
-1. **`mover` Mojo library** (contract markers + hint-emission mode toggle, or preprocessor if comments are chosen in ADR-0002).
-2. **Verifier CLI (`mover verify <file.mojo>`):**
-   - Extracts post-elaboration IR (using stock `mojo` via `--emit=llvm` or chosen IR).
-   - Encodes functions & contracts into Z3 SMT queries.
-   - Outputs clear pass/fail diagnostics with concrete Z3 counterexamples mapped back to Mojo source lines.
-   - Emits a Rattle-style **Axiom Audit Report** listing every trusted boundary assumption.
-3. **Verified hint emission (`mover build` / verified mode):**
-   - Only emits compiler hints (`assume` / operand bundles) when all obligations pass.
-4. **Test suite:**
-   - Positive tests (valid contracts proven and hints emitted).
-   - Negative / soundness tests (off-by-one bugs, integer overflow edge cases, missing alignment guards — all must be rejected with counterexamples).
-   - Re-run Phase 0 benchmarks through `mover` end-to-end.
+1. **NVIDIA GPU benchmark harness (`benchmarks/gpu_kernels/`):**
+   - Mirror Phase 0 + our 4 NN kernels (`RMSNorm`, `Softmax`, `RoPE`, `MatMul`) as NVPTX (`sm_80`/`sm_90`) GPU kernels.
+   - Measure PTX instruction count, register pressure / theoretical warp occupancy, and real GPU kernel latency (`MOVER_MODE=off` vs. `mover build`).
+   - Verify whether NVPTX exploits `["align"]` / `["separate_storage"]` bundles for 128-bit `ld.global.v4` vectorization and document any NVPTX-specific lowering gaps for Phase 2!
+2. **GPU thread/block coordinate axioms & bounds:**
+   - Built-in verified models for GPU launch coordinates (`0 <= thread_idx.x < block_dim.x`, `0 <= block_idx.x < grid_dim.x`, warp-uniformity tagging so divergent per-thread `assume` hazards are flagged).
+3. **Sub-slice / interval disjointness:**
+   - Prove that two views into the *same* base allocation with non-overlapping `[start, end)` intervals (e.g., `buf[0:mid]` and `buf[mid:n]`, or distinct rows `r1 != r2`) are disjoint without needing an axiom.
+4. **Loop-carried accumulator & `TileTensor` layout bridge:**
+   - Verify dynamic `TileTensor` dim/stride extraction patterns from MAX.
 
 ### Exit Criteria
-- End-to-end pipeline verifies all Phase 0 benchmark kernels, rejects injected bugs with concrete counterexamples, prints a clean axiom audit, and reproduces the Phase 0 speedups automatically.
+- Reproducible NVIDIA GPU benchmark report (`docs/research/04-gpu-hint-benchmarks.md`) with PTX diffs, register counts, and wall-clock GPU kernel timings.
+- Verified GPU kernel suite (with GPU thread/block bounds) passing `mover verify` and `mover build`.
 
 ---
 
 ## Phase 2: MLIR Compiler Integration & Target-Specific Lowering
 
-**Goal:** Graduate from a standalone prototype into Mojo's MLIR stack so verification operates directly on post-elaboration MLIR (`pop`/`kgen`/`llvm`) and emits optimal target-specific hints without source-to-source round-trips.
+**Goal:** Move verification and hint-lowering into Mojo's MLIR stack (`modular/modular` fork) to solve the compiler-level gaps that pure Mojo user code cannot address alone.
 
 ### Deliverables
-1. **Modular compiler fork setup** (local checkout in gitignored `external/` or tracked patch set / submodule, built with Bazel).
-2. **MLIR verification & lowering pass:**
-   - Consumes `mover` contract ops in post-elaboration `kgen`/`pop` MLIR (preserving high-level structure like `TileTensor` dims where helpful).
-   - Bridges to the Z3 prover (and optionally leverages MLIR's `ValueBoundsOpInterface` / `IntegerRangeAnalysis` for fast local bounds).
-   - Lowers proven facts directly into the best LLVM form: operand bundles (`align`, `nonnull`, `dereferenceable`, `separate_storage`), function/load attributes, and warp-uniform GPU metadata.
-3. **Target-specific lowering improvements (if needed):**
-   - Address any gaps discovered in Phase 0–1 where CPU or GPU (NVPTX/AMDGPU) backends fail to exploit proven alignment, divisibility, or disjointness hints.
+1. **Modular compiler fork setup** (built with Bazel in gitignored `external/` or tracked patch series).
+2. **Native MLIR pass (`pop`/`kgen`/`llvm` dialects):**
+   - Feeds post-elaboration MLIR directly into `mover`'s existing VIR → Z3 prover (reusing Phase 1–1.75's solver core unchanged!).
+   - Integrates with MLIR's `IntegerRangeAnalysis` / `ValueBoundsOpInterface` for fast local bound propagation.
+3. **Target-specific lowering fixes (driven by empirical data from Phases 0–1.75):**
+   - **Solve Phase 0 Pitfall 1:** Preserve `memory(none)` / `memory(argmem: read)` on pure verified helpers (by encoding proven facts as pure LLVM parameter/return attributes like `range`, `noundef`, `align`, `noalias` or stripping consumed `@llvm.assume` late so caller LICM is never blocked!).
+   - **Address any NVPTX/AMDGPU lowering gaps** uncovered in Phase 1.75 (e.g., warp-uniformity checks before emitting GPU `llvm.assume`, ensuring `align 16` lowers to `ld.global.v4`).
 
 ### Exit Criteria
-- `mover` runs as part of the Mojo compilation pipeline on real GPU/CPU targets with zero source-rewrite overhead and measurably better codegen than naive boolean `assume(bool)`.
+- `mover` runs natively inside the Mojo compiler pipeline, preserving caller LICM on pure helpers and matching or beating Phase 1.75's GPU/CPU speedups.
 
 ---
 
 ## Phase 3: MAX Kernel Fork & Real-World Evaluation
 
-**Goal:** Demonstrate practical effectiveness on real MAX neural-network kernels with minimal, clean diffs.
+**Goal:** Demonstrate practical effectiveness on real upstream MAX neural-network kernels with minimal, clean diffs.
 
 ### Deliverables
-1. **Candidate kernel audit:** Identify 2–4 MAX kernels in `/max/kernels` that handle dynamic `TileTensor` shapes/strides where runtime guards, tail branches, or conservative memory ops cost performance (e.g., RMSNorm, Softmax, RoPE, elementwise/fused kernels, or dynamic-shape GEMM epilogues).
-2. **Minimal-diff MAX fork:** Add only `mover` contracts and explicit entrypoint axioms (zero invasive rewrites to kernel logic).
-3. **Verification + Axiom Audit + Benchmark Report:**
+1. **Candidate kernel audit:** Identify 2–4 real MAX kernels in `/max/kernels` handling dynamic `TileTensor` shapes/strides where runtime guards, tail branches, or conservative memory ops cost performance.
+2. **Minimal-diff MAX fork:** Annotate kernels using either pure-Mojo `mover` markers or `--comments` structured comments (zero `BUILD.bazel` edits!).
+3. **Verification + Axiom Audit + End-to-End Benchmark Report:**
    - Prove internal kernel contracts automatically.
-   - Publish complete axiom list (what MAX runtime / graph compiler must guarantee at kernel entry).
-   - Benchmark verified-hint builds vs. stock MAX on realistic dynamic shapes and report honest numbers (both wins and limitations).
+   - Publish the complete Rattle-style Axiom Audit Report (every assumption the MAX runtime/graph compiler must guarantee at kernel entry).
+   - Benchmark verified MAX kernels vs. upstream MAX across realistic dynamic shapes and report honest wins and remaining limitations.
 
 ### Exit Criteria
-- Reproducible benchmark report demonstrating verified compiler hints on real MAX kernels, with clear lessons learned for upstream Mojo/MAX adoption.
+- Reproducible end-to-end benchmark report on real MAX kernels with clear, actionable findings for upstream Mojo/MAX adoption.

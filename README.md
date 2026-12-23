@@ -8,18 +8,21 @@ Mojo 1.0 already excels at **compile-time** constraints (`where` clauses and `co
 
 Writing manual `assume(...)` calls to help the optimizer is error-prone: a single violated assumption introduces silent **undefined behavior (UB)**. Inspired by [Rattle](https://rattlelang.net/), `mover` aims to prove runtime contracts statically and emit optimization hints *only* where mathematically justified (or explicitly audited at trust boundaries).
 
-## Quickstart (`mover` v0.1)
+## Quickstart (`mover` v0.2)
 
 ```bash
 # Install Mojo 1.3.0, Z3, and dev tooling
 uv sync
 
-# Verify runtime contracts in a Mojo file (prints counterexamples & Axiom Audit)
-uv run mover verify tests/fixtures/valid_phase0_kernels.mojo
+# Verify pure-Mojo runtime contracts (scalar, nested loops, pointer alignment & disjointness)
+uv run mover verify benchmarks/nn_kernels/nn_kernels.mojo
 
 # Verify first, then build with sound compiler hints (-D MOVER_MODE=assume)
-uv run mover build tests/fixtures/valid_phase0_kernels.mojo -o tmp/kernels_verified
-./tmp/kernels_verified
+uv run mover build benchmarks/nn_kernels/nn_kernels.mojo -o tmp/nn_verified
+./tmp/nn_verified
+
+# Or verify/build a zero-dependency structured-comment file (for MAX forks)
+uv run mover verify --comments tests/fixtures/comment_contracts_valid.mojo
 
 # Run the full test suite and quality gates
 uv run pytest -v
@@ -33,6 +36,8 @@ prek run --all-files
 - [docs/GOALS.md](docs/GOALS.md) — Problem statement, non-goals, and success criteria
 - [docs/PROGRESS.md](docs/PROGRESS.md) — Current status, milestones, and session log
 - [docs/ROADMAP.md](docs/ROADMAP.md) — Phased plan from microbenchmarks to MAX kernel verification
-- [docs/WORKFLOW.md](docs/WORKFLOW.md) — Git conventions and agentic development workflow
-- [docs/research/01-landscape-and-design.md](docs/research/01-landscape-and-design.md) — Deep research on Rattle, Mojo/MLIR, LLVM/GPU hints, and design trade-offs
+- [docs/WORKFLOW.md](docs/WORKFLOW.md) — Git conventions, quality gates, and agentic workflow
+- [docs/research/01-landscape-and-design.md](docs/research/01-landscape-and-design.md) — Rattle, Mojo/MLIR, LLVM/GPU hints, and design trade-offs
+- [docs/research/02-phase0-hint-benchmarks.md](docs/research/02-phase0-hint-benchmarks.md) — Phase 0 CPU microbenchmarks and LLVM pitfalls
+- [docs/research/03-phase15-nn-kernels-and-hints.md](docs/research/03-phase15-nn-kernels-and-hints.md) — Verified NN kernels (`RMSNorm`, `Softmax`, `RoPE`, `MatMul`), hybrid SMT, and LLVM operand bundles
 - [docs/decisions/README.md](docs/decisions/README.md) — Architectural Decision Records (ADRs)

@@ -9,6 +9,7 @@ We record non-trivial architectural and workflow decisions here so future agents
 | [ADR-0001](ADR-0001-repo-and-agent-conventions.md) | Repository Layout, Progressive Disclosure, and Agent Conventions | Accepted | 2026-12-23 |
 | [ADR-0002](ADR-0002-contract-frontend-syntax.md) | Pure-Mojo Contract Markers as Primary Surface | Accepted | 2026-12-23 |
 | [ADR-0003](ADR-0003-phase1-verification-ir.md) | Phase 1 Verification over Unoptimized Post-Elaboration LLVM IR (`--emit llvm -g1`) with Z3 | Accepted | 2026-12-23 |
+| [ADR-0004](ADR-0004-hybrid-smt-and-operand-bundles.md) | Hybrid Overflow-Guarded SMT, Post-Dominator Pruning, and Native LLVM Operand Bundles | Accepted | 2026-12-23 |
 | [ADR-0003](ADR-0003-phase1-verification-ir.md) | Phase 1 Verification Over Post-Elaboration Unoptimized LLVM IR | Accepted | 2026-12-23 |
 
 ## Template (for new ADRs)
