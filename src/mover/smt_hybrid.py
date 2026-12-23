@@ -1,0 +1,243 @@
+"""Sound overflow-guarded `BitVec(64) -> Int` fallback solver for nonlinear index math.
+
+Why this exists:
+Z3's `BitVec(64)` solver bit-blasts 64x64 symbolic multiplication (e.g., 2D/3D
+tensor offsets `row * stride + col`) into tens of thousands of SAT clauses and
+frequently times out (>3s). Z3's nonlinear integer solver (`Int` / `nia`) solves
+the same algebraic inequalities in ~20ms.
+
+Soundness guarantee:
+We ONLY accept an `Int` proof if Z3 FIRST proves that EVERY translated 64-bit
+arithmetic operation (`add`, `sub`, `mul`, `neg`) in both the assumptions and
+the goal stays strictly within signed 64-bit bounds `[-2^63, 2^63 - 1]` under
+the assumptions. When no operation can overflow, two's-complement `BitVec(64)`
+arithmetic is mathematically identical to `Int` arithmetic on every valid input.
+Any unsupported bitvector op (arbitrary shifts, bit-twiddling, mixed bitwidths,
+unsigned comparisons) causes the translator to bail out conservatively (`None`).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Literal, cast
+
+import z3
+
+INT64_MIN = -(1 << 63)
+INT64_MAX = (1 << 63) - 1
+
+
+class _UnsupportedExpr(Exception):
+    """Raised when a Z3 BitVec expression cannot be soundly translated to Int."""
+
+
+@dataclass
+class _IntTranslator:
+    var_map: dict[str, z3.ArithRef] = field(default_factory=dict)
+    bool_map: dict[str, z3.BoolRef] = field(default_factory=dict)
+    range_bounds: list[z3.BoolRef] = field(default_factory=list)
+    overflow_checks: list[z3.BoolRef] = field(default_factory=list)
+
+    def _add_overflow_check(self, expr: z3.ArithRef) -> z3.ArithRef:
+        self.overflow_checks.append(cast(z3.BoolRef, z3.And(expr >= INT64_MIN, expr <= INT64_MAX)))
+        return expr
+
+    def translate_bool(self, expr: z3.ExprRef) -> z3.BoolRef:
+        if z3.is_true(expr):
+            return z3.BoolVal(True)
+        if z3.is_false(expr):
+            return z3.BoolVal(False)
+        if not z3.is_bool(expr):
+            raise _UnsupportedExpr(f"Expected Bool, got {expr.sort()}")
+
+        kind = expr.decl().kind()
+        if kind == z3.Z3_OP_UNINTERPRETED and expr.num_args() == 0:
+            name = expr.decl().name()
+            if name not in self.bool_map:
+                self.bool_map[name] = z3.Bool(f"int_{name}")
+            return self.bool_map[name]
+
+        if kind == z3.Z3_OP_NOT:
+            return cast(z3.BoolRef, z3.Not(self.translate_bool(expr.arg(0))))
+        if kind == z3.Z3_OP_AND:
+            return cast(z3.BoolRef, z3.And(*(self.translate_bool(c) for c in expr.children())))
+        if kind == z3.Z3_OP_OR:
+            return cast(z3.BoolRef, z3.Or(*(self.translate_bool(c) for c in expr.children())))
+        if kind == z3.Z3_OP_IMPLIES:
+            return cast(
+                z3.BoolRef,
+                z3.Implies(self.translate_bool(expr.arg(0)), self.translate_bool(expr.arg(1))),
+            )
+        if kind == z3.Z3_OP_XOR:
+            return cast(
+                z3.BoolRef,
+                z3.Xor(self.translate_bool(expr.arg(0)), self.translate_bool(expr.arg(1))),
+            )
+        if kind == z3.Z3_OP_ITE:
+            return cast(
+                z3.BoolRef,
+                z3.If(
+                    self.translate_bool(expr.arg(0)),
+                    self.translate_bool(expr.arg(1)),
+                    self.translate_bool(expr.arg(2)),
+                ),
+            )
+
+        if kind in (z3.Z3_OP_EQ, z3.Z3_OP_DISTINCT):
+            a0, a1 = expr.arg(0), expr.arg(1)
+            if z3.is_bool(a0) and z3.is_bool(a1):
+                t0, t1 = self.translate_bool(a0), self.translate_bool(a1)
+            else:
+                t0, t1 = self.translate_int(a0), self.translate_int(a1)
+            return cast(z3.BoolRef, t0 == t1 if kind == z3.Z3_OP_EQ else t0 != t1)
+
+        if kind in (z3.Z3_OP_SLEQ, z3.Z3_OP_SLT, z3.Z3_OP_SGEQ, z3.Z3_OP_SGT):
+            t0 = self.translate_int(expr.arg(0))
+            t1 = self.translate_int(expr.arg(1))
+            if kind == z3.Z3_OP_SLEQ:
+                return cast(z3.BoolRef, t0 <= t1)
+            if kind == z3.Z3_OP_SLT:
+                return cast(z3.BoolRef, t0 < t1)
+            if kind == z3.Z3_OP_SGEQ:
+                return cast(z3.BoolRef, t0 >= t1)
+            return cast(z3.BoolRef, t0 > t1)
+
+        raise _UnsupportedExpr(f"Unsupported bool op kind={kind}: {expr}")
+
+    def translate_int(self, expr: z3.ExprRef) -> z3.ArithRef:
+        if not z3.is_bv(expr) or cast(z3.BitVecRef, expr).size() != 64:
+            raise _UnsupportedExpr(f"Only 64-bit BitVec supported, got {expr.sort()}")
+
+        if z3.is_bv_value(expr):
+            return z3.IntVal(cast(z3.BitVecNumRef, expr).as_signed_long())
+
+        kind = expr.decl().kind()
+        if kind == z3.Z3_OP_UNINTERPRETED and expr.num_args() == 0:
+            name = expr.decl().name()
+            if name not in self.var_map:
+                iv = z3.Int(f"int_{name}")
+                self.var_map[name] = iv
+                self.range_bounds.append(cast(z3.BoolRef, z3.And(iv >= INT64_MIN, iv <= INT64_MAX)))
+            return self.var_map[name]
+
+        if kind == z3.Z3_OP_BADD:
+            res = self.translate_int(expr.arg(0)) + self.translate_int(expr.arg(1))
+            return self._add_overflow_check(res)
+
+        if kind == z3.Z3_OP_BSUB:
+            res = self.translate_int(expr.arg(0)) - self.translate_int(expr.arg(1))
+            return self._add_overflow_check(res)
+
+        if kind == z3.Z3_OP_BMUL:
+            res = self.translate_int(expr.arg(0)) * self.translate_int(expr.arg(1))
+            return self._add_overflow_check(res)
+
+        if kind == z3.Z3_OP_BNEG:
+            res = -self.translate_int(expr.arg(0))
+            return self._add_overflow_check(res)
+
+        if kind == z3.Z3_OP_ITE:
+            return cast(
+                z3.ArithRef,
+                z3.If(
+                    self.translate_bool(expr.arg(0)),
+                    self.translate_int(expr.arg(1)),
+                    self.translate_int(expr.arg(2)),
+                ),
+            )
+
+        # Safe constant power-of-2 bitmask: `x & (2^k - 1)` when `x >= 0` equals `x % 2^k`.
+        if kind == z3.Z3_OP_BAND:
+            lhs, rhs = expr.arg(0), expr.arg(1)
+            if z3.is_bv_value(rhs):
+                mask = cast(z3.BitVecNumRef, rhs).as_signed_long()
+                if mask > 0 and ((mask + 1) & mask) == 0:
+                    x_int = self.translate_int(lhs)
+                    # Require x >= 0 as a side-condition so unsigned bitmask == Int modulo!
+                    self.overflow_checks.append(cast(z3.BoolRef, x_int >= 0))
+                    return cast(z3.ArithRef, x_int % (mask + 1))
+
+        raise _UnsupportedExpr(f"Unsupported BV64 op kind={kind}: {expr}")
+
+
+def _has_bv_arith(expr: z3.ExprRef) -> bool:
+    """Return True if `expr` contains any potentially-overflowing BV arithmetic op."""
+    kind = expr.decl().kind()
+    if kind in (z3.Z3_OP_BADD, z3.Z3_OP_BSUB, z3.Z3_OP_BMUL, z3.Z3_OP_BNEG, z3.Z3_OP_BAND):
+        return True
+    return any(_has_bv_arith(child) for child in expr.children())
+
+
+def try_prove_bv_via_guarded_int(
+    assumptions: list[z3.BoolRef],
+    goal: z3.BoolRef,
+    named_inputs: dict[str, z3.ExprRef | z3.BoolRef],
+    *,
+    timeout_ms: int = 3000,
+) -> tuple[Literal["PROVEN", "FAILED", "UNKNOWN"], dict[str, int]]:
+    """Attempt a sound overflow-guarded Int proof when BitVec(64) returns `unknown`.
+
+    Soundness (non-circular overflow check):
+    Step 1 proves that EVERY arithmetic sub-expression in both `assumptions` and
+    `goal` stays strictly within `[INT64_MIN, INT64_MAX]` using ONLY arithmetic-free
+    atomic assumptions (such as `0 <= rows <= 1_000_000`). This avoids circularly
+    using a potentially-wrapped assumption like `rows * stride <= cap` to prove its
+    own non-overflow.
+    """
+    tr = _IntTranslator()
+    atom_int_assumptions: list[z3.BoolRef] = []
+    all_int_assumptions: list[z3.BoolRef] = []
+    try:
+        # Flatten top-level `And(...)` conjuncts so atomic bounds inside a conjunction
+        # are separated from compound arithmetic conjuncts cleanly.
+        flat_assumptions: list[z3.ExprRef] = []
+        stack: list[z3.ExprRef] = list(assumptions)
+        while stack:
+            cur = stack.pop()
+            if cur.decl().kind() == z3.Z3_OP_AND:
+                stack.extend(cur.children())
+            else:
+                flat_assumptions.append(cur)
+
+        for a in flat_assumptions:
+            ia = tr.translate_bool(a)
+            all_int_assumptions.append(ia)
+            if not _has_bv_arith(a):
+                atom_int_assumptions.append(ia)
+        int_goal = tr.translate_bool(goal)
+    except _UnsupportedExpr:
+        return "UNKNOWN", {}
+
+    # Step 1: Non-circularly prove EVERY arithmetic op stays in signed 64-bit bounds
+    # using ONLY range bounds + arithmetic-free atomic assumptions!
+    if tr.overflow_checks:
+        s_ovf = z3.Solver()
+        s_ovf.set("timeout", timeout_ms)
+        for c in [*tr.range_bounds, *atom_int_assumptions]:
+            s_ovf.add(c)
+        s_ovf.add(z3.Not(z3.And(*tr.overflow_checks)))
+        if s_ovf.check() != z3.unsat:
+            # Overflow cannot be ruled out non-circularly -> refuse to trust Int proof!
+            return "UNKNOWN", {}
+
+    # Step 2: Now that no-overflow is mathematically proved, prove the goal in Int!
+    s_goal = z3.Solver()
+    s_goal.set("timeout", timeout_ms)
+    for c in [*tr.range_bounds, *all_int_assumptions]:
+        s_goal.add(c)
+    s_goal.add(z3.Not(int_goal))
+    res = s_goal.check()
+    if res == z3.unsat:
+        return "PROVEN", {}
+    if res == z3.sat:
+        model = s_goal.model()
+        ce: dict[str, int] = {}
+        for display_name, sym in named_inputs.items():
+            if sym.num_args() == 0:
+                sym_name = sym.decl().name()
+                if sym_name in tr.var_map:
+                    val = model.evaluate(tr.var_map[sym_name], model_completion=True)
+                    if z3.is_int_value(val):
+                        ce[display_name] = cast(z3.IntNumRef, val).as_long()
+        return "FAILED", ce
+    return "UNKNOWN", {}

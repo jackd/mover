@@ -21,6 +21,8 @@ from typing import Literal, cast
 
 import z3
 
+from mover.diagnostics import extract_mojo_param_names, read_source_snippet
+from mover.smt_hybrid import try_prove_bv_via_guarded_int
 from mover.vir import (
     BasicBlock,
     BinOpInst,
@@ -122,6 +124,12 @@ class VerificationReport:
             for ob in failures:
                 loc_str = ob.loc.format() if ob.loc else "<unknown>"
                 lines.append(f"  [{ob.status}] {ob.function} ({loc_str}): {ob.detail}")
+                snippet = read_source_snippet(ob.loc)
+                if snippet is not None:
+                    code_line, caret_line = snippet
+                    lines.append(f"           {code_line}")
+                    if caret_line:
+                        lines.append(f"           {caret_line}")
                 if ob.counterexample:
                     ce = ", ".join(f"{k}={v}" for k, v in sorted(ob.counterexample.items()))
                     lines.append(f"           counterexample: {ce}")
@@ -219,6 +227,7 @@ class _NaturalLoop:
     body: set[str]  # includes header
     backedge_preds: list[str]
     entry_preds: list[str]
+    child_headers: set[str] = field(default_factory=set)  # direct nested inner loops
 
 
 def _cfg_succs(block: BasicBlock) -> list[str]:
@@ -261,6 +270,67 @@ def _compute_dominators(fn: VIRFunction) -> tuple[dict[str, set[str]], dict[str,
     return dom, preds
 
 
+def _compute_ipdom(
+    fn: VIRFunction,
+    *,
+    allowed_blocks: set[str] | None = None,
+    virtual_exit: str | None = None,
+) -> dict[str, str]:
+    """Compute immediate post-dominators (ipdom) over a function or loop body.
+
+    If `virtual_exit` is given (e.g., `loop.header` for a loop body), edges to
+    `virtual_exit` are treated as reaching the exit node.
+    """
+    bmap = fn.block_map()
+    nodes = [b.label for b in fn.blocks if allowed_blocks is None or b.label in allowed_blocks]
+    node_set = set(nodes)
+    if not nodes:
+        return {}
+
+    exit_sentinel = "__EXIT__"
+    succs: dict[str, list[str]] = {lbl: [] for lbl in nodes}
+    for lbl in nodes:
+        raw_succs = _cfg_succs(bmap[lbl])
+        if not raw_succs:
+            succs[lbl].append(exit_sentinel)
+        else:
+            for s in raw_succs:
+                if virtual_exit is not None and s == virtual_exit:
+                    succs[lbl].append(exit_sentinel)
+                elif s in node_set:
+                    succs[lbl].append(s)
+                else:
+                    succs[lbl].append(exit_sentinel)
+
+    all_nodes = node_set | {exit_sentinel}
+    pdom: dict[str, set[str]] = {lbl: set(all_nodes) for lbl in nodes}
+    pdom[exit_sentinel] = {exit_sentinel}
+
+    changed = True
+    while changed:
+        changed = False
+        for lbl in reversed(nodes):
+            if not succs[lbl]:
+                new_p = {lbl, exit_sentinel}
+            else:
+                inter = set.intersection(*(pdom[s] for s in succs[lbl]))
+                new_p = inter | {lbl}
+            if new_p != pdom[lbl]:
+                pdom[lbl] = new_p
+                changed = True
+
+    ipdom: dict[str, str] = {}
+    for lbl in nodes:
+        strict = pdom[lbl] - {lbl, exit_sentinel}
+        if not strict:
+            continue
+        # Immediate post-dominator is the strict post-dominator with the largest pdom set
+        # (equivalently, the one post-dominated by all other strict post-dominators).
+        best = max(strict, key=lambda c: len(pdom[c]))
+        ipdom[lbl] = best
+    return ipdom
+
+
 def _find_natural_loops(fn: VIRFunction) -> dict[str, _NaturalLoop]:
     dom, preds = _compute_dominators(fn)
     bmap = fn.block_map()
@@ -288,6 +358,20 @@ def _find_natural_loops(fn: VIRFunction) -> dict[str, _NaturalLoop]:
             backedge_preds=bedges,
             entry_preds=entry_preds,
         )
+
+    # Compute direct parent-child nesting between natural loops.
+    for h_in, l_in in loops.items():
+        # Find the smallest enclosing loop whose body strictly contains l_in.body.
+        enclosing = [
+            (len(l_out.body), h_out)
+            for h_out, l_out in loops.items()
+            if h_out != h_in and l_in.body < l_out.body
+        ]
+        if enclosing:
+            enclosing.sort()
+            direct_parent = enclosing[0][1]
+            loops[direct_parent].child_headers.add(h_in)
+
     return loops
 
 
@@ -384,7 +468,14 @@ def _eval_pure_inst(
         tv = _eval_operand(inst.true_val, env, fresh)
         fv = _eval_operand(inst.false_val, env, fresh)
         if inst.ty.kind == "int" and inst.ty.bits == 1:
-            env.values[inst.dest] = z3.If(cond, _as_bool(tv), _as_bool(fv))
+            tb = _as_bool(tv)
+            fb = _as_bool(fv)
+            if z3.is_false(fb):
+                env.values[inst.dest] = z3.And(cond, tb)
+            elif z3.is_true(tb):
+                env.values[inst.dest] = z3.Or(cond, fb)
+            else:
+                env.values[inst.dest] = z3.If(cond, tb, fb)
         else:
             bits = inst.ty.bits if inst.ty.kind == "int" and inst.ty.bits > 0 else 64
             env.values[inst.dest] = z3.If(cond, _as_bv(tv, bits), _as_bv(fv, bits))
@@ -580,7 +671,10 @@ class ModuleVerifier:
 
     def _is_sat(self, constraints: list[z3.BoolRef]) -> bool:
         s = z3.Solver()
-        s.set("timeout", self.timeout_ms)
+        # Snappy feasibility check: returning True on `unknown` is conservatively
+        # sound (we explore the branch rather than pruning it) and avoids wasting
+        # seconds bit-blasting nonlinear BV64 multiplication during CFG pruning.
+        s.set("timeout", min(self.timeout_ms, 150))
         for c in constraints:
             s.add(c)
         return s.check() != z3.unsat
@@ -597,7 +691,10 @@ class ModuleVerifier:
         named_inputs: dict[str, Z3Val],
     ) -> ObligationResult:
         s = z3.Solver()
-        s.set("timeout", self.timeout_ms)
+        # Use a snappy Stage-1 BitVec64 budget so nonlinear 64-bit mul queries fall
+        # through quickly to Stage 2 (sound overflow-guarded Int), while linear and
+        # bitwise BitVec64 queries still finish in <10ms.
+        s.set("timeout", min(self.timeout_ms, 500))
         for a in assumptions:
             s.add(a)
         s.add(z3.Not(goal))
@@ -622,13 +719,31 @@ class ModuleVerifier:
                 counterexample=ce,
             )
         else:
-            ob = ObligationResult(
-                kind=kind,
-                function=fn.display_name,
-                loc=loc,
-                status="UNKNOWN",
-                detail=f"{detail} (solver timeout/unknown)",
+            # Stage 2: Sound overflow-guarded Int fallback for nonlinear 64-bit index math!
+            hybrid_status, hybrid_ce = try_prove_bv_via_guarded_int(
+                assumptions, goal, named_inputs, timeout_ms=self.timeout_ms
             )
+            if hybrid_status == "PROVEN":
+                ob = ObligationResult(
+                    kind=kind, function=fn.display_name, loc=loc, status="PROVEN", detail=detail
+                )
+            elif hybrid_status == "FAILED":
+                ob = ObligationResult(
+                    kind=kind,
+                    function=fn.display_name,
+                    loc=loc,
+                    status="FAILED",
+                    detail=detail,
+                    counterexample=hybrid_ce,
+                )
+            else:
+                ob = ObligationResult(
+                    kind=kind,
+                    function=fn.display_name,
+                    loc=loc,
+                    status="UNKNOWN",
+                    detail=f"{detail} (solver timeout/unknown)",
+                )
 
         # Deduplicate identical PROVEN obligations across diamond paths, but always keep failures.
         key = (kind, fn.display_name, loc, detail)
@@ -655,12 +770,14 @@ class ModuleVerifier:
         values: dict[str, Z3Val] = {}
         named_inputs: dict[str, Z3Val] = {}
         param_syms: list[Z3Val] = []
+        src_param_names = extract_mojo_param_names(fn.loc)
         for idx, p in enumerate(fn.params):
             sym = self.fresh.for_type(p.ty, tag=f"{tag_prefix}{idx}")
             values[p.name] = sym
             param_syms.append(sym)
             if p.ty.kind == "int":
-                named_inputs[f"arg{idx}"] = sym
+                friendly = src_param_names[idx] if idx < len(src_param_names) else f"arg{idx}"
+                named_inputs[friendly] = sym
         return _SymbolicEnv(values=values, struct_fields={}, named_inputs=named_inputs), param_syms
 
     def _build_summary(self, fn: VIRFunction) -> _FunctionSummary:
@@ -1182,6 +1299,7 @@ class ModuleVerifier:
         entry_pc: list[z3.BoolRef],
         active_loops: set[str],
         path_counter: list[int],
+        continue_after_exit: bool = True,
     ) -> None:
         header_blk = bmap[loop.header]
         header_phis = [inst for inst in header_blk.instructions if isinstance(inst, PhiInst)]
@@ -1244,10 +1362,22 @@ class ModuleVerifier:
             )
             return
 
-        # 2) Trace all acyclic paths through loop body (body_entry -> backedge to header).
+        # 2) Precompute loop-body blocks that can reach either a contract/checked-call
+        # or the loop header backedge, plus immediate post-dominators for sound
+        # collapsing of obligation-free boilerplate diamonds (e.g. Span panic formatters).
+        loop_useful = self._loop_useful_blocks(bmap, loops, loop)
+        loop_ipdom = _compute_ipdom(
+            fn, allowed_blocks=loop.body - {loop.header}, virtual_exit=loop.header
+        )
+
+        # Trace all acyclic paths through loop body (body_entry -> backedge to header),
+        # stepping over direct child loops (which are verified recursively in step 5).
         body_paths_base = self._trace_loop_body(
             bmap=bmap,
+            loops=loops,
             loop=loop,
+            useful=loop_useful,
+            ipdom=loop_ipdom,
             start_label=body_entry,
             prev_label=loop.header,
             env=base_env,
@@ -1255,43 +1385,101 @@ class ModuleVerifier:
         )
         body_paths_havoc = self._trace_loop_body(
             bmap=bmap,
+            loops=loops,
             loop=loop,
+            useful=loop_useful,
+            ipdom=loop_ipdom,
             start_label=body_entry,
             prev_label=loop.header,
             env=havoc_env,
             pc=[*entry_pc, havoc_guard],
         )
 
-        # 3) Auto-infer monotone lower-bound invariants (`phi >= 0`) and VERIFY them with Z3!
+        # Collect constant positive strides added to loop phis for modular auto-invariants.
+        detected_strides: dict[str, set[int]] = {}
+        for blk_lbl in loop.body:
+            if blk_lbl not in bmap:
+                continue
+            for inst in bmap[blk_lbl].instructions:
+                if isinstance(inst, BinOpInst) and inst.op == "add":
+                    if (
+                        inst.lhs.var in phi_havoc_syms
+                        and inst.rhs.const_int is not None
+                        and inst.rhs.const_int > 1
+                    ):
+                        detected_strides.setdefault(inst.lhs.var, set()).add(inst.rhs.const_int)
+                    elif (
+                        inst.rhs.var in phi_havoc_syms
+                        and inst.lhs.const_int is not None
+                        and inst.lhs.const_int > 1
+                    ):
+                        detected_strides.setdefault(inst.rhs.var, set()).add(inst.lhs.const_int)
+
+        # 3) Auto-infer monotone lower-bound (`phi >= start`) and step congruence
+        # (`(phi - start) % step == 0`) invariants — ONLY assumed if Z3 proves both
+        # base case and inductive backedge preservation!
         verified_auto_invs: list[z3.BoolRef] = []
         for phi in header_phis:
             if phi.ty.kind != "int" or phi.ty.bits <= 1:
                 continue
             bits = phi.ty.bits
-            e_val = entry_phi_vals[phi.dest]
+            e_bv = _as_bv(entry_phi_vals[phi.dest], bits)
             h_sym = _as_bv(phi_havoc_syms[phi.dest], bits)
-            # Candidate: phi >= entry_val (e.g. `i >= 0` for `for i in range(n)`).
-            e_bv = _as_bv(e_val, bits)
-            cand_base = cast(z3.BoolRef, e_bv >= e_bv)  # trivially true
-            cand_havoc = cast(z3.BoolRef, h_sym >= e_bv)
-            # Verify preservation along every backedge path!
-            all_preserved = bool(body_paths_havoc)
-            for bpath in body_paths_havoc:
-                if bpath.backedge_from is None:
-                    continue
-                next_val = self._eval_phi(phi, bpath.backedge_from, bpath.end_env)
-                next_bv = _as_bv(next_val, bits)
-                cand_next = cast(z3.BoolRef, next_bv >= e_bv)
-                s = z3.Solver()
-                s.set("timeout", self.timeout_ms)
-                for a in [*bpath.path_pc, cand_havoc]:
-                    s.add(a)
-                s.add(z3.Not(cand_next))
-                if s.check() != z3.unsat:
-                    all_preserved = False
-                    break
-            if all_preserved and self._is_sat([*entry_pc, cand_base]):
-                verified_auto_invs.append(cand_havoc)
+
+            candidates: list[tuple[z3.BoolRef, z3.BoolRef, int | None]] = [
+                # (havoc_pred, dummy_marker, None => lower bound)
+                (cast(z3.BoolRef, h_sym >= e_bv), cast(z3.BoolRef, e_bv >= e_bv), None)
+            ]
+            for stride in sorted(detected_strides.get(phi.dest, ())):
+                if (stride & (stride - 1)) == 0:
+                    mask = z3.BitVecVal(stride - 1, bits)
+                    z0 = z3.BitVecVal(0, bits)
+                    candidates.append(
+                        (
+                            cast(z3.BoolRef, ((h_sym - e_bv) & mask) == z0),
+                            cast(z3.BoolRef, z3.BoolVal(True)),
+                            stride,
+                        )
+                    )
+                else:
+                    sv = z3.BitVecVal(stride, bits)
+                    z0 = z3.BitVecVal(0, bits)
+                    candidates.append(
+                        (
+                            cast(z3.BoolRef, z3.SRem(h_sym - e_bv, sv) == z0),
+                            cast(z3.BoolRef, z3.BoolVal(True)),
+                            stride,
+                        )
+                    )
+
+            for cand_havoc, cand_base, stride_opt in candidates:
+                all_preserved = bool(body_paths_havoc)
+                for bpath in body_paths_havoc:
+                    if bpath.backedge_from is None:
+                        continue
+                    next_bv = _as_bv(self._eval_phi(phi, bpath.backedge_from, bpath.end_env), bits)
+                    if stride_opt is None:
+                        cand_next = cast(z3.BoolRef, next_bv >= e_bv)
+                    elif (stride_opt & (stride_opt - 1)) == 0:
+                        mask = z3.BitVecVal(stride_opt - 1, bits)
+                        cand_next = cast(
+                            z3.BoolRef, ((next_bv - e_bv) & mask) == z3.BitVecVal(0, bits)
+                        )
+                    else:
+                        sv = z3.BitVecVal(stride_opt, bits)
+                        cand_next = cast(
+                            z3.BoolRef, z3.SRem(next_bv - e_bv, sv) == z3.BitVecVal(0, bits)
+                        )
+                    s = z3.Solver()
+                    s.set("timeout", min(self.timeout_ms, 500))
+                    for a in [*bpath.path_pc, *verified_auto_invs, cand_havoc]:
+                        s.add(a)
+                    s.add(z3.Not(cand_next))
+                    if s.check() != z3.unsat:
+                        all_preserved = False
+                        break
+                if all_preserved and self._is_sat([*entry_pc, cand_base]):
+                    verified_auto_invs.append(cand_havoc)
 
         # 4) Verify explicit `mover.invariant(...)` base case on entry!
         for bpath in body_paths_base:
@@ -1352,6 +1540,23 @@ class ModuleVerifier:
             for call_inst in bpath.calls:
                 self._handle_call(fn, call_inst, bpath.end_env, step_pc)
 
+            # Recursively verify any direct nested child loops encountered on this path,
+            # inheriting all proven outer-loop facts (`step_pc`)!
+            for inner_hdr, inner_pred, inner_env, inner_pc in bpath.inner_loops:
+                self._verify_loop(
+                    fn=fn,
+                    bmap=bmap,
+                    loops=loops,
+                    relevant=relevant,
+                    loop=loops[inner_hdr],
+                    entry_pred=inner_pred,
+                    entry_env=inner_env,
+                    entry_pc=[*step_pc, *inner_pc],
+                    active_loops=active_loops | {loop.header},
+                    path_counter=path_counter,
+                    continue_after_exit=False,
+                )
+
             # Backedge preservation check for every explicit invariant (if loop continues).
             if bpath.backedge_from is not None and bpath.invariants:
                 next_phis: dict[str, Z3Val] = {
@@ -1367,7 +1572,10 @@ class ModuleVerifier:
                         _eval_pure_inst(inst, next_env, self.fresh)
                     next_paths = self._trace_loop_body(
                         bmap=bmap,
+                        loops=loops,
                         loop=loop,
+                        useful=loop_useful,
+                        ipdom=loop_ipdom,
                         start_label=body_entry,
                         prev_label=loop.header,
                         env=next_env,
@@ -1388,26 +1596,105 @@ class ModuleVerifier:
                             )
 
         # 6) Continue verification after loop exit (`Not(havoc_guard)`).
-        exit_pc = [*entry_pc, *verified_auto_invs, z3.Not(havoc_guard)]
-        if exit_target in relevant and self._is_sat(exit_pc):
-            self._exec_block(
-                fn=fn,
-                bmap=bmap,
-                loops=loops,
-                relevant=relevant,
-                block_label=exit_target,
-                prev_label=loop.header,
-                env=havoc_env,
-                pc=exit_pc,
-                active_loops=active_loops | {loop.header},
-                path_counter=path_counter,
-            )
+        if continue_after_exit:
+            exit_pc = [*entry_pc, *verified_auto_invs, z3.Not(havoc_guard)]
+            if exit_target in relevant and self._is_sat(exit_pc):
+                self._exec_block(
+                    fn=fn,
+                    bmap=bmap,
+                    loops=loops,
+                    relevant=relevant,
+                    block_label=exit_target,
+                    prev_label=loop.header,
+                    env=havoc_env,
+                    pc=exit_pc,
+                    active_loops=active_loops | {loop.header},
+                    path_counter=path_counter,
+                )
+
+    def _loop_useful_blocks(
+        self,
+        bmap: dict[str, BasicBlock],
+        loops: dict[str, _NaturalLoop],
+        loop: _NaturalLoop,
+    ) -> set[str]:
+        """Return loop blocks that can reach the backedge, a child loop, or an obligation."""
+        preds_in: dict[str, list[str]] = {lbl: [] for lbl in loop.body}
+        seeds: set[str] = {loop.header, *loop.backedge_preds, *loop.child_headers}
+        for lbl in loop.body:
+            blk = bmap.get(lbl)
+            if blk is None:
+                continue
+            for inst in blk.instructions:
+                if isinstance(inst, ContractInst):
+                    seeds.add(lbl)
+                elif isinstance(inst, CallInst):
+                    csum = self._summaries.get(inst.callee)
+                    if csum is not None and csum.requires_formulas:
+                        seeds.add(lbl)
+            for succ in _cfg_succs(blk):
+                if succ in preds_in:
+                    preds_in[succ].append(lbl)
+
+        useful = set(seeds)
+        worklist = list(seeds)
+        while worklist:
+            cur = worklist.pop()
+            for p in preds_in.get(cur, []):
+                if p not in useful:
+                    useful.add(p)
+                    worklist.append(p)
+        return useful
+
+    def _can_collapse_diamond(
+        self,
+        bmap: dict[str, BasicBlock],
+        loop: _NaturalLoop,
+        branch_blk: str,
+        join_blk: str,
+    ) -> bool:
+        """Return True iff every block strictly between `branch_blk` and `join_blk`
+        inside `loop.body` is free of contracts, user calls, child loops, and exits,
+        and `join_blk` has no phis depending on the skipped region.
+        """
+        blk = bmap[branch_blk]
+        visited: set[str] = set()
+        stack = [s for s in _cfg_succs(blk) if s != join_blk]
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            if cur == loop.header or cur not in loop.body or cur in loop.child_headers:
+                return False
+            visited.add(cur)
+            cblk = bmap.get(cur)
+            if cblk is None:
+                return False
+            for inst in cblk.instructions:
+                if isinstance(inst, ContractInst):
+                    return False
+                if isinstance(inst, CallInst) and inst.callee in self._summaries:
+                    return False
+            succs = _cfg_succs(cblk)
+            if not succs:
+                return False
+            for s in succs:
+                if s != join_blk:
+                    stack.append(s)
+        # Ensure `join_blk` does not need concrete incoming values from skipped blocks.
+        jblk = bmap.get(join_blk)
+        if jblk is None:
+            return False
+        return all(not isinstance(inst, PhiInst) for inst in jblk.instructions)
 
     def _trace_loop_body(
         self,
         *,
         bmap: dict[str, BasicBlock],
+        loops: dict[str, _NaturalLoop],
         loop: _NaturalLoop,
+        useful: set[str],
+        ipdom: dict[str, str],
         start_label: str,
         prev_label: str,
         env: _SymbolicEnv,
@@ -1416,7 +1703,10 @@ class ModuleVerifier:
         results: list[_LoopBodyPath] = []
         self._trace_loop_body_rec(
             bmap=bmap,
+            loops=loops,
             loop=loop,
+            useful=useful,
+            ipdom=ipdom,
             block_label=start_label,
             prev_label=prev_label,
             env=env,
@@ -1426,6 +1716,7 @@ class ModuleVerifier:
             ensures=[],
             axioms=[],
             calls=[],
+            inner_loops=[],
             out=results,
             depth=0,
         )
@@ -1435,7 +1726,10 @@ class ModuleVerifier:
         self,
         *,
         bmap: dict[str, BasicBlock],
+        loops: dict[str, _NaturalLoop],
         loop: _NaturalLoop,
+        useful: set[str],
+        ipdom: dict[str, str],
         block_label: str,
         prev_label: str,
         env: _SymbolicEnv,
@@ -1445,11 +1739,71 @@ class ModuleVerifier:
         ensures: list[tuple[ContractInst, z3.BoolRef]],
         axioms: list[ContractInst],
         calls: list[CallInst],
+        inner_loops: list[tuple[str, str, _SymbolicEnv, list[z3.BoolRef]]],
         out: list[_LoopBodyPath],
         depth: int,
     ) -> None:
-        if depth > 32 or len(out) > 64 or block_label not in bmap:
+        if depth > 32 or len(out) > 64 or block_label not in bmap or block_label not in useful:
             return
+
+        # If we reach a direct nested child loop header, record it for recursive
+        # verification, havoc its loop-carried phis, and continue from its exit block!
+        if block_label in loop.child_headers and block_label in loops:
+            inner = loops[block_label]
+            inner_hdr_blk = bmap[inner.header]
+            next_inner_loops = [
+                *inner_loops,
+                (inner.header, prev_label, env.copy(), list(pc)),
+            ]
+            after_env = env.copy()
+            for inst in inner_hdr_blk.instructions:
+                if isinstance(inst, PhiInst):
+                    after_env.values[inst.dest] = self.fresh.for_type(
+                        inst.ty, tag=f"inner_{inst.dest.lstrip('%')}"
+                    )
+            term = inner_hdr_blk.terminator
+            inner_exit: str | None = None
+            if isinstance(term, CondBrTerm):
+                if term.true_target not in inner.body:
+                    inner_exit = term.true_target
+                elif term.false_target not in inner.body:
+                    inner_exit = term.false_target
+            if inner_exit is not None and inner_exit in loop.body:
+                self._trace_loop_body_rec(
+                    bmap=bmap,
+                    loops=loops,
+                    loop=loop,
+                    useful=useful,
+                    ipdom=ipdom,
+                    block_label=inner_exit,
+                    prev_label=inner.header,
+                    env=after_env,
+                    pc=pc,
+                    invariants=invariants,
+                    proves=proves,
+                    ensures=ensures,
+                    axioms=axioms,
+                    calls=calls,
+                    inner_loops=next_inner_loops,
+                    out=out,
+                    depth=depth + 1,
+                )
+            else:
+                out.append(
+                    _LoopBodyPath(
+                        backedge_from=None,
+                        end_env=after_env,
+                        path_pc=pc,
+                        invariants=invariants,
+                        proves=proves,
+                        ensures=ensures,
+                        axioms=axioms,
+                        calls=calls,
+                        inner_loops=next_inner_loops,
+                    )
+                )
+            return
+
         blk = bmap[block_label]
         cur_env = env.copy()
         cur_pc = list(pc)
@@ -1458,6 +1812,7 @@ class ModuleVerifier:
         cur_ens = list(ensures)
         cur_axioms = list(axioms)
         cur_calls = list(calls)
+        cur_inner = list(inner_loops)
 
         for inst in blk.instructions:
             if isinstance(inst, PhiInst):
@@ -1495,12 +1850,16 @@ class ModuleVerifier:
                         ensures=cur_ens,
                         axioms=cur_axioms,
                         calls=cur_calls,
+                        inner_loops=cur_inner,
                     )
                 )
             elif term.target in loop.body:
                 self._trace_loop_body_rec(
                     bmap=bmap,
+                    loops=loops,
                     loop=loop,
+                    useful=useful,
+                    ipdom=ipdom,
                     block_label=term.target,
                     prev_label=block_label,
                     env=cur_env,
@@ -1510,11 +1869,11 @@ class ModuleVerifier:
                     ensures=cur_ens,
                     axioms=cur_axioms,
                     calls=cur_calls,
+                    inner_loops=cur_inner,
                     out=out,
                     depth=depth + 1,
                 )
             else:
-                # Early exit from loop body
                 out.append(
                     _LoopBodyPath(
                         backedge_from=None,
@@ -1525,9 +1884,35 @@ class ModuleVerifier:
                         ensures=cur_ens,
                         axioms=cur_axioms,
                         calls=cur_calls,
+                        inner_loops=cur_inner,
                     )
                 )
         elif isinstance(term, CondBrTerm):
+            # Soundly collapse obligation-free boilerplate diamonds (such as inlined
+            # `Span.__getitem__` bounds-error formatters) directly to their join block!
+            join = ipdom.get(block_label)
+            if join is not None and self._can_collapse_diamond(bmap, loop, block_label, join):
+                self._trace_loop_body_rec(
+                    bmap=bmap,
+                    loops=loops,
+                    loop=loop,
+                    useful=useful,
+                    ipdom=ipdom,
+                    block_label=join,
+                    prev_label=block_label,
+                    env=cur_env,
+                    pc=cur_pc,
+                    invariants=cur_invs,
+                    proves=cur_proves,
+                    ensures=cur_ens,
+                    axioms=cur_axioms,
+                    calls=cur_calls,
+                    inner_loops=cur_inner,
+                    out=out,
+                    depth=depth + 1,
+                )
+                return
+
             c = _as_bool(_eval_operand(term.cond, cur_env, self.fresh))
             for tgt, branch_c in ((term.true_target, c), (term.false_target, z3.Not(c))):
                 next_pc = [*cur_pc, branch_c]
@@ -1542,12 +1927,16 @@ class ModuleVerifier:
                             ensures=cur_ens,
                             axioms=cur_axioms,
                             calls=cur_calls,
+                            inner_loops=cur_inner,
                         )
                     )
-                elif tgt in loop.body:
+                elif tgt in loop.body and tgt in useful:
                     self._trace_loop_body_rec(
                         bmap=bmap,
+                        loops=loops,
                         loop=loop,
+                        useful=useful,
+                        ipdom=ipdom,
                         block_label=tgt,
                         prev_label=block_label,
                         env=cur_env,
@@ -1557,6 +1946,7 @@ class ModuleVerifier:
                         ensures=cur_ens,
                         axioms=cur_axioms,
                         calls=cur_calls,
+                        inner_loops=cur_inner,
                         out=out,
                         depth=depth + 1,
                     )
@@ -1571,6 +1961,7 @@ class ModuleVerifier:
                             ensures=cur_ens,
                             axioms=cur_axioms,
                             calls=cur_calls,
+                            inner_loops=cur_inner,
                         )
                     )
         else:
@@ -1584,6 +1975,7 @@ class ModuleVerifier:
                     ensures=cur_ens,
                     axioms=cur_axioms,
                     calls=cur_calls,
+                    inner_loops=cur_inner,
                 )
             )
 
@@ -1598,6 +1990,7 @@ class _LoopBodyPath:
     ensures: list[tuple[ContractInst, z3.BoolRef]]
     axioms: list[ContractInst]
     calls: list[CallInst]
+    inner_loops: list[tuple[str, str, _SymbolicEnv, list[z3.BoolRef]]] = field(default_factory=list)
 
 
 def verify_module(

@@ -38,7 +38,8 @@ def test_bug_missing_guard_fails_with_zero_counterexample(tmp_path: Path) -> Non
     failures = [ob for ob in report.obligations if ob.status == "FAILED"]
     assert len(failures) == 1
     assert failures[0].kind == "call_requires"
-    assert failures[0].counterexample.get("arg0") == 0
+    assert failures[0].counterexample.get("n") == 0
+    assert "return needs_positive(n)" in report.format_text()
 
 
 def test_bug_signed_overflow_fails_with_int64_max(tmp_path: Path) -> None:
@@ -46,7 +47,7 @@ def test_bug_signed_overflow_fails_with_int64_max(tmp_path: Path) -> None:
     assert not report.ok
     failures = [ob for ob in report.obligations if ob.status == "FAILED"]
     assert len(failures) == 1
-    assert failures[0].counterexample.get("arg0") == (1 << 63) - 1
+    assert failures[0].counterexample.get("x") == (1 << 63) - 1
 
 
 def test_bug_off_by_one_loop_fails(tmp_path: Path) -> None:
@@ -61,7 +62,7 @@ def test_bug_bad_ensures_fails_at_zero(tmp_path: Path) -> None:
     failures = [ob for ob in report.obligations if ob.status == "FAILED"]
     assert len(failures) == 1
     assert failures[0].kind == "ensures"
-    assert failures[0].counterexample.get("arg0") == 0
+    assert failures[0].counterexample.get("x") == 0
 
 
 def test_verified_build_refuses_buggy_program(tmp_path: Path) -> None:
@@ -120,3 +121,18 @@ def test_debug_assert_mode_builds_and_runs(tmp_path: Path) -> None:
 def test_cli_verify_exit_codes(tmp_path: Path) -> None:
     assert cli_main(["verify", str(FIXTURES / "valid_interproc.mojo"), "--json"]) == 0
     assert cli_main(["verify", str(FIXTURES / "bug_missing_guard.mojo")]) == 1
+
+
+def test_nested_2d_and_strided_loops_verify(tmp_path: Path) -> None:
+    report = verify_file(FIXTURES / "valid_nested_and_strided.mojo", cache_dir=tmp_path)
+    assert report.ok, report.format_text()
+    assert report.proven_count >= 4
+    assert report.axioms == []
+    assert report.entrypoint_preconditions == []
+
+
+def test_bug_nested_2d_oob_caught(tmp_path: Path) -> None:
+    report = verify_file(FIXTURES / "bug_nested_2d_oob.mojo", cache_dir=tmp_path)
+    assert not report.ok
+    assert report.failed_count >= 1
+    assert "prove(off >= 0 and off < len(buf))" in report.format_text()
