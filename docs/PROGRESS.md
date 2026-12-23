@@ -4,8 +4,8 @@
 
 ## Current State
 
-- **Active Phase:** Phase 0 — Setup & Hint-Effectiveness Study (ready to begin)
-- **Overall Status:** Repository bootstrapped; initial deep research and roadmap complete; awaiting alignment on open questions and local toolchain check (`mojo`, `python3`/`z3`, target hardware).
+- **Active Phase:** Phase 0 — Setup & Hint-Effectiveness Study (in progress)
+- **Overall Status:** Bootstrap & contract syntax design (ADR-0002) complete. Initializing `uv` + Mojo toolchain and target-aware (local CPU + remote NVIDIA GPU) Phase 0 microbenchmarks.
 
 ## Milestone Checklist
 
@@ -16,21 +16,20 @@
 - [x] Document goals (`docs/GOALS.md`), git/agent workflow & quality gates (`docs/WORKFLOW.md`), and ADR framework (`docs/decisions/`)
 - [x] Complete initial landscape & architecture research (`docs/research/01-landscape-and-design.md`)
 - [x] Draft phased implementation roadmap (`docs/ROADMAP.md`)
+- [x] Record ADR-0002: Pure-Mojo contract markers as primary surface (scalar/index `requires`/`ensures` first; optional comment desugaring later for MAX forks)
 
-### Phase 0: Hint-Effectiveness Study (Next)
-- [ ] Check available local/remote hardware & toolchain (Mojo version, CPU/GPU target, `uv` / Z3)
-- [ ] Build 4–5 small Mojo kernel microbenchmarks covering the main hint categories (alignment/vectorization, bounds-check elimination, divisibility/modulo, pointer disjointness)
+### Phase 0: Hint-Effectiveness Study (In Progress)
+- [x] Author `pyproject.toml` (unified `uv` manifest for `mojo`, `z3-solver`, `ruff`, `ty`, `pytest`) + minimal `src/mover` / `tests` scaffold
+- [ ] Run `uv sync`, `prek install`, and verify `uv run mojo --version`, `ruff`, `ty`, `pytest` *(blocked: `uv` and `prek` are not on the agent's non-login shell `PATH`)*
+- [ ] Build target-aware (CPU + NVIDIA GPU) Mojo microbenchmarks covering key hint categories (divisibility/vectorization, bounds-check elimination, division/modulo strength reduction, alignment, pointer disjointness)
 - [ ] Compare `assume(bool)` vs LLVM operand bundles (`__mlir_op` / attributes) in `--emit=llvm` and `--emit=asm`
-- [ ] Record findings and finalize Phase 1 design decisions (ADRs for contract syntax + IR layer)
+- [ ] Record findings in `docs/research/02-phase0-hint-benchmarks.md` and lock Phase 1 IR target (ADR-0003)
 
-## Open Questions for Alignment
+## Resolved Alignment Decisions (2026-12-23)
 
-1. **Target hardware for benchmarking:** Are we initially benchmarking on local Apple Silicon CPU (macOS), a remote NVIDIA/AMD GPU box, or CPU first + GPU later?
-2. **Contract syntax preference:** After reviewing [docs/research/01-landscape-and-design.md](research/01-landscape-and-design.md#5-architectural-design-space), do you prefer:
-   - Pure-Mojo contract markers (`mover.requires(...)` / `mover.ensures(...)`) — typechecked by Mojo and automatically aware of `comptime` parameters & `TileTensor`, OR
-   - Structured comments (`# @requires ...`) — invisible to stock Mojo without importing anything, OR
-   - Hybrid?
-3. **Toolchain setup:** Is `mojo` / `pixi` already installed in the shell environment (or should we manage the project environment with `pixi.toml` inside the repo)?
+1. **Target hardware:** Multi-target — design Phase 0 benchmarks to run locally on Apple Silicon CPU **and** on remote NVIDIA GPUs (e.g., Google-hosted agents with NVIDIA GPUs).
+2. **Contract frontend (ADR-0002):** Pure-Mojo markers primary (`mover.requires(...)` / `mover.ensures(...)`, with optional `debug_assert` mode); optional comment desugaring later if needed for zero-dep MAX forks. Phase 1–2 focus on scalar/index `requires`/`ensures` (ranges, divisibility, non-zero, overflow).
+3. **Toolchain:** Manage Python in-repo via `uv` (`pyproject.toml` + `uv.lock`) and Mojo via in-repo environment config (`pixi.toml` or detected `mojo`).
 
 ## Session Log
 

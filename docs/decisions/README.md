@@ -7,6 +7,7 @@ We record non-trivial architectural and workflow decisions here so future agents
 | ID | Title | Status | Date |
 | :--- | :--- | :--- | :--- |
 | [ADR-0001](ADR-0001-repo-and-agent-conventions.md) | Repository Layout, Progressive Disclosure, and Agent Conventions | Accepted | 2026-12-23 |
+| [ADR-0002](ADR-0002-contract-frontend-syntax.md) | Pure-Mojo Contract Markers as Primary Surface | Accepted | 2026-12-23 |
 
 ## Template (for new ADRs)
 
