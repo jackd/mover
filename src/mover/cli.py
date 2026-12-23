@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from mover.diff import CodegenDiffReport, diff_verified
 from mover.pipeline import MojoCompileError, build_verified, verify_file
 from mover.prover import VerificationReport
 
@@ -98,6 +99,21 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_build.add_argument("--json", dest="as_json", action="store_true")
 
+    p_diff = sub.add_parser(
+        "diff",
+        help="Verify contracts, then diff emitted assembly between MOVER_MODE=off and assume.",
+    )
+    p_diff.add_argument("source", type=Path, help="Path to the .mojo source file.")
+    p_diff.add_argument("-O", "--opt-level", type=int, default=3)
+    p_diff.add_argument("-I", "--include", dest="includes", type=Path, action="append", default=[])
+    p_diff.add_argument("--timeout-ms", type=int, default=5000)
+    p_diff.add_argument(
+        "--comments",
+        action="store_true",
+        help="Desugar `# @requires` / `# @ensures` / `# @axiom` comment contracts first.",
+    )
+    p_diff.add_argument("--json", dest="as_json", action="store_true")
+
     return parser
 
 
@@ -113,6 +129,33 @@ def main(argv: list[str] | None = None) -> int:
                 timeout_ms=args.timeout_ms,
                 desugar_comments=args.comments,
             )
+        elif args.command == "diff":
+            diff_report: CodegenDiffReport = diff_verified(
+                args.source,
+                opt_level=args.opt_level,
+                include_dirs=args.includes,
+                timeout_ms=args.timeout_ms,
+                desugar_comments=args.comments,
+            )
+            if args.as_json:
+                payload = _report_to_dict(diff_report.verification)
+                payload["codegen_diff"] = [
+                    {
+                        "function": r.display_name,
+                        "base_insns": r.base_insns,
+                        "verified_insns": r.verified_insns,
+                        "delta_pct": round(r.insn_delta_pct, 2),
+                        "base_divs": r.base_divs,
+                        "verified_divs": r.verified_divs,
+                        "base_branches": r.base_branches,
+                        "verified_branches": r.verified_branches,
+                    }
+                    for r in diff_report.rows
+                ]
+                print(json.dumps(payload, indent=2))
+            else:
+                print(diff_report.format_markdown())
+            return 0 if diff_report.verification.ok else 1
         else:
             report = build_verified(
                 args.source,
