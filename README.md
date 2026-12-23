@@ -8,18 +8,27 @@ Mojo 1.0 already excels at **compile-time** constraints (`where` clauses and `co
 
 Writing manual `assume(...)` calls to help the optimizer is error-prone: a single violated assumption introduces silent **undefined behavior (UB)**. Inspired by [Rattle](https://rattlelang.net/), `mover` aims to prove runtime contracts statically and emit optimization hints *only* where mathematically justified (or explicitly audited at trust boundaries).
 
-## Quickstart (`mover` v0.2)
+## Quickstart (`mover` v0.3)
 
 ```bash
 # Install Mojo 1.3.0, Z3, and dev tooling
 uv sync
 
-# Verify pure-Mojo runtime contracts (scalar, nested loops, pointer alignment & disjointness)
-uv run mover verify benchmarks/nn_kernels/nn_kernels.mojo
+# Verify pure-Mojo runtime contracts (nested loops, pointers, zero-axiom sub-slices)
+uv run mover verify benchmarks/nn_kernels/tile_attention_swiglu.mojo
+
+# Verify with strict CI policies (zero axioms, zero compiler-hint warnings)
+uv run mover verify --forbid-axioms --deny-warnings tests/fixtures/valid_slice_disjoint.mojo
+
+# Verify and inspect per-function assembly diff (MOVER_MODE=off vs MOVER_MODE=assume)
+uv run mover diff benchmarks/nn_kernels/tile_attention_swiglu.mojo
 
 # Verify first, then build with sound compiler hints (-D MOVER_MODE=assume)
 uv run mover build benchmarks/nn_kernels/nn_kernels.mojo -o tmp/nn_verified
 ./tmp/nn_verified
+
+# Run the unified 6-kernel NN benchmark & verification report
+uv run python benchmarks/run_all.py
 
 # Or verify/build a zero-dependency structured-comment file (for MAX forks)
 uv run mover verify --comments tests/fixtures/comment_contracts_valid.mojo
@@ -40,4 +49,5 @@ prek run --all-files
 - [docs/research/01-landscape-and-design.md](docs/research/01-landscape-and-design.md) — Rattle, Mojo/MLIR, LLVM/GPU hints, and design trade-offs
 - [docs/research/02-phase0-hint-benchmarks.md](docs/research/02-phase0-hint-benchmarks.md) — Phase 0 CPU microbenchmarks and LLVM pitfalls
 - [docs/research/03-phase15-nn-kernels-and-hints.md](docs/research/03-phase15-nn-kernels-and-hints.md) — Verified NN kernels (`RMSNorm`, `Softmax`, `RoPE`, `MatMul`), hybrid SMT, and LLVM operand bundles
+- [docs/research/04-tile-kernels-lints-and-soundness.md](docs/research/04-tile-kernels-lints-and-soundness.md) — `TileView2D` SwiGLU, 4-loop MHA `QK^T`, compiler-hint lints, and differential soundness fuzzing
 - [docs/decisions/README.md](docs/decisions/README.md) — Architectural Decision Records (ADRs)

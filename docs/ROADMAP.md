@@ -48,25 +48,35 @@
 
 ---
 
-## Phase 1.75: Remote NVIDIA GPU Validation & GPU/Slice Modeling *(Next)*
+## Phase 1.75: Transformer Kernels, Hint Workbench & Remote NVIDIA GPU Validation *(CPU/Prover Work Complete; GPU Hardware Run Pending Remote Host)*
 
-**Goal:** Validate `mover`'s verified hints on real NVIDIA GPU hardware (remote GPU agent with `max` installed) and add the two remaining kernel-level verification primitives needed for real MAX GPU kernels.
+**Goal:** Add the remaining kernel-level verification primitives needed for real MAX transformer & GPU kernels (sub-slice disjointness, GPU launch coordinates + divergence lint, pure-function hazard lint, `mover diff`, strict CI policies), then validate on real NVIDIA GPU hardware (remote GPU agent with `max` installed).
 
-### Deliverables
+### Completed Deliverables (Local CPU & Prover)
+1. **Zero-axiom sub-slice interval disjointness (`requires_disjoint_slices`, `prove_disjoint_slices`):**
+   - Tracks `(addr, base_id, relative_byte_offset)` across `getelementptr` and `Span` views, proving non-overlapping splits inside the *same* allocation (e.g., fused SwiGLU `gate`/`up` rows) with zero trusted axioms.
+2. **`TileView2D` SwiGLU & 4-loop Multi-Head Attention `QK^T` (`benchmarks/nn_kernels/tile_attention_swiglu.mojo`, `benchmarks/run_all.py`):**
+   - Verified `TileView2D[origin]` dynamic strided struct (`swiglu_fused_kernel`: -13.5% insns, 6 → 3 branches) and 4-level nested `mha_qk_scores_kernel` (**1.37x** speedup, -15.3% insns, 14 → 10 branches on Apple M4).
+   - Unified benchmark harness (`benchmarks/run_all.py`) automating `mover verify`, `mover diff`, timing, and bit-exact checksum checks across all 6 NN kernels.
+3. **GPU launch-coordinate bounds & static compiler-hint hazard lints:**
+   - `mojo/mover/gpu.mojo` (`gpu_launch_bounds`, `mark_divergent`) and `src/mover/divergence.py` (`[WARN: DIVERGENT_ASSUME]` for explicit markers + NVPTX/AMDGPU thread-ID intrinsics).
+   - `src/mover/lints.py` (`[WARN: PURE_FN_ASSUME]`) catching Phase 0 Pitfall 1 on pure non-inlined helpers.
+4. **Prover completeness & soundness hardening ([ADR-0005](decisions/ADR-0005-subslice-gpu-and-cli-workbench.md), [Research Note 04](research/04-tile-kernels-lints-and-soundness.md)):**
+   - Stratified non-circular overflow promotion + sign-guarded `sdiv`/`srem`/`shl`/`ashr`/`lshr` in `src/mover/smt_hybrid.py`.
+   - Loop-exit upper-bound & unconditional invariant propagation + interprocedural `ensures` export for loop-bearing functions.
+   - `mover diff` CLI command (`src/mover/diff.py`), `--forbid-axioms` / `--deny-warnings` strict CI policy flags, and randomized differential soundness fuzz testing (`tests/test_soundness_fuzz.py`).
+5. **Remote NVIDIA GPU runbook (`benchmarks/gpu_kernels/README.md`):**
+   - Ready-to-run step-by-step instructions for remote GPU agents with `max` installed.
+
+### Remaining Deliverables (Requires Remote NVIDIA GPU Host with `max`)
 1. **NVIDIA GPU benchmark harness (`benchmarks/gpu_kernels/`):**
-   - Mirror Phase 0 + our 4 NN kernels (`RMSNorm`, `Softmax`, `RoPE`, `MatMul`) as NVPTX (`sm_80`/`sm_90`) GPU kernels.
+   - Mirror Phase 0 + our verified NN kernels (`RMSNorm`, `Softmax`, `RoPE`, `MatMul`, `SwiGLU`, `MHA QK^T`) as NVPTX (`sm_80`/`sm_90`) GPU kernels.
    - Measure PTX instruction count, register pressure / theoretical warp occupancy, and real GPU kernel latency (`MOVER_MODE=off` vs. `mover build`).
-   - Verify whether NVPTX exploits `["align"]` / `["separate_storage"]` bundles for 128-bit `ld.global.v4` vectorization and document any NVPTX-specific lowering gaps for Phase 2!
-2. **GPU thread/block coordinate axioms & bounds:**
-   - Built-in verified models for GPU launch coordinates (`0 <= thread_idx.x < block_dim.x`, `0 <= block_idx.x < grid_dim.x`, warp-uniformity tagging so divergent per-thread `assume` hazards are flagged).
-3. **Sub-slice / interval disjointness:**
-   - Prove that two views into the *same* base allocation with non-overlapping `[start, end)` intervals (e.g., `buf[0:mid]` and `buf[mid:n]`, or distinct rows `r1 != r2`) are disjoint without needing an axiom.
-4. **Loop-carried accumulator & `TileTensor` layout bridge:**
-   - Verify dynamic `TileTensor` dim/stride extraction patterns from MAX.
+   - Verify whether NVPTX exploits `["align"]` / `["separate_storage"]` bundles for 128-bit `ld.global.v4` vectorization and document any NVPTX-specific lowering gaps for Phase 2.
 
 ### Exit Criteria
-- Reproducible NVIDIA GPU benchmark report (`docs/research/04-gpu-hint-benchmarks.md`) with PTX diffs, register counts, and wall-clock GPU kernel timings.
-- Verified GPU kernel suite (with GPU thread/block bounds) passing `mover verify` and `mover build`.
+- Reproducible NVIDIA GPU benchmark report (`docs/research/05-gpu-hint-benchmarks.md`) with PTX diffs, register counts, and wall-clock GPU kernel timings.
+- Verified GPU kernel suite (using `mover.gpu_launch_bounds`) passing `mover verify --deny-warnings` and `mover build`.
 
 ---
 
