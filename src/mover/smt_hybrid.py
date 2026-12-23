@@ -167,6 +167,32 @@ class _IntTranslator:
                     self.overflow_checks.append(cast(z3.BoolRef, x_int >= 0))
                     return cast(z3.ArithRef, x_int % (mask + 1))
 
+        # Exact signed division / remainder by a positive constant when dividend >= 0:
+        # for x in [0, INT64_MAX] and c in [1, INT64_MAX], trunc-toward-zero BV64
+        # `sdiv`/`srem` equals Euclidean Z3 Int `/` and `%` with zero overflow!
+        if kind in (z3.Z3_OP_BSDIV, z3.Z3_OP_BSREM):
+            lhs, rhs = expr.arg(0), expr.arg(1)
+            if z3.is_bv_value(rhs):
+                divisor = cast(z3.BitVecNumRef, rhs).as_signed_long()
+                if 1 <= divisor <= INT64_MAX:
+                    x_int = self.translate_int(lhs)
+                    self.overflow_checks.append(cast(z3.BoolRef, x_int >= 0))
+                    if kind == z3.Z3_OP_BSDIV:
+                        return cast(z3.ArithRef, x_int / divisor)
+                    return cast(z3.ArithRef, x_int % divisor)
+
+        # Exact right-shift by constant `0 <= k <= 62` when `x >= 0`:
+        # for non-negative signed 64-bit `x`, both `ashr(x, k)` and `lshr(x, k)`
+        # equal floor division `x / 2^k` in Z3 Int!
+        if kind in (z3.Z3_OP_BASHR, z3.Z3_OP_BLSHR):
+            lhs, rhs = expr.arg(0), expr.arg(1)
+            if z3.is_bv_value(rhs):
+                shift = cast(z3.BitVecNumRef, rhs).as_signed_long()
+                if 0 <= shift <= 62:
+                    x_int = self.translate_int(lhs)
+                    self.overflow_checks.append(cast(z3.BoolRef, x_int >= 0))
+                    return cast(z3.ArithRef, x_int / (1 << shift))
+
         raise _UnsupportedExpr(f"Unsupported BV64 op kind={kind}: {expr}")
 
 
@@ -180,6 +206,10 @@ def _has_bv_arith(expr: z3.ExprRef) -> bool:
         z3.Z3_OP_BNEG,
         z3.Z3_OP_BAND,
         z3.Z3_OP_BSHL,
+        z3.Z3_OP_BSDIV,
+        z3.Z3_OP_BSREM,
+        z3.Z3_OP_BASHR,
+        z3.Z3_OP_BLSHR,
     ):
         return True
     return any(_has_bv_arith(child) for child in expr.children())

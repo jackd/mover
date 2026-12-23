@@ -250,3 +250,34 @@ def test_tile_view_swiglu_and_4loop_mha_qk_verify_end_to_end(tmp_path: Path) -> 
     assert report.unknown_count == 0
     assert report.entrypoint_preconditions == []
     assert len(report.axioms) == 3
+
+
+def test_loop_function_ensures_exports_interprocedurally_with_zero_axioms(tmp_path: Path) -> None:
+    report = verify_file(FIXTURES / "valid_loop_ensures.mojo", cache_dir=tmp_path)
+    assert report.ok, report.format_text()
+    assert report.proven_count >= 5
+    assert report.axioms == []
+    assert report.entrypoint_preconditions == []
+
+
+def test_loop_body_only_invariant_not_leaked_after_loop_exit(tmp_path: Path) -> None:
+    # Soundness check: `invariant(i < n)` holds inside the loop body, NOT at exit!
+    bad_src = tmp_path / "bad_exit_inv.mojo"
+    bad_src.write_text(
+        "from mover import invariant, prove, requires\n"
+        "@no_inline\n"
+        "def f(n: Int) -> Int:\n"
+        "    requires(n >= 0)\n"
+        "    var last = 0\n"
+        "    for i in range(n):\n"
+        "        invariant(i < n)\n"
+        "        last = i\n"
+        "    prove(last < n)\n"
+        "    return last\n"
+        "def main():\n"
+        "    print(f(0))\n",
+        encoding="utf-8",
+    )
+    report = verify_file(bad_src, cache_dir=tmp_path)
+    assert not report.ok
+    assert report.failed_count >= 1

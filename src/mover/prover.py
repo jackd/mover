@@ -972,12 +972,20 @@ class ModuleVerifier:
             for loc, clauses in req_by_loc.items()
         ]
 
-        # Extract return-path postcondition summaries for acyclic functions.
+        # Extract return-path postcondition summaries (for acyclic functions, and for
+        # loop-bearing functions that declare `ensures`, soundly havocing loop bodies).
+        has_ensures = any(
+            isinstance(inst, ContractInst) and inst.kind == "ensures"
+            for blk in fn.blocks
+            for inst in blk.instructions
+        )
         return_summaries: list[tuple[z3.BoolRef, Z3Val | None, list[z3.BoolRef]]] = []
-        if not loops and fn.blocks:
+        if fn.blocks and (not loops or has_ensures):
             self._collect_return_summaries(
                 fn=fn,
                 bmap=bmap,
+                loops=loops,
+                visited_loops=set(),
                 block_label=fn.blocks[0].label,
                 prev_label=None,
                 env=env,
@@ -1117,6 +1125,8 @@ class ModuleVerifier:
         *,
         fn: VIRFunction,
         bmap: dict[str, BasicBlock],
+        loops: dict[str, _NaturalLoop],
+        visited_loops: set[str],
         block_label: str,
         prev_label: str | None,
         env: _SymbolicEnv,
@@ -1126,6 +1136,44 @@ class ModuleVerifier:
         depth: int,
     ) -> None:
         if depth > 64 or len(out) > 64 or block_label not in bmap:
+            return
+        if block_label in loops:
+            if block_label in visited_loops:
+                return
+            loop = loops[block_label]
+            havoc_env = env.copy()
+            for lbl in loop.body:
+                if lbl not in bmap:
+                    continue
+                for binst in bmap[lbl].instructions:
+                    dest = getattr(binst, "dest", None)
+                    if dest is not None:
+                        bty = getattr(binst, "ty", getattr(binst, "ret_ty", VIRType("int", 64)))
+                        havoc_env.values[dest] = self.fresh.for_type(bty, tag="loop_sum")
+            exits: list[tuple[str, str]] = []
+            seen_exits: set[tuple[str, str]] = set()
+            for lbl in loop.body:
+                if lbl not in bmap:
+                    continue
+                for succ in _cfg_succs(bmap[lbl]):
+                    if succ not in loop.body and (lbl, succ) not in seen_exits:
+                        seen_exits.add((lbl, succ))
+                        exits.append((lbl, succ))
+            next_visited = visited_loops | {block_label}
+            for src_lbl, exit_lbl in exits:
+                self._collect_return_summaries(
+                    fn=fn,
+                    bmap=bmap,
+                    loops=loops,
+                    visited_loops=next_visited,
+                    block_label=exit_lbl,
+                    prev_label=src_lbl,
+                    env=havoc_env,
+                    pc=list(pc),
+                    ensures_seen=list(ensures_seen),
+                    out=out,
+                    depth=depth + 1,
+                )
             return
         blk = bmap[block_label]
         cur_env = env.copy()
@@ -1157,6 +1205,8 @@ class ModuleVerifier:
             self._collect_return_summaries(
                 fn=fn,
                 bmap=bmap,
+                loops=loops,
+                visited_loops=visited_loops,
                 block_label=term.target,
                 prev_label=block_label,
                 env=cur_env,
@@ -1171,6 +1221,8 @@ class ModuleVerifier:
                 self._collect_return_summaries(
                     fn=fn,
                     bmap=bmap,
+                    loops=loops,
+                    visited_loops=visited_loops,
                     block_label=term.true_target,
                     prev_label=block_label,
                     env=cur_env,
@@ -1183,6 +1235,8 @@ class ModuleVerifier:
                 self._collect_return_summaries(
                     fn=fn,
                     bmap=bmap,
+                    loops=loops,
+                    visited_loops=visited_loops,
                     block_label=term.false_target,
                     prev_label=block_label,
                     env=cur_env,
@@ -1673,10 +1727,31 @@ class ModuleVerifier:
             e_bv = _as_bv(entry_phi_vals[phi.dest], bits)
             h_sym = _as_bv(phi_havoc_syms[phi.dest], bits)
 
-            candidates: list[tuple[z3.BoolRef, z3.BoolRef, int | None]] = [
-                # (havoc_pred, dummy_marker, None => lower bound)
-                (cast(z3.BoolRef, h_sym >= e_bv), cast(z3.BoolRef, e_bv >= e_bv), None)
+            candidates: list[tuple[z3.BoolRef, z3.BoolRef, str, int | z3.BitVecRef | None]] = [
+                # (havoc_pred, base_pred, kind, param)
+                (
+                    cast(z3.BoolRef, h_sym >= e_bv),
+                    cast(z3.BoolRef, e_bv >= e_bv),
+                    "lb",
+                    None,
+                )
             ]
+            # Upper-bound candidate `h_sym <= limit` whenever header guard is `h_sym < limit`.
+            if (
+                havoc_guard.decl().kind() == z3.Z3_OP_SLT
+                and havoc_guard.arg(0).eq(h_sym)
+                and z3.is_bv(havoc_guard.arg(1))
+                and cast(z3.BitVecRef, havoc_guard.arg(1)).size() == bits
+            ):
+                limit_bv = cast(z3.BitVecRef, havoc_guard.arg(1))
+                candidates.append(
+                    (
+                        cast(z3.BoolRef, h_sym <= limit_bv),
+                        cast(z3.BoolRef, e_bv <= limit_bv),
+                        "ub",
+                        limit_bv,
+                    )
+                )
             for stride in sorted(detected_strides.get(phi.dest, ())):
                 if (stride & (stride - 1)) == 0:
                     mask = z3.BitVecVal(stride - 1, bits)
@@ -1685,6 +1760,7 @@ class ModuleVerifier:
                         (
                             cast(z3.BoolRef, ((h_sym - e_bv) & mask) == z0),
                             cast(z3.BoolRef, z3.BoolVal(True)),
+                            "stride",
                             stride,
                         )
                     )
@@ -1695,28 +1771,43 @@ class ModuleVerifier:
                         (
                             cast(z3.BoolRef, z3.SRem(h_sym - e_bv, sv) == z0),
                             cast(z3.BoolRef, z3.BoolVal(True)),
+                            "stride",
                             stride,
                         )
                     )
 
-            for cand_havoc, cand_base, stride_opt in candidates:
+            for cand_havoc, cand_base, cand_kind, cand_param in candidates:
+                # Base case MUST hold unconditionally under `entry_pc`!
+                if not z3.is_true(cand_base):
+                    sb = z3.Solver()
+                    sb.set("timeout", min(self.timeout_ms, 500))
+                    for a in entry_pc:
+                        sb.add(a)
+                    sb.add(z3.Not(cand_base))
+                    if sb.check() != z3.unsat:
+                        continue
+
                 all_preserved = bool(body_paths_havoc)
                 for bpath in body_paths_havoc:
                     if bpath.backedge_from is None:
                         continue
                     next_bv = _as_bv(self._eval_phi(phi, bpath.backedge_from, bpath.end_env), bits)
-                    if stride_opt is None:
+                    if cand_kind == "lb":
                         cand_next = cast(z3.BoolRef, next_bv >= e_bv)
-                    elif (stride_opt & (stride_opt - 1)) == 0:
-                        mask = z3.BitVecVal(stride_opt - 1, bits)
-                        cand_next = cast(
-                            z3.BoolRef, ((next_bv - e_bv) & mask) == z3.BitVecVal(0, bits)
-                        )
+                    elif cand_kind == "ub":
+                        cand_next = cast(z3.BoolRef, next_bv <= cast(z3.BitVecRef, cand_param))
                     else:
-                        sv = z3.BitVecVal(stride_opt, bits)
-                        cand_next = cast(
-                            z3.BoolRef, z3.SRem(next_bv - e_bv, sv) == z3.BitVecVal(0, bits)
-                        )
+                        stride_val = cast(int, cand_param)
+                        if (stride_val & (stride_val - 1)) == 0:
+                            mask = z3.BitVecVal(stride_val - 1, bits)
+                            cand_next = cast(
+                                z3.BoolRef, ((next_bv - e_bv) & mask) == z3.BitVecVal(0, bits)
+                            )
+                        else:
+                            sv = z3.BitVecVal(stride_val, bits)
+                            cand_next = cast(
+                                z3.BoolRef, z3.SRem(next_bv - e_bv, sv) == z3.BitVecVal(0, bits)
+                            )
                     s = z3.Solver()
                     s.set("timeout", min(self.timeout_ms, 500))
                     for a in [*bpath.path_pc, *verified_auto_invs, cand_havoc]:
@@ -1725,7 +1816,7 @@ class ModuleVerifier:
                     if s.check() != z3.unsat:
                         all_preserved = False
                         break
-                if all_preserved and self._is_sat([*entry_pc, cand_base]):
+                if all_preserved:
                     verified_auto_invs.append(cand_havoc)
 
         # 4) Verify explicit `mover.invariant(...)` base case on entry!
@@ -1842,9 +1933,99 @@ class ModuleVerifier:
                                 named_inputs=bpath.end_env.named_inputs,
                             )
 
+        # 5b) Soundly promote explicit `invariant(...)` formulas to the loop exit ONLY
+        # when Z3 proves they hold unconditionally at the loop header (both on entry
+        # without `base_guard` — covering 0 iterations — and on every backedge without
+        # `next_guard` — covering the final exiting iteration!).
+        verified_exit_invs: list[z3.BoolRef] = []
+        if continue_after_exit and exit_target in relevant:
+            havoc_inv_clauses: dict[SourceLoc | None, list[z3.BoolRef]] = {}
+            base_pc_prefix_len = len(entry_pc) + 1  # [*entry_pc, havoc_guard]
+            for bpath in body_paths_havoc:
+                for inv_inst, inv_cond, inv_pc in bpath.invariants:
+                    extra = inv_pc[base_pc_prefix_len:]
+                    clause = (
+                        cast(z3.BoolRef, z3.Implies(z3.And(*extra), inv_cond))
+                        if extra
+                        else inv_cond
+                    )
+                    havoc_inv_clauses.setdefault(inv_inst.loc, []).append(clause)
+
+            if havoc_inv_clauses:
+                uncond_base_paths = self._trace_loop_body(
+                    bmap=bmap,
+                    loops=loops,
+                    loop=loop,
+                    useful=loop_useful,
+                    ipdom=loop_ipdom,
+                    start_label=body_entry,
+                    prev_label=loop.header,
+                    env=base_env,
+                    pc=list(entry_pc),
+                )
+
+                def _check_uncond_holds(
+                    paths: list[_LoopBodyPath], target_loc: SourceLoc | None
+                ) -> bool:
+                    found = False
+                    for p in paths:
+                        if not self._is_sat(p.path_pc):
+                            continue
+                        for ii, ic, ipc in p.invariants:
+                            if ii.loc != target_loc:
+                                continue
+                            found = True
+                            s = z3.Solver()
+                            s.set("timeout", min(self.timeout_ms, 500))
+                            for a in ipc:
+                                s.add(a)
+                            s.add(z3.Not(ic))
+                            if s.check() != z3.unsat:
+                                return False
+                    return found
+
+                for inv_loc, clauses in havoc_inv_clauses.items():
+                    if not _check_uncond_holds(uncond_base_paths, inv_loc):
+                        continue
+                    all_backedges_hold = True
+                    for bpath in body_paths_havoc:
+                        if bpath.backedge_from is None:
+                            continue
+                        assumptions = [*bpath.path_pc, *verified_auto_invs]
+                        if not self._is_sat(assumptions):
+                            continue
+                        step_pc_u = list(assumptions)
+                        for _, ic, _ in bpath.invariants:
+                            step_pc_u.append(ic)
+                        next_phis_u: dict[str, Z3Val] = {
+                            phi.dest: self._eval_phi(phi, bpath.backedge_from, bpath.end_env)
+                            for phi in header_phis
+                        }
+                        next_env_u = entry_env.copy()
+                        for pname, pval in next_phis_u.items():
+                            next_env_u.values[pname] = pval
+                        for inst in header_non_phis:
+                            _eval_pure_inst(inst, next_env_u, self.fresh)
+                        uncond_next_paths = self._trace_loop_body(
+                            bmap=bmap,
+                            loops=loops,
+                            loop=loop,
+                            useful=loop_useful,
+                            ipdom=loop_ipdom,
+                            start_label=body_entry,
+                            prev_label=loop.header,
+                            env=next_env_u,
+                            pc=step_pc_u,
+                        )
+                        if not _check_uncond_holds(uncond_next_paths, inv_loc):
+                            all_backedges_hold = False
+                            break
+                    if all_backedges_hold:
+                        verified_exit_invs.extend(clauses)
+
         # 6) Continue verification after loop exit (`Not(havoc_guard)`).
         if continue_after_exit:
-            exit_pc = [*entry_pc, *verified_auto_invs, z3.Not(havoc_guard)]
+            exit_pc = [*entry_pc, *verified_auto_invs, *verified_exit_invs, z3.Not(havoc_guard)]
             if exit_target in relevant and self._is_sat(exit_pc):
                 self._exec_block(
                     fn=fn,
