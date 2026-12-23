@@ -28,6 +28,7 @@ from mover.vir import (
     CondBrTerm,
     ContractInst,
     ExtractValueInst,
+    GepInst,
     ICmpInst,
     InsertValueInst,
     Instruction,
@@ -35,6 +36,7 @@ from mover.vir import (
     Operand,
     Param,
     PhiInst,
+    PtrContractInst,
     RetTerm,
     SelectInst,
     SourceLoc,
@@ -347,6 +349,37 @@ _INTRINSIC_PREFIXES = {
 _LABEL_RE = re.compile(r'^([A-Za-z0-9_.$"-]+):\s*(?:;.*)?$')
 
 
+def _llvm_type_byte_size(ty_str: str) -> int | None:
+    """Return exact byte size of common LLVM scalar/array element types for GEP."""
+    s = ty_str.strip()
+    fixed = {
+        "i8": 1,
+        "i16": 2,
+        "half": 2,
+        "bfloat": 2,
+        "i32": 4,
+        "float": 4,
+        "i64": 8,
+        "double": 8,
+        "ptr": 8,
+    }
+    if s in fixed:
+        return fixed[s]
+    m_arr = re.fullmatch(r"\[\s*(\d+)\s*x\s*([^\]]+)\s*\]", s)
+    if m_arr:
+        count = int(m_arr.group(1))
+        inner = _llvm_type_byte_size(m_arr.group(2))
+        if inner is not None:
+            return count * inner
+    m_vec = re.fullmatch(r"<\s*(\d+)\s*x\s*([^>]+)\s*>", s)
+    if m_vec:
+        count = int(m_vec.group(1))
+        inner = _llvm_type_byte_size(m_vec.group(2))
+        if inner is not None:
+            return count * inner
+    return None
+
+
 def _parse_instruction(
     raw_line: str,
     dbg: _DebugTables,
@@ -527,6 +560,29 @@ def _parse_instruction(
                 None,
             )
 
+    # --- GetElementPtr (`getelementptr [inbounds|nuw|nusw] <ty>, ptr %base, i64 %idx`) ---
+    if dest is not None and rhs.startswith("getelementptr "):
+        gep_rest = re.sub(
+            r"^(?:(?:inbounds|nuw|nusw)\s+)+", "", rhs[len("getelementptr ") :].strip()
+        )
+        parts = _split_top_level(gep_rest)
+        if len(parts) == 3:
+            elem_bytes = _llvm_type_byte_size(parts[0])
+            base_ty, base_rest = _consume_llvm_type(parts[1])
+            idx_ty, idx_rest = _consume_llvm_type(parts[2])
+            if elem_bytes is not None and base_ty.kind == "ptr" and idx_ty.kind == "int":
+                env_types[dest] = PTR_TYPE
+                return (
+                    GepInst(
+                        dest=dest,
+                        base=parse_operand(base_rest, PTR_TYPE),
+                        elem_bytes=elem_bytes,
+                        index=parse_operand(idx_rest, idx_ty),
+                        loc=loc,
+                    ),
+                    None,
+                )
+
     # --- Calls (mover markers, recognized LLVM intrinsics, or user calls) ---
     m_call = re.match(r"^(?:(?:musttail|tail|notail)\s+)?call\s+(?:fastcc\s+|ccc\s+)?(.+)$", rhs)
     if m_call:
@@ -551,6 +607,80 @@ def _parse_instruction(
                 reason = callee[len("__mover_axiom::") :]
                 return (
                     ContractInst(kind="axiom", cond=args[0], reason=reason, loc=loc),
+                    None,
+                )
+
+            # 1b) Mover pointer contract markers (aligned / nonnull / disjoint)
+            if callee == "__mover_requires_aligned" and len(args) == 2 and args[1].const_int:
+                return (
+                    PtrContractInst(
+                        kind="requires_aligned",
+                        ptr_a=args[0],
+                        align=args[1].const_int,
+                        loc=loc,
+                    ),
+                    None,
+                )
+            if callee == "__mover_prove_aligned" and len(args) == 2 and args[1].const_int:
+                return (
+                    PtrContractInst(
+                        kind="prove_aligned",
+                        ptr_a=args[0],
+                        align=args[1].const_int,
+                        loc=loc,
+                    ),
+                    None,
+                )
+            if (
+                callee.startswith("__mover_axiom_aligned::")
+                and len(args) == 2
+                and args[1].const_int
+            ):
+                return (
+                    PtrContractInst(
+                        kind="axiom_aligned",
+                        ptr_a=args[0],
+                        align=args[1].const_int,
+                        reason=callee[len("__mover_axiom_aligned::") :],
+                        loc=loc,
+                    ),
+                    None,
+                )
+            if callee == "__mover_requires_nonnull" and len(args) == 1:
+                return PtrContractInst(kind="requires_nonnull", ptr_a=args[0], loc=loc), None
+            if callee == "__mover_prove_nonnull" and len(args) == 1:
+                return PtrContractInst(kind="prove_nonnull", ptr_a=args[0], loc=loc), None
+            if callee.startswith("__mover_axiom_nonnull::") and len(args) == 1:
+                return (
+                    PtrContractInst(
+                        kind="axiom_nonnull",
+                        ptr_a=args[0],
+                        reason=callee[len("__mover_axiom_nonnull::") :],
+                        loc=loc,
+                    ),
+                    None,
+                )
+            if callee == "__mover_requires_disjoint" and len(args) == 2:
+                return (
+                    PtrContractInst(
+                        kind="requires_disjoint", ptr_a=args[0], ptr_b=args[1], loc=loc
+                    ),
+                    None,
+                )
+            if callee == "__mover_prove_disjoint" and len(args) == 2:
+                return (
+                    PtrContractInst(kind="prove_disjoint", ptr_a=args[0], ptr_b=args[1], loc=loc),
+                    None,
+                )
+            if callee.startswith("__mover_axiom_disjoint::") and len(args) == 2:
+                return (
+                    PtrContractInst(
+                        kind="axiom_disjoint",
+                        ptr_a=args[0],
+                        ptr_b=args[1],
+                        reason=callee[len("__mover_axiom_disjoint::") :],
+                        loc=loc,
+                    ),
                     None,
                 )
 

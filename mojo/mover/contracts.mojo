@@ -4,16 +4,85 @@ Controlled at compile time via `-D MOVER_MODE=<mode>`:
   - `off` (default): zero-cost no-op
   - `debug_assert`: lowers contracts to runtime `debug_assert` checks
   - `verify`: lowers contracts to `external_call` marker instructions preserved
-    intact (with their boolean condition SSA values!) in `mojo build --emit llvm -g1`
-  - `assume`: lowers contracts to `std.sys.intrinsics.assume` (intended to be
-    invoked only by `mover build` after `mover verify` succeeds)
+    intact in `mojo build --emit llvm -g1` for static verification by `mover verify`
+  - `assume`: lowers scalar contracts to `std.sys.intrinsics.assume` and pointer
+    contracts directly to LLVM operand bundles (`align`, `separate_storage`,
+    `nonnull`) via MLIR `llvm.intr.assume` (intended to be invoked only
+    by `mover build` after `mover verify` succeeds)
 """
 
-from std.sys.defines import get_defined_string
 from std.ffi import external_call
+from std.memory import Pointer
+from std.sys.defines import get_defined_string
 from std.sys.intrinsics import assume
 
 comptime _MOVER_MODE = get_defined_string["MOVER_MODE", "off"]()
+
+
+# ---------------------------------------------------------------------------
+# Internal MLIR LLVM operand-bundle helpers (zero ptrtoint overhead!)
+# ---------------------------------------------------------------------------
+
+
+@always_inline
+def _to_llvm_ptr[T: AnyType, origin: Origin](p: Pointer[T, origin]) -> __mlir_type.`!llvm.ptr`:
+    return __mlir_op.`builtin.unrealized_conversion_cast`[
+        _type=__mlir_type.`!llvm.ptr`
+    ](__mlir_op.`lit.ref.to_pointer`(p._mlir_value))
+
+
+@always_inline
+def _emit_llvm_assume_align[
+    align: Int, T: AnyType, origin: Origin
+](p: Pointer[T, origin]):
+    comptime assert (
+        align > 0 and (align & (align - 1)) == 0
+    ), "alignment must be a positive power of two"
+    var raw = _to_llvm_ptr(p)
+    var ctrue = __mlir_op.`llvm.mlir.constant`[
+        _type=__mlir_type.i1, value=__mlir_attr.true
+    ]()
+    var calign = __mlir_op.`pop.cast_to_builtin`[_type=__mlir_type.i32](
+        Int32(align)._mlir_value
+    )
+    __mlir_op.`llvm.intr.assume`[
+        op_bundle_tags=__mlir_attr.`["align"]`,
+        op_bundle_sizes=__mlir_attr.`array<i32: 2>`,
+    ](ctrue, raw, calign)
+
+
+@always_inline
+def _emit_llvm_assume_nonnull[
+    T: AnyType, origin: Origin
+](p: Pointer[T, origin]):
+    var raw = _to_llvm_ptr(p)
+    var ctrue = __mlir_op.`llvm.mlir.constant`[
+        _type=__mlir_type.i1, value=__mlir_attr.true
+    ]()
+    __mlir_op.`llvm.intr.assume`[
+        op_bundle_tags=__mlir_attr.`["nonnull"]`,
+        op_bundle_sizes=__mlir_attr.`array<i32: 1>`,
+    ](ctrue, raw)
+
+
+@always_inline
+def _emit_llvm_assume_separate[
+    T1: AnyType, o1: Origin, T2: AnyType, o2: Origin
+](p1: Pointer[T1, o1], p2: Pointer[T2, o2]):
+    var r1 = _to_llvm_ptr(p1)
+    var r2 = _to_llvm_ptr(p2)
+    var ctrue = __mlir_op.`llvm.mlir.constant`[
+        _type=__mlir_type.i1, value=__mlir_attr.true
+    ]()
+    __mlir_op.`llvm.intr.assume`[
+        op_bundle_tags=__mlir_attr.`["separate_storage"]`,
+        op_bundle_sizes=__mlir_attr.`array<i32: 2>`,
+    ](ctrue, r1, r2)
+
+
+# ---------------------------------------------------------------------------
+# Scalar / Boolean Contracts
+# ---------------------------------------------------------------------------
 
 
 @always_inline
@@ -76,3 +145,184 @@ def axiom[reason: StringLiteral](cond: Bool):
         assume(cond)
     elif _MOVER_MODE == "debug_assert":
         debug_assert(cond, "mover.axiom violated")
+
+
+# ---------------------------------------------------------------------------
+# Pointer Alignment Contracts (lowered to LLVM `["align"(ptr, A)]` bundles)
+# ---------------------------------------------------------------------------
+
+
+@always_inline
+def requires_aligned[
+    align: Int, T: AnyType, origin: Origin
+](p: Pointer[T, origin]):
+    """Precondition: pointer `p` is aligned to `align` bytes."""
+    comptime assert (
+        align > 0 and (align & (align - 1)) == 0
+    ), "alignment must be a positive power of two"
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_requires_aligned", NoneType](p, Int64(align))
+    elif _MOVER_MODE == "assume":
+        _emit_llvm_assume_align[align](p)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert((Int(p) & (align - 1)) == 0, "mover.requires_aligned violated")
+
+
+@always_inline
+def requires_aligned[
+    align: Int, T: AnyType, origin: Origin
+](s: Span[T, origin]):
+    """Precondition: underlying pointer of Span `s` is aligned to `align` bytes."""
+    requires_aligned[align](s.unsafe_ptr())
+
+
+@always_inline
+def prove_aligned[
+    align: Int, T: AnyType, origin: Origin
+](p: Pointer[T, origin]):
+    """Obligation: prove pointer `p` is aligned to `align` bytes at this point."""
+    comptime assert (
+        align > 0 and (align & (align - 1)) == 0
+    ), "alignment must be a positive power of two"
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_prove_aligned", NoneType](p, Int64(align))
+    elif _MOVER_MODE == "assume":
+        _emit_llvm_assume_align[align](p)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert((Int(p) & (align - 1)) == 0, "mover.prove_aligned violated")
+
+
+@always_inline
+def axiom_aligned[
+    align: Int, reason: StringLiteral, T: AnyType, origin: Origin
+](p: Pointer[T, origin]):
+    """Audited trust-boundary axiom: pointer `p` is aligned to `align` bytes."""
+    comptime assert (
+        align > 0 and (align & (align - 1)) == 0
+    ), "alignment must be a positive power of two"
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_axiom_aligned::" + reason, NoneType](
+            p, Int64(align)
+        )
+    elif _MOVER_MODE == "assume":
+        _emit_llvm_assume_align[align](p)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert((Int(p) & (align - 1)) == 0, "mover.axiom_aligned violated")
+
+
+@always_inline
+def axiom_aligned[
+    align: Int,
+    reason: StringLiteral,
+    T: AnyType,
+    origin: Origin,
+](s: Span[T, origin]):
+    """Audited trust-boundary axiom: Span `s` base pointer is aligned to `align` bytes."""
+    axiom_aligned[align, reason](s.unsafe_ptr())
+
+
+# ---------------------------------------------------------------------------
+# Pointer Non-Null Contracts (lowered to LLVM `["nonnull"(ptr)]` bundles)
+# ---------------------------------------------------------------------------
+
+
+@always_inline
+def requires_nonnull[T: AnyType, origin: Origin](p: Pointer[T, origin]):
+    """Precondition: pointer `p` is non-null."""
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_requires_nonnull", NoneType](p)
+    elif _MOVER_MODE == "assume":
+        _emit_llvm_assume_nonnull(p)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(Int(p) != 0, "mover.requires_nonnull violated")
+
+
+@always_inline
+def prove_nonnull[T: AnyType, origin: Origin](p: Pointer[T, origin]):
+    """Obligation: prove pointer `p` is non-null."""
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_prove_nonnull", NoneType](p)
+    elif _MOVER_MODE == "assume":
+        _emit_llvm_assume_nonnull(p)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(Int(p) != 0, "mover.prove_nonnull violated")
+
+
+@always_inline
+def axiom_nonnull[
+    reason: StringLiteral, T: AnyType, origin: Origin
+](p: Pointer[T, origin]):
+    """Audited trust-boundary axiom: pointer `p` is non-null."""
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_axiom_nonnull::" + reason, NoneType](p)
+    elif _MOVER_MODE == "assume":
+        _emit_llvm_assume_nonnull(p)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(Int(p) != 0, "mover.axiom_nonnull violated")
+
+
+# ---------------------------------------------------------------------------
+# Pointer Disjointness Contracts (lowered to LLVM `["separate_storage"]`)
+# ---------------------------------------------------------------------------
+
+
+@always_inline
+def requires_disjoint[
+    T1: AnyType, o1: Origin, T2: AnyType, o2: Origin
+](p1: Pointer[T1, o1], p2: Pointer[T2, o2]):
+    """Precondition: `p1` and `p2` point to separate, non-aliasing storage."""
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_requires_disjoint", NoneType](p1, p2)
+    elif _MOVER_MODE == "assume":
+        _emit_llvm_assume_separate(p1, p2)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(Int(p1) != Int(p2), "mover.requires_disjoint violated")
+
+
+@always_inline
+def requires_disjoint[
+    T1: AnyType,
+    o1: Origin,
+    T2: AnyType,
+    o2: Origin,
+](s1: Span[T1, o1], s2: Span[T2, o2]):
+    """Precondition: Spans `s1` and `s2` refer to separate storage allocations."""
+    requires_disjoint(s1.unsafe_ptr(), s2.unsafe_ptr())
+
+
+@always_inline
+def prove_disjoint[
+    T1: AnyType, o1: Origin, T2: AnyType, o2: Origin
+](p1: Pointer[T1, o1], p2: Pointer[T2, o2]):
+    """Obligation: prove `p1` and `p2` point to separate storage."""
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_prove_disjoint", NoneType](p1, p2)
+    elif _MOVER_MODE == "assume":
+        _emit_llvm_assume_separate(p1, p2)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(Int(p1) != Int(p2), "mover.prove_disjoint violated")
+
+
+@always_inline
+def axiom_disjoint[
+    reason: StringLiteral, T1: AnyType, o1: Origin, T2: AnyType, o2: Origin
+](p1: Pointer[T1, o1], p2: Pointer[T2, o2]):
+    """Audited trust-boundary axiom: `p1` and `p2` point to separate storage."""
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_axiom_disjoint::" + reason, NoneType](p1, p2)
+    elif _MOVER_MODE == "assume":
+        _emit_llvm_assume_separate(p1, p2)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(Int(p1) != Int(p2), "mover.axiom_disjoint violated")
+
+
+@always_inline
+def axiom_disjoint[
+    reason: StringLiteral,
+    T1: AnyType,
+    o1: Origin,
+    T2: AnyType,
+    o2: Origin,
+](s1: Span[T1, o1], s2: Span[T2, o2]):
+    """Audited trust-boundary axiom: Spans `s1` and `s2` point to separate storage."""
+    axiom_disjoint[reason](s1.unsafe_ptr(), s2.unsafe_ptr())

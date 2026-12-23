@@ -136,3 +136,33 @@ def test_bug_nested_2d_oob_caught(tmp_path: Path) -> None:
     assert not report.ok
     assert report.failed_count >= 1
     assert "prove(off >= 0 and off < len(buf))" in report.format_text()
+
+
+def test_pointer_alignment_and_disjointness_verify_and_emit_bundles(tmp_path: Path) -> None:
+    src = FIXTURES / "valid_pointer_contracts.mojo"
+    out_ll = tmp_path / "ptr_verified.ll"
+    report = build_verified(src, out_ll, emit="llvm", opt_level=3, cache_dir=tmp_path)
+    assert report.ok, report.format_text()
+    assert report.failed_count == 0
+    assert len(report.axioms) == 3  # 2 align sites + 1 disjoint site
+    assert report.entrypoint_preconditions == []
+
+    # Verify native LLVM operand bundles (`align` and `separate_storage`) were emitted!
+    ir_text = out_ll.read_text(encoding="utf-8")
+    assert '"align"(' in ir_text
+    assert '"separate_storage"(' in ir_text
+
+
+def test_bug_bad_alignment_caught(tmp_path: Path) -> None:
+    report = verify_file(FIXTURES / "bug_bad_alignment.mojo", cache_dir=tmp_path)
+    assert not report.ok
+    assert report.failed_count >= 1
+
+
+def test_bug_self_aliasing_call_caught(tmp_path: Path) -> None:
+    report = verify_file(FIXTURES / "bug_aliasing_call.mojo", cache_dir=tmp_path)
+    assert not report.ok
+    failures = [ob for ob in report.obligations if ob.status == "FAILED"]
+    assert len(failures) == 1
+    assert failures[0].kind == "call_requires"
+    assert "needs_disjoint(buf, buf)" in report.format_text()

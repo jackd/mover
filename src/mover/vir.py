@@ -135,6 +135,39 @@ class IntrinsicInst:
 
 
 @dataclass(frozen=True)
+class GepInst:
+    """Pointer offset arithmetic (`getelementptr <elem_ty>, ptr <base>, i64 <index>`)."""
+
+    dest: str
+    base: Operand
+    elem_bytes: int
+    index: Operand
+    loc: SourceLoc | None = None
+
+
+@dataclass(frozen=True)
+class PtrContractInst:
+    """A `mover` pointer contract marker (`aligned`, `nonnull`, `disjoint`)."""
+
+    kind: Literal[
+        "requires_aligned",
+        "prove_aligned",
+        "axiom_aligned",
+        "requires_nonnull",
+        "prove_nonnull",
+        "axiom_nonnull",
+        "requires_disjoint",
+        "prove_disjoint",
+        "axiom_disjoint",
+    ]
+    ptr_a: Operand
+    ptr_b: Operand | None = None  # Used by *_disjoint
+    align: int = 0  # Used by *_aligned
+    reason: str = ""
+    loc: SourceLoc | None = None
+
+
+@dataclass(frozen=True)
 class ContractInst:
     """A `mover` contract marker call."""
 
@@ -173,8 +206,10 @@ Instruction = (
     | CastInst
     | ExtractValueInst
     | InsertValueInst
+    | GepInst
     | IntrinsicInst
     | ContractInst
+    | PtrContractInst
     | CallInst
     | UnknownInst
 )

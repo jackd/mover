@@ -32,12 +32,14 @@ from mover.vir import (
     CondBrTerm,
     ContractInst,
     ExtractValueInst,
+    GepInst,
     ICmpInst,
     InsertValueInst,
     Instruction,
     IntrinsicInst,
     Operand,
     PhiInst,
+    PtrContractInst,
     RetTerm,
     SelectInst,
     SourceLoc,
@@ -385,12 +387,16 @@ class _SymbolicEnv:
     values: dict[str, Z3Val]
     struct_fields: dict[tuple[str, tuple[int, ...]], Z3Val]
     named_inputs: dict[str, Z3Val]  # human-friendly names for counterexamples
+    ptr_bases: dict[str, z3.BitVecRef] = field(default_factory=dict)
+    struct_ptr_bases: dict[tuple[str, tuple[int, ...]], z3.BitVecRef] = field(default_factory=dict)
 
     def copy(self) -> _SymbolicEnv:
         return _SymbolicEnv(
             values=dict(self.values),
             struct_fields=dict(self.struct_fields),
             named_inputs=dict(self.named_inputs),
+            ptr_bases=dict(self.ptr_bases),
+            struct_ptr_bases=dict(self.struct_ptr_bases),
         )
 
 
@@ -402,7 +408,38 @@ class _FunctionSummary:
     has_loops: bool
     return_summaries: list[tuple[z3.BoolRef, Z3Val | None, list[z3.BoolRef]]]
     summary_param_syms: list[Z3Val]
+    summary_param_bases: dict[str, z3.BitVecRef]
     summary_struct_fields: dict[tuple[str, tuple[int, ...]], Z3Val]
+    summary_struct_ptr_bases: dict[tuple[str, tuple[int, ...]], z3.BitVecRef]
+
+
+def _get_ptr_base(op: Operand, env: _SymbolicEnv, fresh: _FreshGen) -> z3.BitVecRef:
+    key = op.var or str(op)
+    if key not in env.ptr_bases:
+        env.ptr_bases[key] = fresh.bv(64, tag=f"base_{key.lstrip('%')}")
+    return env.ptr_bases[key]
+
+
+def _ptr_contract_formula(inst: PtrContractInst, env: _SymbolicEnv, fresh: _FreshGen) -> z3.BoolRef:
+    if inst.kind in ("requires_aligned", "prove_aligned", "axiom_aligned"):
+        addr = _as_bv(_eval_operand(inst.ptr_a, env, fresh), 64)
+        mask = z3.BitVecVal(max(1, inst.align) - 1, 64)
+        return cast(z3.BoolRef, (addr & mask) == z3.BitVecVal(0, 64))
+    if inst.kind in ("requires_nonnull", "prove_nonnull", "axiom_nonnull"):
+        addr = _as_bv(_eval_operand(inst.ptr_a, env, fresh), 64)
+        return cast(z3.BoolRef, addr != z3.BitVecVal(0, 64))
+    assert inst.ptr_b is not None
+    b1 = _get_ptr_base(inst.ptr_a, env, fresh)
+    b2 = _get_ptr_base(inst.ptr_b, env, fresh)
+    return cast(z3.BoolRef, b1 != b2)
+
+
+def _ptr_contract_role(kind: str) -> Literal["requires", "prove", "axiom"]:
+    if kind.startswith("requires_"):
+        return "requires"
+    if kind.startswith("prove_"):
+        return "prove"
+    return "axiom"
 
 
 def _eval_operand(op: Operand, env: _SymbolicEnv, fresh: _FreshGen) -> Z3Val:
@@ -525,16 +562,32 @@ def _eval_pure_inst(
             env.struct_fields[key] = sym
             env.named_inputs[f"arg{agg_name.lstrip('%')}.field{inst.indices[0]}"] = sym
         env.values[inst.dest] = env.struct_fields[key]
+        if inst.ty.kind == "ptr":
+            if key not in env.struct_ptr_bases:
+                env.struct_ptr_bases[key] = fresh.bv(64, tag=f"sbase_{agg_name.lstrip('%')}")
+            env.ptr_bases[inst.dest] = env.struct_ptr_bases[key]
         return
 
     if isinstance(inst, InsertValueInst):
         src_agg = inst.agg.var or str(inst.agg)
-        # Propagate existing fields from source aggregate to new aggregate dest.
+        # Propagate existing fields and pointer provenances from source aggregate to dest.
         for (agg_name, indices), sym in list(env.struct_fields.items()):
             if agg_name == src_agg:
                 env.struct_fields[(inst.dest, indices)] = sym
+        for (agg_name, indices), bsym in list(env.struct_ptr_bases.items()):
+            if agg_name == src_agg:
+                env.struct_ptr_bases[(inst.dest, indices)] = bsym
         env.struct_fields[(inst.dest, inst.indices)] = _eval_operand(inst.val, env, fresh)
+        if inst.val.ty.kind == "ptr":
+            env.struct_ptr_bases[(inst.dest, inst.indices)] = _get_ptr_base(inst.val, env, fresh)
         env.values[inst.dest] = fresh.for_type(inst.agg_ty, tag="agg")
+        return
+
+    if isinstance(inst, GepInst):
+        base_addr = _as_bv(_eval_operand(inst.base, env, fresh), 64)
+        idx_bv = _as_bv(_eval_operand(inst.index, env, fresh), 64)
+        env.values[inst.dest] = base_addr + idx_bv * z3.BitVecVal(inst.elem_bytes, 64)
+        env.ptr_bases[inst.dest] = _get_ptr_base(inst.base, env, fresh)
         return
 
     if isinstance(inst, IntrinsicInst):
@@ -769,16 +822,29 @@ class ModuleVerifier:
     ) -> tuple[_SymbolicEnv, list[Z3Val]]:
         values: dict[str, Z3Val] = {}
         named_inputs: dict[str, Z3Val] = {}
+        ptr_bases: dict[str, z3.BitVecRef] = {}
         param_syms: list[Z3Val] = []
         src_param_names = extract_mojo_param_names(fn.loc)
         for idx, p in enumerate(fn.params):
             sym = self.fresh.for_type(p.ty, tag=f"{tag_prefix}{idx}")
             values[p.name] = sym
             param_syms.append(sym)
+            friendly = src_param_names[idx] if idx < len(src_param_names) else f"arg{idx}"
             if p.ty.kind == "int":
-                friendly = src_param_names[idx] if idx < len(src_param_names) else f"arg{idx}"
                 named_inputs[friendly] = sym
-        return _SymbolicEnv(values=values, struct_fields={}, named_inputs=named_inputs), param_syms
+            elif p.ty.kind == "ptr":
+                ptr_bases[p.name] = self.fresh.bv(64, tag=f"{tag_prefix}_base{idx}")
+                named_inputs[f"addr({friendly})"] = sym
+        return (
+            _SymbolicEnv(
+                values=values,
+                struct_fields={},
+                named_inputs=named_inputs,
+                ptr_bases=ptr_bases,
+                struct_ptr_bases={},
+            ),
+            param_syms,
+        )
 
     def _build_summary(self, fn: VIRFunction) -> _FunctionSummary:
         loops = _find_natural_loops(fn)
@@ -795,6 +861,7 @@ class ModuleVerifier:
                 block_label=fn.blocks[0].label,
                 prev_label=None,
                 env=env,
+                root_env=env,
                 pc=[],
                 req_by_loc=req_by_loc,
                 depth=0,
@@ -828,7 +895,9 @@ class ModuleVerifier:
             has_loops=bool(loops),
             return_summaries=return_summaries,
             summary_param_syms=param_syms,
+            summary_param_bases=dict(env.ptr_bases),
             summary_struct_fields=dict(env.struct_fields),
+            summary_struct_ptr_bases=dict(env.struct_ptr_bases),
         )
 
     def _collect_requires_formulas(
@@ -839,6 +908,7 @@ class ModuleVerifier:
         block_label: str,
         prev_label: str | None,
         env: _SymbolicEnv,
+        root_env: _SymbolicEnv,
         pc: list[z3.BoolRef],
         req_by_loc: dict[SourceLoc | None, list[z3.BoolRef]],
         depth: int,
@@ -847,6 +917,10 @@ class ModuleVerifier:
             return
         blk = bmap[block_label]
         cur_env = env.copy()
+        # Share root struct field & provenance tables so all branches map the same
+        # parameter field (e.g. `Span` ptr/len) to the exact same Z3 symbol.
+        cur_env.struct_fields = root_env.struct_fields
+        cur_env.struct_ptr_bases = root_env.struct_ptr_bases
         cur_pc = list(pc)
 
         for inst in blk.instructions:
@@ -862,13 +936,23 @@ class ModuleVerifier:
                     cur_pc.append(cond_b)
                 elif inst.kind == "axiom":
                     cur_pc.append(cond_b)
+            elif isinstance(inst, PtrContractInst):
+                role = _ptr_contract_role(inst.kind)
+                cond_b = _ptr_contract_formula(inst, cur_env, self.fresh)
+                root_env.ptr_bases.update(cur_env.ptr_bases)
+                if role == "requires":
+                    implied = (
+                        cast(z3.BoolRef, z3.Implies(z3.And(*cur_pc), cond_b)) if cur_pc else cond_b
+                    )
+                    req_by_loc.setdefault(inst.loc, []).append(implied)
+                    cur_pc.append(cond_b)
+                elif role == "axiom":
+                    cur_pc.append(cond_b)
             elif isinstance(inst, CallInst):
                 # Stop scanning entry preconditions once we hit a real function call.
                 return
             else:
                 _eval_pure_inst(inst, cur_env, self.fresh)
-                # Keep discovered struct fields on the root env so callers can substitute them.
-                env.struct_fields.update(cur_env.struct_fields)
 
         term = blk.terminator
         if isinstance(term, BrTerm):
@@ -878,6 +962,7 @@ class ModuleVerifier:
                 block_label=term.target,
                 prev_label=block_label,
                 env=cur_env,
+                root_env=root_env,
                 pc=cur_pc,
                 req_by_loc=req_by_loc,
                 depth=depth + 1,
@@ -893,6 +978,7 @@ class ModuleVerifier:
                         block_label=tgt,
                         prev_label=block_label,
                         env=cur_env,
+                        root_env=root_env,
                         pc=[*cur_pc, br_c],
                         req_by_loc=req_by_loc,
                         depth=depth + 1,
@@ -912,6 +998,11 @@ class ModuleVerifier:
             blk = bmap[lbl]
             for inst in blk.instructions:
                 if isinstance(inst, ContractInst) and inst.kind == "requires":
+                    return True
+                if (
+                    isinstance(inst, PtrContractInst)
+                    and _ptr_contract_role(inst.kind) == "requires"
+                ):
                     return True
                 if isinstance(inst, CallInst):
                     return False
@@ -1015,7 +1106,7 @@ class ModuleVerifier:
         seeds: set[str] = set()
         for blk in fn.blocks:
             for inst in blk.instructions:
-                if isinstance(inst, ContractInst):
+                if isinstance(inst, (ContractInst, PtrContractInst)):
                     seeds.add(blk.label)
                     break
                 if isinstance(inst, CallInst):
@@ -1064,9 +1155,16 @@ class ModuleVerifier:
         env: _SymbolicEnv,
     ) -> list[tuple[z3.ExprRef, z3.ExprRef]]:
         subs: list[tuple[z3.ExprRef, z3.ExprRef]] = []
-        for p_sym, actual_val in zip(summary.summary_param_syms, actual_vals, strict=False):
+        for p, p_sym, actual_arg, actual_val in zip(
+            summary.fn.params, summary.summary_param_syms, actual_args, actual_vals, strict=False
+        ):
             if p_sym.sort() == actual_val.sort():
                 subs.append((p_sym, actual_val))
+            # Forward direct Pointer provenance (base ID) from caller to callee.
+            sum_pbase = summary.summary_param_bases.get(p.name)
+            if sum_pbase is not None:
+                caller_pbase = _get_ptr_base(actual_arg, env, self.fresh)
+                subs.append((sum_pbase, caller_pbase))
         for (p_name, indices), sum_fsym in summary.summary_struct_fields.items():
             for p, actual_arg in zip(summary.fn.params, actual_args, strict=False):
                 if p.name == p_name and actual_arg.var is not None:
@@ -1082,6 +1180,17 @@ class ModuleVerifier:
                         )
                     if sum_fsym.sort() == caller_fsym.sort():
                         subs.append((sum_fsym, caller_fsym))
+        # Forward Span / struct pointer field provenance (e.g. Span field 0 base ID).
+        for (p_name, indices), sum_sbase in summary.summary_struct_ptr_bases.items():
+            for p, actual_arg in zip(summary.fn.params, actual_args, strict=False):
+                if p.name == p_name and actual_arg.var is not None:
+                    caller_sbase = env.struct_ptr_bases.get((actual_arg.var, indices))
+                    if caller_sbase is None:
+                        caller_sbase = self.fresh.bv(
+                            64, tag=f"csbase_{actual_arg.var.lstrip('%')}_{indices[0]}"
+                        )
+                        env.struct_ptr_bases[(actual_arg.var, indices)] = caller_sbase
+                    subs.append((sum_sbase, caller_sbase))
         return subs
 
     def _handle_call(
@@ -1226,6 +1335,33 @@ class ModuleVerifier:
                         fn=fn,
                         loc=inst.loc,
                         detail="`mover.invariant(...)` outside loop",
+                        assumptions=cur_pc,
+                        goal=cond_b,
+                        named_inputs=cur_env.named_inputs,
+                    )
+                    cur_pc.append(cond_b)
+            elif isinstance(inst, PtrContractInst):
+                role = _ptr_contract_role(inst.kind)
+                cond_b = _ptr_contract_formula(inst, cur_env, self.fresh)
+                if role == "requires":
+                    cur_pc.append(cond_b)
+                elif role == "axiom":
+                    self._record_axiom(
+                        fn,
+                        ContractInst(
+                            kind="axiom",
+                            cond=inst.ptr_a,
+                            reason=inst.reason,
+                            loc=inst.loc,
+                        ),
+                    )
+                    cur_pc.append(cond_b)
+                elif role == "prove":
+                    self._prove_obligation(
+                        kind="prove",
+                        fn=fn,
+                        loc=inst.loc,
+                        detail=f"`mover.{inst.kind}(...)` pointer obligation",
                         assumptions=cur_pc,
                         goal=cond_b,
                         named_inputs=cur_env.named_inputs,
@@ -1626,7 +1762,7 @@ class ModuleVerifier:
             if blk is None:
                 continue
             for inst in blk.instructions:
-                if isinstance(inst, ContractInst):
+                if isinstance(inst, (ContractInst, PtrContractInst)):
                     seeds.add(lbl)
                 elif isinstance(inst, CallInst):
                     csum = self._summaries.get(inst.callee)
@@ -1671,7 +1807,7 @@ class ModuleVerifier:
             if cblk is None:
                 return False
             for inst in cblk.instructions:
-                if isinstance(inst, ContractInst):
+                if isinstance(inst, (ContractInst, PtrContractInst)):
                     return False
                 if isinstance(inst, CallInst) and inst.callee in self._summaries:
                     return False
@@ -1829,6 +1965,28 @@ class ModuleVerifier:
                     cur_axioms.append(inst)
                     cur_pc.append(cond_b)
                 elif inst.kind == "requires":
+                    cur_pc.append(cond_b)
+            elif isinstance(inst, PtrContractInst):
+                role = _ptr_contract_role(inst.kind)
+                cond_b = _ptr_contract_formula(inst, cur_env, self.fresh)
+                if role == "prove":
+                    cur_proves.append(
+                        (
+                            ContractInst(kind="prove", cond=inst.ptr_a, loc=inst.loc),
+                            cond_b,
+                        )
+                    )
+                elif role == "axiom":
+                    cur_axioms.append(
+                        ContractInst(
+                            kind="axiom",
+                            cond=inst.ptr_a,
+                            reason=inst.reason,
+                            loc=inst.loc,
+                        )
+                    )
+                    cur_pc.append(cond_b)
+                elif role == "requires":
                     cur_pc.append(cond_b)
             elif isinstance(inst, CallInst):
                 cur_calls.append(inst)
