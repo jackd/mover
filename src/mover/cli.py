@@ -65,6 +65,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "-I", "--include", dest="includes", type=Path, action="append", default=[]
     )
     p_verify.add_argument("--timeout-ms", type=int, default=5000)
+    p_verify.add_argument(
+        "--comments",
+        action="store_true",
+        help="Desugar `# @requires` / `# @ensures` / `# @axiom` comment contracts first.",
+    )
     p_verify.add_argument("--json", dest="as_json", action="store_true")
 
     p_build = sub.add_parser(
@@ -77,6 +82,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("-O", "--opt-level", type=int, default=3)
     p_build.add_argument("-I", "--include", dest="includes", type=Path, action="append", default=[])
     p_build.add_argument("--timeout-ms", type=int, default=5000)
+    p_build.add_argument(
+        "--comments",
+        action="store_true",
+        help="Desugar `# @requires` / `# @ensures` / `# @axiom` comment contracts first.",
+    )
     p_build.add_argument("--json", dest="as_json", action="store_true")
 
     return parser
@@ -92,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.source,
                 include_dirs=args.includes,
                 timeout_ms=args.timeout_ms,
+                desugar_comments=args.comments,
             )
         else:
             report = build_verified(
@@ -101,6 +112,7 @@ def main(argv: list[str] | None = None) -> int:
                 opt_level=args.opt_level,
                 include_dirs=args.includes,
                 timeout_ms=args.timeout_ms,
+                desugar_comments=args.comments,
             )
     except (FileNotFoundError, MojoCompileError) as exc:
         print(f"mover error: {exc}", file=sys.stderr)

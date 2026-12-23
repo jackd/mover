@@ -8,8 +8,16 @@ import subprocess
 import sys
 from pathlib import Path
 
+from mover.desugar import DesugarResult, desugar_mojo_source
 from mover.llvm_parser import parse_llvm_ir
-from mover.prover import VerificationReport, verify_module
+from mover.prover import (
+    AxiomRecord,
+    EntrypointPrecondition,
+    ObligationResult,
+    VerificationReport,
+    verify_module,
+)
+from mover.vir import SourceLoc
 
 
 class MojoCompileError(RuntimeError):
@@ -78,6 +86,74 @@ def emit_verify_llvm(
     return ll_path
 
 
+def _prepare_source(
+    source: Path,
+    *,
+    desugar_comments: bool,
+    cache_dir: Path | None,
+) -> tuple[Path, DesugarResult | None]:
+    src_abs = source.resolve()
+    if not src_abs.exists():
+        raise FileNotFoundError(f"Mojo source file not found: {src_abs}")
+    if not desugar_comments:
+        return src_abs, None
+
+    out_dir = cache_dir if cache_dir is not None else Path.cwd() / ".mover-cache"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(str(src_abs).encode()).hexdigest()[:12]
+    desugared_path = out_dir / f"{src_abs.stem}_{digest}.desugared.mojo"
+    res = desugar_mojo_source(src_abs.read_text(encoding="utf-8"))
+    desugared_path.write_text(res.source, encoding="utf-8")
+    return desugared_path, res
+
+
+def _remap_report_locs(
+    report: VerificationReport,
+    *,
+    orig_source: Path,
+    shadow_source: Path,
+    desugar: DesugarResult,
+) -> VerificationReport:
+    orig_str = str(orig_source.resolve())
+    shadow_str = str(shadow_source.resolve())
+
+    def remap(loc: SourceLoc | None) -> SourceLoc | None:
+        if loc is None:
+            return None
+        if loc.file == shadow_str or loc.file.endswith(shadow_source.name):
+            mapped_line = desugar.line_map.get(loc.line, loc.line)
+            return SourceLoc(file=orig_str, line=mapped_line, column=0)
+        return loc
+
+    return VerificationReport(
+        source_file=orig_str,
+        functions_checked=list(report.functions_checked),
+        obligations=[
+            ObligationResult(
+                kind=ob.kind,
+                function=ob.function,
+                loc=remap(ob.loc),
+                status=ob.status,
+                detail=ob.detail,
+                counterexample=dict(ob.counterexample),
+            )
+            for ob in report.obligations
+        ],
+        axioms=[
+            AxiomRecord(function=ax.function, loc=remap(ax.loc), reason=ax.reason)
+            for ax in report.axioms
+        ],
+        entrypoint_preconditions=[
+            EntrypointPrecondition(
+                function=ep.function,
+                loc=remap(ep.loc),
+                requires_count=ep.requires_count,
+            )
+            for ep in report.entrypoint_preconditions
+        ],
+    )
+
+
 def verify_file(
     source: Path,
     *,
@@ -85,17 +161,29 @@ def verify_file(
     include_dirs: list[Path] | None = None,
     mojo_bin: Path | None = None,
     timeout_ms: int = 5000,
+    desugar_comments: bool = False,
 ) -> VerificationReport:
     """Extract unoptimized LLVM IR from `source` and verify all mover contracts with Z3."""
+    compile_src, desugar_res = _prepare_source(
+        source, desugar_comments=desugar_comments, cache_dir=cache_dir
+    )
     ll_path = emit_verify_llvm(
-        source,
+        compile_src,
         cache_dir=cache_dir,
         include_dirs=include_dirs,
         mojo_bin=mojo_bin,
     )
     ir_text = ll_path.read_text(encoding="utf-8")
-    vir_module = parse_llvm_ir(ir_text, target_source=str(source.resolve()))
-    return verify_module(vir_module, timeout_ms=timeout_ms)
+    vir_module = parse_llvm_ir(ir_text, target_source=str(compile_src.resolve()))
+    report = verify_module(vir_module, timeout_ms=timeout_ms)
+    if desugar_res is not None:
+        return _remap_report_locs(
+            report,
+            orig_source=source,
+            shadow_source=compile_src,
+            desugar=desugar_res,
+        )
+    return report
 
 
 def build_verified(
@@ -108,21 +196,27 @@ def build_verified(
     include_dirs: list[Path] | None = None,
     mojo_bin: Path | None = None,
     timeout_ms: int = 5000,
+    desugar_comments: bool = False,
 ) -> VerificationReport:
     """Verify `source`, and ONLY if all obligations pass, compile with `-D MOVER_MODE=assume`."""
+    compile_src, desugar_res = _prepare_source(
+        source, desugar_comments=desugar_comments, cache_dir=cache_dir
+    )
     report = verify_file(
         source,
         cache_dir=cache_dir,
         include_dirs=include_dirs,
         mojo_bin=mojo_bin,
         timeout_ms=timeout_ms,
+        desugar_comments=desugar_comments,
     )
     if not report.ok:
         return report
 
-    src_abs = source.resolve()
+    src_abs = compile_src.resolve()
     mojo = find_mojo_binary(mojo_bin)
     inc_dirs = [default_mojo_include_dir(), *(include_dirs or [])]
+    _ = desugar_res
 
     output.parent.mkdir(parents=True, exist_ok=True)
     cmd = [

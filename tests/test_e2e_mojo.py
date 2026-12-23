@@ -179,3 +179,45 @@ def test_nn_kernel_suite_verifies_end_to_end(tmp_path: Path) -> None:
     assert report.unknown_count == 0
     assert report.entrypoint_preconditions == []
     assert len(report.axioms) == 9
+
+
+def test_comment_desugaring_compiles_stock_and_verifies_end_to_end(tmp_path: Path) -> None:
+    valid_src = FIXTURES / "comment_contracts_valid.mojo"
+
+    # 1) Stock `mojo` compiles the file completely unmodified with NO `-I mojo`!
+    mojo = find_mojo_binary()
+    stock_exe = tmp_path / "stock_comment_bin"
+    subprocess.run([str(mojo), "build", str(valid_src), "-o", str(stock_exe)], check=True)
+    proc = subprocess.run([str(stock_exe)], capture_output=True, text=True, check=True)
+    assert proc.stdout.strip() == "7"
+
+    # 2) `mover verify --comments` verifies contracts & audits the `# @axiom`!
+    report = verify_file(valid_src, cache_dir=tmp_path, desugar_comments=True)
+    assert report.ok, report.format_text()
+    assert report.proven_count >= 3
+    assert len(report.axioms) == 1
+    assert report.axioms[0].reason == "caller guarantees non-negative input"
+    assert report.axioms[0].loc is not None
+    assert report.axioms[0].loc.file == str(valid_src.resolve())
+
+    # 3) `mover build --comments --emit asm` eliminates floor-div adjustment (`lsr`)!
+    asm_out = tmp_path / "comment_verified.s"
+    b_rep = build_verified(
+        valid_src, asm_out, emit="asm", opt_level=3, cache_dir=tmp_path, desugar_comments=True
+    )
+    assert b_rep.ok
+    asm_text = asm_out.read_text(encoding="utf-8")
+    start = asm_text.index("div4_commented")
+    end = asm_text.index("\tret", start) + 4
+    assert "lsr" in asm_text[start:end]
+
+    # 4) Buggy commented file fails with exact original filename and line!
+    bug_src = FIXTURES / "comment_contracts_bug.mojo"
+    bug_rep = verify_file(bug_src, cache_dir=tmp_path, desugar_comments=True)
+    assert not bug_rep.ok
+    failures = [ob for ob in bug_rep.obligations if ob.status == "FAILED"]
+    assert len(failures) == 1
+    assert failures[0].loc is not None
+    assert failures[0].loc.file == str(bug_src.resolve())
+    assert failures[0].loc.line == 14
+    assert failures[0].counterexample.get("n") == 0
