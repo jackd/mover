@@ -4,8 +4,8 @@
 
 ## Current State
 
-- **Active Phase:** Phase 0 Complete (CPU baseline); ready for Phase 1 (`mover` v0.1 prototype verifier) + optional remote NVIDIA GPU Phase 0 benchmark run
-- **Overall Status:** Toolchain (`uv`, `mojo 1.3.0`, `z3 5.5.0`, `ruff`, `ty`, `pytest`, `prek`) is locked and green. Phase 0 CPU microbenchmarks on Apple M4 validated **1.33x–2.24x speedups** and **54%–98.4% instruction reductions**, while uncovering two real LLVM lowering pitfalls. ADR-0002 and ADR-0003 are accepted.
+- **Active Phase:** Phase 1 Complete (`mover` v0.1 prototype verifier green — 16/16 tests passing); ready for Phase 1.5 polish / remote NVIDIA GPU benchmarks / Phase 2 MLIR compiler integration
+- **Overall Status:** End-to-end pure-Mojo contract verification (`mojo/mover/contracts.mojo` → `mojo build --emit llvm -g1` → VIR → Z3 bitvector prover → `mover verify` / `mover build`) is working and tested across positive, soundness/negative, overflow, loop-induction, and Phase 0 kernel cases. All quality gates (`prek`, `ruff`, `ty`, `pytest`) are green.
 
 ## Milestone Checklist
 
@@ -26,12 +26,17 @@
 - [x] Lock Phase 1 IR target in `docs/decisions/ADR-0003-phase1-verification-ir.md`
 - [ ] *(Deferred to remote NVIDIA GPU agent)* Mirror B1–B5 on NVPTX (`sm_90`) with `max` installed to measure GPU register/occupancy and `div.s64` speedups
 
-### Phase 1: End-to-End Prototype Verifier (`mover` v0.1 — Next)
-- [ ] Create Mojo contract library (`mojo/mover/contracts.mojo`) supporting `-D MOVER_MODE={off,debug_assert,verify,assume}`
-- [ ] Build LLVM IR → VIR parser (`src/mover/llvm_ir.py`) for unoptimized `mojo build --emit llvm -g1` output
-- [ ] Build Z3 bitvector prover (`src/mover/prover.py`) with branch propagation, simple loop invariants, interprocedural `requires`/`ensures`, and counterexamples
-- [ ] Build `mover verify` / `mover build` CLI with Rattle-style Axiom Audit Report
-- [ ] Add positive + negative soundness test suite and run Phase 0 benchmark kernels end-to-end through `mover`
+### Phase 1: End-to-End Prototype Verifier (`mover` v0.1 — Complete)
+- [x] Create Mojo contract library (`mojo/mover/contracts.mojo`) supporting `-D MOVER_MODE={off,debug_assert,verify,assume}` via `external_call` markers (avoiding dead-arg elimination)
+- [x] Build Verification IR (`src/mover/vir.py`) and LLVM IR parser (`src/mover/llvm_parser.py`) for unoptimized `mojo build --emit llvm -g1` output with `!DILocation` source-line unwinding and `extractvalue`/`insertvalue` `Span` length tracking
+- [x] Build Z3 bitvector prover (`src/mover/prover.py`) with path-sensitive branch propagation, short-circuit `requires` summaries, CFG obligation-reachability pruning, inductive natural-loop verification (explicit `invariant` + Z3-verified auto-inferred bounds), interprocedural `requires`/`ensures`, concrete counterexamples, and Rattle-style Axiom Audit Report
+- [x] Build `mover verify` / `mover build` CLI (`src/mover/pipeline.py`, `src/mover/cli.py`) that refuses to emit `assume` hints if any obligation fails or is unknown
+- [x] Add 16 unit + end-to-end tests (`tests/`) covering positive proofs, `INT64_MAX` signed overflow, missing guard (`n=0`), off-by-one loop bounds, invalid `ensures`, `debug_assert` mode, and end-to-end verification + optimized assembly (`sdiv` eliminated → `lsr`) of Phase 0 kernels
+
+### Phase 2: MLIR / MAX Integration & GPU Follow-Up (Next)
+- [ ] *(Remote GPU follow-up)* Run Phase 0 + Phase 1 verified kernels on NVIDIA GPU (`sm_90`) with `max` installed and measure PTX/runtime speedups
+- [ ] Extend Phase 1 prover as needed for real MAX kernel idioms (e.g., `TileTensor` dynamic dims, multi-block/nested loops, pointer alignment & disjointness)
+- [ ] Evaluate MLIR pass integration in a `modular/modular` fork to solve Phase 0 Pitfalls 1 & 2 (pure-function LICM preservation + LLVM `align`/`separate_storage` operand bundles)
 
 ## Resolved Alignment Decisions (2026-12-23)
 
@@ -60,3 +65,11 @@
   - **Pitfall 1:** `@llvm.assume` downgrades pure functions from `memory(none)` to `memory(inaccessiblemem: write)`, blocking caller-side LICM.
   - **Pitfall 2:** Boolean `assume((Int(ptr) & 15) == 0)` failed to upgrade loads to `align 16` and leaked `ptrtoint` into optimized IR (whereas Mojo's explicit `alignment=16` parameter succeeded cleanly).
 - **Next:** Start Phase 1 (`mojo/mover/contracts.mojo` + LLVM IR → VIR → Z3 prover + CLI + soundness tests).
+
+### 2026-12-23 — Phase 1 End-to-End Prototype Verifier (`mover` v0.1)
+- **Completed:** Pure-Mojo `mojo/mover/` contract library (`requires`, `ensures`, `ensuring`, `prove`, `invariant`, `axiom[reason]`), `src/mover/{vir,llvm_parser,prover,pipeline,cli}.py`, `[project.scripts] mover`, and 16 unit + end-to-end tests (`tests/`).
+- **Key engineering discoveries:**
+  - Empty `@no_inline` Mojo marker functions had their `Bool` argument stripped by Mojo's dead-argument elimination (`_REMOVED_ARG`); switching `MOVER_MODE=verify` to `std.ffi.external_call["__mover_*"]` preserved both the `i1` SSA condition and (for axioms) the exact compile-time `reason` string in the symbol name.
+  - Short-circuit `and`/`or` in `requires(...)` (e.g. `n >= 0 and n % 4 == 0`) places `__mover_requires` in a join block after a branch diamond; handling this via acyclic summary collection plus backward obligation-reachability pruning eliminated path explosion in `main()` (`List`/`print` boilerplate) while keeping verification 100% sound.
+  - End-to-end test `test_phase0_kernels_verify_and_emit_optimized_asm` verifies Phase 0 kernels (`span_scale`, `vec_affine`, `runtime_pow2_div`) and asserts that `mover build --emit asm -O3` eliminates `sdiv` in favor of `lsr`.
+- **Next:** Decide whether to deepen Phase 1 on real MAX `TileTensor` kernels / remote NVIDIA GPU benchmarks first, or jump into Phase 2 (MLIR pass in a `modular/modular` fork).

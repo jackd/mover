@@ -1,0 +1,122 @@
+"""End-to-end Mojo -> LLVM IR -> Z3 verification and verified-build tests.
+
+Note: These tests invoke `mojo build` to compile fixtures in `tests/fixtures/`.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+from mover.cli import main as cli_main
+from mover.pipeline import build_verified, default_mojo_include_dir, find_mojo_binary, verify_file
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def test_valid_interproc_verifies_and_audits_axiom(tmp_path: Path) -> None:
+    report = verify_file(FIXTURES / "valid_interproc.mojo", cache_dir=tmp_path)
+    assert report.ok, report.format_text()
+    assert report.proven_count >= 4
+    assert report.failed_count == 0
+    assert len(report.axioms) == 1
+    assert report.axioms[0].reason == "external tensor shape is non-negative"
+    assert report.entrypoint_preconditions == []
+
+
+def test_valid_loop_span_verifies_explicit_and_auto_invariants(tmp_path: Path) -> None:
+    report = verify_file(FIXTURES / "valid_loop_span.mojo", cache_dir=tmp_path)
+    assert report.ok, report.format_text()
+    assert report.failed_count == 0
+    assert report.axioms == []
+    assert report.entrypoint_preconditions == []
+
+
+def test_bug_missing_guard_fails_with_zero_counterexample(tmp_path: Path) -> None:
+    report = verify_file(FIXTURES / "bug_missing_guard.mojo", cache_dir=tmp_path)
+    assert not report.ok
+    failures = [ob for ob in report.obligations if ob.status == "FAILED"]
+    assert len(failures) == 1
+    assert failures[0].kind == "call_requires"
+    assert failures[0].counterexample.get("arg0") == 0
+
+
+def test_bug_signed_overflow_fails_with_int64_max(tmp_path: Path) -> None:
+    report = verify_file(FIXTURES / "bug_signed_overflow.mojo", cache_dir=tmp_path)
+    assert not report.ok
+    failures = [ob for ob in report.obligations if ob.status == "FAILED"]
+    assert len(failures) == 1
+    assert failures[0].counterexample.get("arg0") == (1 << 63) - 1
+
+
+def test_bug_off_by_one_loop_fails(tmp_path: Path) -> None:
+    report = verify_file(FIXTURES / "bug_off_by_one_loop.mojo", cache_dir=tmp_path)
+    assert not report.ok
+    assert report.failed_count >= 1
+
+
+def test_bug_bad_ensures_fails_at_zero(tmp_path: Path) -> None:
+    report = verify_file(FIXTURES / "bug_bad_ensures.mojo", cache_dir=tmp_path)
+    assert not report.ok
+    failures = [ob for ob in report.obligations if ob.status == "FAILED"]
+    assert len(failures) == 1
+    assert failures[0].kind == "ensures"
+    assert failures[0].counterexample.get("arg0") == 0
+
+
+def test_verified_build_refuses_buggy_program(tmp_path: Path) -> None:
+    out_exe = tmp_path / "should_not_exist"
+    report = build_verified(FIXTURES / "bug_missing_guard.mojo", out_exe, cache_dir=tmp_path)
+    assert not report.ok
+    assert not out_exe.exists()
+
+
+def test_phase0_kernels_verify_and_emit_optimized_asm(tmp_path: Path) -> None:
+    src = FIXTURES / "valid_phase0_kernels.mojo"
+    out_asm = tmp_path / "phase0_verified.s"
+    report = build_verified(src, out_asm, emit="asm", opt_level=3, cache_dir=tmp_path)
+    assert report.ok, report.format_text()
+    assert len(report.axioms) == 1
+    assert "power of two" in report.axioms[0].reason
+    assert out_asm.exists()
+
+    asm_text = out_asm.read_text(encoding="utf-8")
+    # Extract kernel_runtime_pow2_div function body from emitted assembly and confirm no `sdiv`!
+    marker = "kernel_runtime_pow2_div"
+    assert marker in asm_text
+    start = asm_text.index(f'"_valid_phase0_kernels::{marker}')
+    end = asm_text.index("\tret", start) + 4
+    pow2_asm = asm_text[start:end]
+    assert "sdiv" not in pow2_asm
+    assert "lsr" in pow2_asm
+
+    # Also verify verified executable builds and runs cleanly!
+    out_exe = tmp_path / "phase0_verified"
+    exe_report = build_verified(src, out_exe, emit="exe", opt_level=3, cache_dir=tmp_path)
+    assert exe_report.ok
+    proc = subprocess.run([str(out_exe)], capture_output=True, text=True, check=True)
+    assert proc.stdout.strip() == "4 5.0"
+
+
+def test_debug_assert_mode_builds_and_runs(tmp_path: Path) -> None:
+    mojo = find_mojo_binary()
+    out_exe = tmp_path / "debug_assert_bin"
+    cmd = [
+        str(mojo),
+        "build",
+        "-I",
+        str(default_mojo_include_dir()),
+        "-D",
+        "MOVER_MODE=debug_assert",
+        str(FIXTURES / "valid_interproc.mojo"),
+        "-o",
+        str(out_exe),
+    ]
+    subprocess.run(cmd, check=True, capture_output=True, text=True)
+    proc = subprocess.run([str(out_exe)], capture_output=True, text=True, check=True)
+    assert proc.stdout.strip() == "4 8"
+
+
+def test_cli_verify_exit_codes(tmp_path: Path) -> None:
+    assert cli_main(["verify", str(FIXTURES / "valid_interproc.mojo"), "--json"]) == 0
+    assert cli_main(["verify", str(FIXTURES / "bug_missing_guard.mojo")]) == 1

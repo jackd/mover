@@ -13,6 +13,9 @@ dependencies = [
     "z3-solver",
 ]
 
+[project.scripts]
+mover = "mover.cli:main"
+
 [dependency-groups]
 dev = [
     "pytest>=8.0",

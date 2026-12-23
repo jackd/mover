@@ -1,0 +1,241 @@
+"""Verification IR (VIR) — solver-friendly SSA representation decoupled from LLVM/MLIR.
+
+Phase 1 populates VIR from unoptimized Mojo LLVM IR (`mojo build --emit llvm -g1`).
+Phase 2 can populate the exact same VIR directly from MLIR (`kgen`/`pop`/`llvm`).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Literal
+
+
+@dataclass(frozen=True)
+class SourceLoc:
+    """Source location mapped back to a Mojo file and line."""
+
+    file: str
+    line: int
+    column: int = 0
+
+    def format(self) -> str:
+        if self.column > 0:
+            return f"{self.file}:{self.line}:{self.column}"
+        return f"{self.file}:{self.line}"
+
+
+@dataclass(frozen=True)
+class VIRType:
+    """Simplified value type relevant to scalar/index verification."""
+
+    kind: Literal["int", "ptr", "struct", "void", "other"]
+    bits: int = 64  # Only meaningful when kind == "int" (e.g. 1, 8, 16, 32, 64)
+    fields: tuple[VIRType, ...] = ()  # Only meaningful when kind == "struct"
+
+
+I1_TYPE = VIRType(kind="int", bits=1)
+I64_TYPE = VIRType(kind="int", bits=64)
+PTR_TYPE = VIRType(kind="ptr", bits=64)
+VOID_TYPE = VIRType(kind="void", bits=0)
+OTHER_TYPE = VIRType(kind="other", bits=0)
+
+
+@dataclass(frozen=True)
+class Operand:
+    """Either an SSA value name (e.g. '%2') or an integer/bool constant."""
+
+    var: str | None = None
+    const_int: int | None = None
+    ty: VIRType = I64_TYPE
+
+    @property
+    def is_const(self) -> bool:
+        return self.const_int is not None
+
+    def __str__(self) -> str:
+        if self.const_int is not None:
+            return str(self.const_int)
+        return self.var or "<undef>"
+
+
+@dataclass(frozen=True)
+class PhiInst:
+    dest: str
+    ty: VIRType
+    incoming: tuple[tuple[Operand, str], ...]  # (operand, predecessor_block_label)
+    loc: SourceLoc | None = None
+
+
+@dataclass(frozen=True)
+class BinOpInst:
+    dest: str
+    op: str  # add, sub, mul, sdiv, udiv, srem, urem, and, or, xor, shl, lshr, ashr
+    ty: VIRType
+    lhs: Operand
+    rhs: Operand
+    loc: SourceLoc | None = None
+
+
+@dataclass(frozen=True)
+class ICmpInst:
+    dest: str
+    pred: str  # eq, ne, slt, sle, sgt, sge, ult, ule, ugt, uge
+    ty: VIRType  # operand int type
+    lhs: Operand
+    rhs: Operand
+    loc: SourceLoc | None = None
+
+
+@dataclass(frozen=True)
+class SelectInst:
+    dest: str
+    ty: VIRType
+    cond: Operand
+    true_val: Operand
+    false_val: Operand
+    loc: SourceLoc | None = None
+
+
+@dataclass(frozen=True)
+class CastInst:
+    dest: str
+    op: str  # zext, sext, trunc
+    src_ty: VIRType
+    dst_ty: VIRType
+    val: Operand
+    loc: SourceLoc | None = None
+
+
+@dataclass(frozen=True)
+class ExtractValueInst:
+    dest: str
+    ty: VIRType
+    agg: Operand
+    indices: tuple[int, ...]
+    loc: SourceLoc | None = None
+
+
+@dataclass(frozen=True)
+class InsertValueInst:
+    dest: str
+    agg_ty: VIRType
+    agg: Operand
+    val: Operand
+    indices: tuple[int, ...]
+    loc: SourceLoc | None = None
+
+
+@dataclass(frozen=True)
+class IntrinsicInst:
+    dest: str
+    name: str  # smax, smin, umax, umin, abs
+    ty: VIRType
+    args: tuple[Operand, ...]
+    loc: SourceLoc | None = None
+
+
+@dataclass(frozen=True)
+class ContractInst:
+    """A `mover` contract marker call."""
+
+    kind: Literal["requires", "ensures", "prove", "invariant", "axiom"]
+    cond: Operand
+    reason: str = ""
+    loc: SourceLoc | None = None
+
+
+@dataclass(frozen=True)
+class CallInst:
+    """Call to another (non-marker, non-recognized-intrinsic) function."""
+
+    dest: str | None
+    ret_ty: VIRType
+    callee: str
+    args: tuple[Operand, ...]
+    loc: SourceLoc | None = None
+
+
+@dataclass(frozen=True)
+class UnknownInst:
+    """Conservative placeholder for any unsupported IR op (produces fresh symbolic value)."""
+
+    dest: str | None
+    ty: VIRType
+    raw: str
+    loc: SourceLoc | None = None
+
+
+Instruction = (
+    PhiInst
+    | BinOpInst
+    | ICmpInst
+    | SelectInst
+    | CastInst
+    | ExtractValueInst
+    | InsertValueInst
+    | IntrinsicInst
+    | ContractInst
+    | CallInst
+    | UnknownInst
+)
+
+
+@dataclass(frozen=True)
+class BrTerm:
+    target: str
+    loc: SourceLoc | None = None
+
+
+@dataclass(frozen=True)
+class CondBrTerm:
+    cond: Operand
+    true_target: str
+    false_target: str
+    loc: SourceLoc | None = None
+
+
+@dataclass(frozen=True)
+class RetTerm:
+    val: Operand | None = None
+    loc: SourceLoc | None = None
+
+
+@dataclass(frozen=True)
+class UnreachableTerm:
+    loc: SourceLoc | None = None
+
+
+Terminator = BrTerm | CondBrTerm | RetTerm | UnreachableTerm
+
+
+@dataclass
+class BasicBlock:
+    label: str
+    instructions: list[Instruction] = field(default_factory=list)
+    terminator: Terminator | None = None
+
+
+@dataclass(frozen=True)
+class Param:
+    name: str
+    ty: VIRType
+
+
+@dataclass
+class VIRFunction:
+    name: str  # Full mangled / linkage name
+    display_name: str  # Short Mojo function name from !DISubprogram or demangling
+    params: list[Param]
+    ret_ty: VIRType
+    blocks: list[BasicBlock]
+    loc: SourceLoc | None = None
+    is_user_defined: bool = False
+
+    def block_map(self) -> dict[str, BasicBlock]:
+        return {b.label: b for b in self.blocks}
+
+
+@dataclass
+class VIRModule:
+    source_file: str
+    functions: dict[str, VIRFunction] = field(default_factory=dict)

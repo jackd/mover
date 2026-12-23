@@ -8,6 +8,25 @@ Mojo 1.0 already excels at **compile-time** constraints (`where` clauses and `co
 
 Writing manual `assume(...)` calls to help the optimizer is error-prone: a single violated assumption introduces silent **undefined behavior (UB)**. Inspired by [Rattle](https://rattlelang.net/), `mover` aims to prove runtime contracts statically and emit optimization hints *only* where mathematically justified (or explicitly audited at trust boundaries).
 
+## Quickstart (`mover` v0.1)
+
+```bash
+# Install Mojo 1.3.0, Z3, and dev tooling
+uv sync
+
+# Verify runtime contracts in a Mojo file (prints counterexamples & Axiom Audit)
+uv run mover verify tests/fixtures/valid_phase0_kernels.mojo
+
+# Verify first, then build with sound compiler hints (-D MOVER_MODE=assume)
+uv run mover build tests/fixtures/valid_phase0_kernels.mojo -o tmp/kernels_verified
+./tmp/kernels_verified
+
+# Run the full test suite and quality gates
+uv run pytest -v
+uv run ruff check . && uv run ruff format --check . && uv run ty check
+prek run --all-files
+```
+
 ## Documentation
 
 - [AGENTS.md](AGENTS.md) — Entry point and rules for AI agents working in this repo
