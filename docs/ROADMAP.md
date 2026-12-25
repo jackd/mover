@@ -86,14 +86,17 @@
   - **Gap 1 solved (Pure `@no_inline` helpers):** Emits pure `range`/`align`/`nonnull` signature attributes and strips `__mover_*` markers with zero `@llvm.assume` calls, preserving LLVM `memory(none)`, folding `x // 4 -> lshr 2`, and restoring caller DCE and caller LICM (`O(1)` hoisted multiply vs. `O(n)` loop).
   - **Gap 2 solved (Automatic NVPTX `align 16`):** Upgrades `align 4 -> align 16` directly on proven vector loads/stores, emitting `ld/st.global.v4.b32` with zero manual `prove_aligned[16]` annotations (22 automatic vector alignment upgrades across all 6 Transformer GPU kernels).
   - **Gap 3 solved (Direct GPU bounds-check elimination):** Rewrites proven inner-loop `br i1 %cond` to `br i1 true`/`false` so `SimplifyCFG` eliminates inner-loop bounds checks and dead `cap` parameter loads with zero `@llvm.assume` calls and zero warp-divergence warnings.
-- **Structural Verification & Coverage:** Every lowered IR module is checked by `opt-20 -passes=verify`; validated across `tests/test_ir_lower.py` and all 13 GPU benchmark kernels (`sm_80` PTX).
+- **Native Execution, Per-Instruction Rewrites & Agent DX ([ADR-0007](decisions/ADR-0007-phase2a-native-lowering-and-agent-dx.md), [Research Note 08](research/08-phase2a-native-lowering-and-max-expansion.md)):**
+  - `mover lower --emit {llvm,asm,object,obj,shared-lib,exe}` compiling verified IR into native executables and `ctypes`-loadable shared libraries, plus 3-way `mover diff --lower` (`Off -> Assume -> Lower`) and hardened `--json` envelopes.
+  - Per-instruction `sdiv`/`srem` → `udiv`/`lshr`/`and` rewrites, `noalias` + scoped `!alias.scope`/`!noalias` metadata, `"no-builtin-memcpy"` (eliminating Pitfall 4 `callq memcpy@PLT`), and LLVM 22→20 NVVM CTA barrier downgrade (`barrier.sync 0;`).
+  - Human- and agent-readable counterexamples (`addr(p)`/`len(p)`, Mojo loop variable names, small minimized witnesses, boundary tags, callee `requires` snippets + repair hints) and `.agents/skills/mover-usage/SKILL.md`.
 
 ### Phase 2B Planned Deliverables (Upstream `modular/modular` C++ Pass)
 1. **In-process C++ LLVM pass (`Mojo/lib/Compiler/ObjectCompiler/LLVM/Transforms/ApplyMoverFacts.cpp`):** Mirror `src/mover/ir_lower.py`'s exact `ProvenModuleFacts` contract directly inside `LLVMPassesPipeline.cpp` (eliminating the LLVM 22→20 syntax shim and enabling single-command native executable & CUDA cubin compilation).
 2. **MLIR-level integration (`pop`/`kgen`/`llvm` dialects):** Optionally feed post-elaboration MLIR directly into `mover`'s VIR → Z3 prover alongside MLIR `IntegerRangeAnalysis`.
 
 ### Exit Criteria
-- [x] **Phase 2A:** All three empirically isolated compiler gaps solved and verified with automated CPU x86_64 and NVPTX `sm_80` IR/PTX tests (`tests/test_ir_lower.py`) and documented in Research Note 06.
+- [x] **Phase 2A:** All three empirically isolated compiler gaps solved, native `--emit exe|shared-lib|object` + per-instruction div/rem/aliasing lowering verified across CPU x86_64 and NVPTX `sm_80`/`sm_89` (`tests/test_ir_lower.py`, `tests/e2e/`), and documented in Research Notes 06 & 08.
 - [ ] **Phase 2B:** `mover` lowering pass integrated natively into a `modular/modular` C++ build on a high-memory build host.
 
 ---
@@ -102,13 +105,38 @@
 
 **Goal:** Demonstrate practical effectiveness on real upstream MAX neural-network kernels with minimal, clean diffs.
 
-### Completed Deliverables ([Research Note 07](research/07-phase3-max-kernel-evaluation.md))
+### Completed Deliverables ([Research Note 07](research/07-phase3-max-kernel-evaluation.md), [Research Note 08](research/08-phase2a-native-lowering-and-max-expansion.md))
 1. **Candidate kernel audit (`modular/modular @ 342bd6a4`):** Audited 4 real upstream MAX kernel files (`nn/normalization.mojo`, `nn/softmax.mojo`, `nn/rope.mojo`, `nn/gather_scatter.mojo`) handling dynamic `TileTensor` shapes/strides, identifying hardcoded `alignment=1` loads, runtime `aligned_loads` branches, scalar tail loops, and per-token/per-thread bounds checks.
-2. **Minimal-diff zero-dependency MAX kernel suite ([benchmarks/max_kernels/](../benchmarks/max_kernels/)):** Annotated 5 real MAX kernels (`max_rms_norm_cpu`, `max_softmax_step3_cpu`, `max_rope_apply_cpu`, `max_gather_checked_cpu`, `max_rms_norm_gpu_block`) using only `# @...` comments (`--comments`, zero `BUILD.bazel` or runtime edits, zero `mojo build` warnings).
-3. **Verification + Axiom Audit + End-to-End Benchmark Report ([tests/test_max_kernels.py](../tests/test_max_kernels.py), [Research Note 07](research/07-phase3-max-kernel-evaluation.md)):**
-   - Proved **36/36** CPU obligations automatically (`0` warnings) and published the complete Rattle-style Axiom Audit (1 domain gather axiom, 14 host-allocator axioms, 1 GPU hardware axiom, 6 GPU entrypoint contracts).
-   - Measured `-48.6%` to `-65.8%` CPU x86_64 instruction drops + `19` automatic `align 1 -> align 16` upgrades; on GPU `sm_80` (`max_rms_norm_gpu_block`), Phase 2A turned **64** 1-byte global transactions (`ld/st.global.b8`) into **`9` `ld.global.v4.f32` + `3` `st.global.v4.f32`**, eliminated both 64-bit integer divisions (`2 -> 0`), and folded both inner-loop bounds checks (`branches_folded=2`).
-   - Reported honest interleaved x86_64 timings and isolated **LLVM Pitfall 4** (`LoopIdiomRecognize` emitting `callq memcpy@PLT` on `max_gather_checked_cpu`, `0.85x`) alongside actionable upstream Mojo/MAX recommendations.
+2. **Minimal-diff zero-dependency 9-kernel MAX suite ([benchmarks/max_kernels/](../benchmarks/max_kernels/)):** Annotated 5 CPU kernels (`max_rms_norm_cpu`, `max_softmax_step3_cpu`, `max_rope_apply_cpu`, `max_gather_checked_cpu`, plus zero-axiom `max_swiglu_fused` passing `--forbid-axioms --deny-warnings`) and 4 GPU kernels (`max_rms_norm_gpu_block`, `max_softmax_gpu_block`, `max_rope_gpu`, `max_gather_gpu`) using only `# @...` comments (`--comments`, zero `BUILD.bazel` or runtime edits, zero `mojo build` warnings).
+3. **Verification + Axiom Audit + Live CPU & NVIDIA L4 GPU Benchmarks ([tests/test_max_kernels.py](../tests/test_max_kernels.py), [Research Note 07](research/07-phase3-max-kernel-evaluation.md), [Research Note 08](research/08-phase2a-native-lowering-and-max-expansion.md)):**
+   - Proved **36/36** CPU obligations automatically (`0` warnings) and published the complete Rattle-style Axiom Audit across CPU and GPU kernels.
+   - Measured `-48.6%` to `-65.8%` CPU x86_64 instruction drops + `19` automatic `align 1 -> align 16` upgrades, `0` external `memcpy@PLT` calls on `max_gather_checked_cpu` under Phase 2A, and `1.10x` on `max_rope_apply_cpu`.
+   - Across all 4 MAX GPU kernels, eliminated **100%** of 1-byte global ops (`224 -> 0 -> 0` `b8` ops), emitted `40` 128-bit `ld/st.global.v4` ops, and measured live **NVIDIA L4 (`sm_89`, CUDA 13.0)** hardware speedups of **`2.41x` (`Assume`) / `2.40x` (`Lower`)** on `max_softmax_gpu_block` and **`1.55x` (`Assume`) / `1.57x` (`Lower`, bit-exact `0.0` diff)** on `max_gather_gpu` (`0` SASS spills across all 12 cubins).
 
 ### Exit Criteria *(Met)*
-- [x] Reproducible end-to-end evaluation & benchmark report on 5 real upstream MAX kernels ([Research Note 07](research/07-phase3-max-kernel-evaluation.md)) with automated tests (`tests/test_max_kernels.py`) and concrete, actionable findings for upstream Mojo/MAX adoption.
+- [x] Reproducible end-to-end evaluation & benchmark reports on 9 real upstream MAX CPU/GPU kernels ([Research Note 07](research/07-phase3-max-kernel-evaluation.md), [Research Note 08](research/08-phase2a-native-lowering-and-max-expansion.md)) with automated tests (`tests/test_max_kernels.py`) and live NVIDIA L4 hardware timings.
+
+---
+
+## Phase 4: Targeted Lowering Polish, Agent Discovery & Advanced LLM Kernels *(Planned)*
+
+**Goal:** Close the concrete performance and ergonomics gaps surfaced by our Phase 2A/3 CPU and NVIDIA L4 GPU measurements—without feature bloat—and extend verification to the most division-, bit-packing-, and shared-memory-heavy LLM kernels.
+
+### Planned Deliverables
+1. **Host CPU target-feature lowering (`--mcpu` / `-mcpu=native` in `src/mover/ir_lower.py`):**
+   - Pass host target CPU features (`-mcpu=native` by default, overridable via `--mcpu`) to `llc-20` so `mover lower --emit exe` generates native AVX2 / AVX-512 / Apple Silicon NEON vector code instead of baseline x86-64 SSE (closing the `0.94x–0.96x` CPU gap observed on `max_gather_checked_cpu` and `max_swiglu_fused` in Research Note 08).
+2. **GPU loop-unroll & SASS register-pressure control:**
+   - When Phase 2A folds inner-loop bounds checks into branchless loops, `opt-20 -O3` can aggressively unroll and raise SASS register usage (`40` vs. `31` regs on `max_softmax_gpu_block`, `31` vs. `25` on `max_rope_gpu`). Add optional conservative `!llvm.loop.unroll.*` metadata emission in `ir_lower.py` so occupancy-limited kernels keep both branchless loops and low register pressure.
+3. **Contract discovery assistant (`mover suggest`):**
+   - Read-only CLI command that scans a Mojo kernel's LLVM IR for unvectorized `align 1` loads/stores, signed `sdiv`/`srem` instructions, and inner-loop bounds checks, proposing the exact minimal `# @requires` / `# @requires_aligned[16]` annotations needed to unlock them (accelerating onboarding for both humans and downstream coding agents).
+4. **Sound per-instruction fast-math flags (`isfinite` / `positive` float preconditions):**
+   - Extend contracts with lightweight floating-point preconditions (e.g., `# @requires(eps > 0.0)`, `# @requires(isfinite(x))`) so `mover lower` can attach LLVM `nnan`/`ninf` flags *only* to proven-safe operations (such as Softmax `max` reductions or RMSNorm `rsqrt`) without enabling unsafe global `-ffast-math`.
+5. **Quantized MatMul (`int4`/`int8`/`fp8`) & MoE routing kernel suite:**
+   - Verify and benchmark quantized inference and Mixture-of-Experts routing kernels rich in group-index division/modulo (`idx // group_size`, `idx % group_size`), bit-packing shifts, and scale-table gathers.
+6. **FlashAttention / Fused Attention verification:**
+   - Verify shared-memory (`smem`) tile bounds, causal masks (`k <= q`), and bank-conflict-free swizzle alignment inside a real MAX FlashAttention kernel.
+
+### Exit Criteria
+- [ ] `mover lower --emit exe` with host target features matches or outperforms `MOVER_MODE=assume` on `max_gather_checked_cpu` and `max_swiglu_fused` with 100% checksum parity.
+- [ ] `mover suggest` accurately identifies missing alignment, division, and bounds contracts on unannotated MAX kernels.
+- [ ] Verified quantized MatMul / MoE and FlashAttention kernels benchmarked in a batched GPU session with measurable PTX/SASS and runtime wins.
