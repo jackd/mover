@@ -1,0 +1,1408 @@
+"""Tier 1 Opaque-Box E2E Tests: Happy-Path Equivalence Classes (`56` tests across `F1`-`F10`).
+
+Every test invokes `mover` strictly as an opaque-box CLI user or downstream AI agent
+via subprocess commands (`verify`, `build`, `diff`, `lower`), inspecting exit codes,
+stdout/stderr, `--json` payloads, emitted `.ll` / `.s` / `.ptx` / `.o` / `.so` /
+native executable artifacts, `ctypes.CDLL` calls, `git` metadata, and documentation.
+Zero modules from `mover` or `src/mover/*` are imported.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any
+
+from e2e.conftest import (
+    FIXTURES_DIR,
+    REPO_ROOT,
+    CachedArtifactFn,
+    CachedMoverFn,
+    RunMoverFn,
+    assert_zero_axiom_max_swiglu_report,
+    build_isolated_env,
+    extract_asm_fn,
+    extract_llvm_fn,
+    find_max_kernel_file,
+    find_ptx_artifact,
+    get_lower_stats,
+    max_kernel_gpu_args,
+    read_elf_e_type,
+    run_mojo_build,
+    run_native_binary,
+)
+
+INT64_MAX: int = (1 << 63) - 1
+ALLOWED_UNKNOWN_REASONS: frozenset[str] = frozenset(
+    {
+        "overflow_unguarded",
+        "unsupported_int_op",
+        "dropped_compound_assumption",
+        "solver_timeout",
+    }
+)
+
+
+# ===========================================================================
+# Feature F1: Turnkey Toolchain, Symlink-Safe Path Discovery & Git Hygiene (5)
+# ===========================================================================
+
+
+def test_t1_f1_01_cli_help_and_subcommands(cached_mover: CachedMoverFn) -> None:
+    """T1-F1-01: Top-level and all 4 subcommand `--help` screens advertise Phase 2A flags."""
+    top = cached_mover("--help", use_console_script=True)
+    assert top.returncode == 0, top.stderr
+    for sub in ("verify", "build", "diff", "lower"):
+        assert sub in top.stdout
+
+    sub_helps = {sub: cached_mover(sub, "--help") for sub in ("verify", "build", "diff", "lower")}
+    for sub, res in sub_helps.items():
+        assert res.returncode == 0, f"{sub} --help failed: {res.stderr}"
+        for common_flag in (
+            "--comments",
+            "--forbid-axioms",
+            "--deny-warnings",
+            "--target-accelerator",
+            "--json",
+        ):
+            assert common_flag in res.stdout, f"Missing {common_flag} in `mover {sub} --help`"
+
+    assert "--lower" in sub_helps["diff"].stdout
+    lower_help = sub_helps["lower"].stdout
+    for emit_choice in ("llvm", "asm", "object", "obj", "shared-lib", "exe"):
+        assert emit_choice in lower_help, f"Missing --emit choice {emit_choice!r} in lower --help"
+
+
+def test_t1_f1_02_symlinked_venv_python_discovers_mojo(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T1-F1-02: External symlinked venv Python discovers `mojo` with `.venv/bin` off `PATH`."""
+    ext_venv = tmp_path / "ext_venv"
+    os.symlink(Path(sys.prefix), ext_venv)
+    symlink_python = ext_venv / "bin" / "python"
+
+    res = run_mover(
+        "verify",
+        FIXTURES_DIR / "t1_f8_emit_targets.mojo",
+        "--json",
+        python_exe=symlink_python,
+        env_overrides={"PATH": "/usr/bin:/bin"},
+    )
+    assert res.returncode == 0, f"Symlink discovery failed:\n{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    assert data["summary"]["failed"] == 0
+    assert data["summary"]["unknown"] == 0
+
+
+def test_t1_f1_03_llvm20_toolchain_invocation_via_mover_lower(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F1-03: `mover lower --emit asm` invokes `opt-20` + `llc-20` end-to-end."""
+    res, asm_path = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f8_emit_targets.mojo",
+        emit="asm",
+        extra_args=("--json",),
+        suffix=".s",
+    )
+    assert res.returncode == 0, f"mover lower --emit asm failed:\n{res.stdout}\n{res.stderr}"
+    assert res.json().get("ok") is True
+    assert asm_path.exists() and asm_path.stat().st_size > 0
+
+
+def test_t1_f1_04_pyproject_declares_max_and_prek_for_consumers(
+    e2e_session_dir: Path,
+) -> None:
+    """T1-F1-04: `pyproject.toml` declares `max` & `prek` and `prek --version` runs cleanly."""
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    deps = [str(d).lower() for d in pyproject.get("project", {}).get("dependencies", [])]
+    dev_deps = [
+        str(d).lower()
+        for group in pyproject.get("dependency-groups", {}).values()
+        if isinstance(group, list)
+        for d in group
+    ]
+    opt_deps = [
+        str(d).lower()
+        for group in pyproject.get("project", {}).get("optional-dependencies", {}).values()
+        if isinstance(group, list)
+        for d in group
+    ]
+    all_declared = [*deps, *dev_deps, *opt_deps]
+    assert any(re.match(r"^max($|[^a-z0-9_-])", d) for d in all_declared), (
+        f"Expected `max` in pyproject.toml dependencies, got {all_declared!r}"
+    )
+    assert any(re.match(r"^prek($|[^a-z0-9_-])", d) for d in all_declared), (
+        f"Expected `prek` in pyproject.toml dependency groups, got {all_declared!r}"
+    )
+
+    prek_bin = Path(sys.prefix) / "bin" / "prek"
+    proc = subprocess.run(
+        [str(prek_bin), "--version"],
+        cwd=str(e2e_session_dir),
+        env=build_isolated_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "prek" in proc.stdout.lower()
+
+
+def test_t1_f1_05_repo_local_git_identity_and_teamwork_ignore_hygiene() -> None:
+    """T1-F1-05: Repo-local git identity is configured and teamwork/E2E spec files are ignored."""
+    env = build_isolated_env()
+    name_proc = subprocess.run(
+        ["git", "config", "--local", "user.name"],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    email_proc = subprocess.run(
+        ["git", "config", "--local", "user.email"],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert name_proc.returncode == 0
+    assert email_proc.returncode == 0
+    assert name_proc.stdout.strip() == "Dominic Jack"
+    assert email_proc.stdout.strip() == "thedomjack@gmail.com"
+
+    for ignored_target in (
+        ".agents/teamwork/ORIGINAL_REQUEST.md",
+        "TEST_INFRA.md",
+        "TEST_READY.md",
+    ):
+        ig_proc = subprocess.run(
+            ["git", "check-ignore", "-q", ignored_target],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ig_proc.returncode == 0, (
+            f"Expected {ignored_target!r} to be excluded from git tracking"
+        )
+
+
+# ===========================================================================
+# Feature F2: Complete & Fail-Closed `--comments` Desugaring (7)
+# ===========================================================================
+
+
+def test_t1_f2_01_comments_scalar_requires_ensures_prove_invariant(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F2-01: `--comments` desugars scalar `requires`, `ensures`, `prove`, and `invariant`."""
+    res = cached_mover("verify", FIXTURES_DIR / "t1_f2_comments.mojo", "--comments", "--json")
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+
+    obs = res.obligations_for("fn_scalar_loop_comments")
+    kinds = {ob["kind"] for ob in obs}
+    assert "invariant_entry" in kinds or "invariant_init" in kinds, kinds
+    assert {"invariant_step", "prove", "ensures"}.issubset(kinds), kinds
+    for ob in obs:
+        assert ob["status"] == "PROVEN"
+        loc_str = str(ob.get("location", ""))
+        assert ".desugared" not in loc_str
+        assert "t1_f2_comments.mojo" in loc_str
+        if isinstance(ob.get("loc"), dict):
+            assert str(ob["loc"]["file"]).endswith("t1_f2_comments.mojo")
+
+
+def test_t1_f2_02_comments_requires_aligned_and_prove_aligned(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F2-02: `--comments` desugars `# @requires_aligned[16]` and `# @prove_aligned[16]`."""
+    res = cached_mover("verify", FIXTURES_DIR / "t1_f2_comments.mojo", "--comments", "--json")
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    obs = res.obligations_for("fn_aligned_comments")
+    assert obs, "Expected alignment obligations for fn_aligned_comments"
+    assert any(
+        (ob["kind"] == "prove_aligned" or "prove_aligned" in str(ob.get("detail", "")))
+        and ob["status"] == "PROVEN"
+        for ob in obs
+    ), obs
+
+
+def test_t1_f2_03_comments_requires_prove_axiom_nonnull(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F2-03: `--comments` desugars `# @requires_nonnull`, `# @prove_nonnull`, `#
+    @axiom_nonnull`.
+    """
+    res = cached_mover("verify", FIXTURES_DIR / "t1_f2_comments.mojo", "--comments", "--json")
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    obs = res.obligations_for("fn_nonnull_comments")
+    assert any(
+        (ob["kind"] == "prove_nonnull" or "prove_nonnull" in str(ob.get("detail", "")))
+        and ob["status"] == "PROVEN"
+        for ob in obs
+    ), obs
+    assert any(
+        ob["kind"] in ("call_requires_nonnull", "call_requires") and ob["status"] == "PROVEN"
+        for ob in data["obligations"]
+    )
+    reasons = {ax.get("reason") for ax in data.get("axioms", [])}
+    assert "host buffer nonnull" in reasons, reasons
+
+
+def test_t1_f2_04_comments_requires_prove_axiom_disjoint(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F2-04: `--comments` desugars `# @requires_disjoint`, `# @prove_disjoint`, `#
+    @axiom_disjoint`.
+    """
+    res = cached_mover("verify", FIXTURES_DIR / "t1_f2_comments.mojo", "--comments", "--json")
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    obs = res.obligations_for("fn_disjoint_comments")
+    assert any(
+        (ob["kind"] == "prove_disjoint" or "prove_disjoint" in str(ob.get("detail", "")))
+        and ob["status"] == "PROVEN"
+        for ob in obs
+    ), obs
+    reasons = {ax.get("reason") for ax in data.get("axioms", [])}
+    assert "distinct allocations" in reasons, reasons
+
+
+def test_t1_f2_05_comments_requires_and_prove_disjoint_slices(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F2-05: `--comments` desugars `# @requires_disjoint_slices` & `#
+    @prove_disjoint_slices`.
+    """
+    res = cached_mover("verify", FIXTURES_DIR / "t1_f2_comments.mojo", "--comments", "--json")
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    obs = res.obligations_for("fn_disjoint_slices_comments")
+    assert any(
+        (
+            ob["kind"] == "prove_disjoint_slices"
+            or "prove_disjoint_slices" in str(ob.get("detail", ""))
+        )
+        and ob["status"] == "PROVEN"
+        for ob in obs
+    ), obs
+    assert any(
+        ob["kind"] in ("call_requires_disjoint_slices", "call_requires")
+        and ob["status"] == "PROVEN"
+        for ob in obs
+    ), obs
+
+
+def test_t1_f2_06_comments_mark_divergent_gpu_launch_bounds_and_dual_axiom_syntax(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F2-06: `--comments` accepts `# @mark_divergent`, `# @gpu_launch_bounds`, and both
+    `# @axiom` forms.
+    """
+    res = cached_mover("verify", FIXTURES_DIR / "t1_f2_comments.mojo", "--comments", "--json")
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    reasons = {str(ax.get("reason", "")) for ax in data.get("axioms", [])}
+    assert "bracket_syntax_reason" in reasons, reasons
+    assert "paren_syntax_reason" in reasons, reasons
+    assert any("GPU hardware guarantees" in r for r in reasons), reasons
+
+    obs = res.obligations_for("fn_gpu_and_dual_axioms_comments")
+    assert obs and all(ob["status"] == "PROVEN" for ob in obs), obs
+
+
+def test_t1_f2_07_commented_standard_mojo_decorators_and_stock_mojo_build(
+    cached_mover: CachedMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T1-F2-07: Commented standard Mojo decorators pass `--comments`, and stock `mojo build`
+    succeeds.
+    """
+    res = cached_mover("verify", FIXTURES_DIR / "t1_f2_comments.mojo", "--comments", "--json")
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    obs = res.obligations_for("fn_commented_mojo_decorators")
+    assert obs and all(ob["status"] == "PROVEN" for ob in obs), obs
+
+    stock_exe = tmp_path / "stock_f2_exe"
+    build_proc = run_mojo_build(FIXTURES_DIR / "t1_f2_comments.mojo", "-o", stock_exe)
+    assert build_proc.returncode == 0, build_proc.stderr
+    run_proc = run_native_binary(stock_exe)
+    assert run_proc.returncode == 0, run_proc.stderr
+    assert run_proc.stdout.strip() == "T1_F2_COMMENTS_OK 78"
+
+
+# ===========================================================================
+# Feature F3: LLVM IR Parser & Purity-Lint Soundness Hardening (5)
+# ===========================================================================
+
+
+def test_t1_f3_01_ptrtoint_and_pointer_casts_parse_and_lower(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F3-01: `ptrtoint` and pointer offset casts parse into VIR and verify/lower cleanly."""
+    res, ll_path = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f3_parser_purity.mojo",
+        emit="llvm",
+        extra_args=("--json",),
+        suffix=".ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    obs = res.obligations_for("fn_ptrtoint_arith")
+    assert obs and all(ob["status"] == "PROVEN" for ob in obs), obs
+    assert ll_path.exists()
+
+
+def test_t1_f3_02_gpu_addrspace_pointers_sm80_verify_and_lower(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F3-02: NVPTX `sm_80` shared/global `ptr addrspace(N)` & `addrspacecast` verify and
+    emit PTX.
+    """
+    res, out_base = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f3_gpu_addrspace.mojo",
+        emit="asm",
+        extra_args=("--target-accelerator", "sm_80", "--json"),
+        suffix=".ptx",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    assert data["summary"]["failed"] == 0
+    ptx_file = find_ptx_artifact(out_base)
+    ptx_text = ptx_file.read_text(encoding="utf-8")
+    assert ".entry" in ptx_text
+    assert "gpu_addrspace" in ptx_text
+
+
+def test_t1_f3_03_float_fast_math_calls_alongside_integer_contracts(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F3-03: Float `rsqrt` / FMA fast-math call sites parse cleanly beside integer loop
+    contracts.
+    """
+    res, _ = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f3_parser_purity.mojo",
+        emit="llvm",
+        extra_args=("--json",),
+        suffix=".ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    obs = res.obligations_for("fn_fast_math_and_int_contract")
+    assert obs and all(ob["status"] == "PROVEN" for ob in obs), obs
+
+
+def test_t1_f3_04_llvm22_call_and_param_attributes_parsed_and_opt20_verified(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F3-04: Mojo 1.3.0 LLVM 22 call/param attrs parse and downgrade cleanly for `opt-20`."""
+    res, ll_path = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f3_parser_purity.mojo",
+        emit="llvm",
+        extra_args=("--json",),
+        suffix=".ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    obs = res.obligations_for("fn_llvm22_span_list_attrs")
+    assert obs and all(ob["status"] == "PROVEN" for ob in obs), obs
+    ir_text = ll_path.read_text(encoding="utf-8")
+    assert "nocreateundeforpoison" not in ir_text
+    assert "__mover_" not in ir_text
+
+
+def test_t1_f3_05_pure_value_helper_verified_and_lowered_memory_none(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F3-05: Pure `@no_inline` helper lowers with `memory(none)`, `lshr`, `0` assumes,
+    and caller DCE.
+    """
+    res, ll_path = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f3_parser_purity.mojo",
+        emit="llvm",
+        extra_args=("--json",),
+        suffix=".ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    stats = get_lower_stats(res.json())
+    assert stats["pure_fn_assumes_stripped"] >= 1
+
+    ir_text = ll_path.read_text(encoding="utf-8")
+    pure_hdr, pure_body = extract_llvm_fn(ir_text, "pure_scale_div8")
+    assert "@llvm.assume" not in pure_body
+    assert re.search(r"\blshr\s+i(?:32|64)\b.*,\s*3\b", pure_body), pure_body
+
+    # Verify `memory(none)` directly on header or referenced `#<attr_group>`
+    attr_match = re.search(r"#(\d+)", pure_hdr)
+    has_mem_none = "memory(none)" in pure_hdr or "readnone" in pure_hdr
+    if not has_mem_none and attr_match:
+        grp = f"attributes #{attr_match.group(1)} ="
+        has_mem_none = any(
+            ln.startswith(grp) and ("memory(none)" in ln or "readnone" in ln)
+            for ln in ir_text.splitlines()
+        )
+    assert has_mem_none, f"Expected memory(none) on pure_scale_div8: {pure_hdr}"
+
+    _, caller_body = extract_llvm_fn(ir_text, "caller_dead_and_loop_pure")
+    assert "pure_scale_div8" not in "\n".join(caller_body.splitlines()[1:]), caller_body
+
+
+# ===========================================================================
+# Feature F4: Hybrid-SMT Unsigned/Division Completeness & UNKNOWN Reasons (6)
+# ===========================================================================
+
+
+def test_t1_f4_01_hybrid_smt_unsigned_comparisons_ult_ule_ugt_uge(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F4-01: Sign-guarded `UInt64` `ult`/`ule`/`ugt`/`uge` + nonlinear index verify `PROVEN`."""
+    res = cached_mover("verify", FIXTURES_DIR / "t1_f4_hybrid_smt.mojo", "--json")
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    assert res.json().get("ok") is True
+    obs = res.obligations_for("fn_uint64_cmp_nonlinear")
+    assert obs and all(ob["status"] == "PROVEN" for ob in obs), obs
+
+
+def test_t1_f4_02_hybrid_smt_symbolic_positive_sdiv_srem(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F4-02: Symbolic positive signed `sdiv` (`//`) and `srem` (`%`) verify Euclidean
+    identity.
+    """
+    res = cached_mover("verify", FIXTURES_DIR / "t1_f4_hybrid_smt.mojo", "--json")
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    obs = res.obligations_for("fn_sym_sdiv_srem")
+    assert obs and all(ob["status"] == "PROVEN" for ob in obs), obs
+
+
+def test_t1_f4_03_hybrid_smt_symbolic_positive_udiv_urem(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F4-03: Symbolic positive unsigned `UInt64` `udiv` and `urem` verify Euclidean identity."""
+    res = cached_mover("verify", FIXTURES_DIR / "t1_f4_hybrid_smt.mojo", "--json")
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    obs = res.obligations_for("fn_sym_udiv_urem")
+    assert obs and all(ob["status"] == "PROVEN" for ob in obs), obs
+
+
+def test_t1_f4_04_hybrid_smt_nonlinear_tile_b_times_block_plus_tid(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F4-04: Nonlinear tile coordinate `b * BLOCK + tid < G * BLOCK` verifies `PROVEN`."""
+    res = cached_mover("verify", FIXTURES_DIR / "t1_f4_hybrid_smt.mojo", "--json")
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    obs = res.obligations_for("fn_nonlinear_tile_bounds")
+    assert obs and all(ob["status"] == "PROVEN" for ob in obs), obs
+
+
+def test_t1_f4_05_proven_obligations_expose_null_unknown_reason_field(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F4-05: Every `PROVEN` obligation includes `"unknown_reason": None` in `--json`."""
+    res = cached_mover("verify", FIXTURES_DIR / "t1_f4_hybrid_smt.mojo", "--json")
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    obligations = res.json()["obligations"]
+    assert obligations
+    for ob in obligations:
+        assert "unknown_reason" in ob, f"Missing 'unknown_reason' key in obligation: {ob}"
+        if ob["status"] == "PROVEN":
+            assert ob["unknown_reason"] is None, ob
+
+
+def test_t1_f4_06_unknown_obligation_populates_structured_unknown_reason(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F4-06: `UNKNOWN` obligations report structured `"unknown_reason"` enum values."""
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t1_f4_unknown_schema.mojo",
+        "--timeout-ms",
+        "1",
+        "--json",
+    )
+    assert res.returncode == 1, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data["summary"]["unknown"] >= 1
+    unknown_obs = [ob for ob in data["obligations"] if ob["status"] == "UNKNOWN"]
+    assert unknown_obs
+    for ob in unknown_obs:
+        assert ob.get("unknown_reason") in ALLOWED_UNKNOWN_REASONS, ob
+
+
+# ===========================================================================
+# Feature F5: `ptrtoint` & Strided/Nested Loop Prover Strengthening (6)
+# ===========================================================================
+
+
+def test_t1_f5_01_ptrtoint_mod16_proven_from_requires_aligned(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F5-01: `Int(ptr) % 16 == 0` (`ptrtoint`) is proven and folds runtime alignment branch."""
+    res, _ = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f5_loops_ptrtoint.mojo",
+        emit="llvm",
+        extra_args=("--json",),
+        suffix=".ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    obs = res.obligations_for("fn_ptrtoint_align16_fold")
+    assert obs and all(ob["status"] == "PROVEN" for ob in obs), obs
+    stats = get_lower_stats(res.json())
+    assert stats["branches_folded"] >= 1
+
+
+def test_t1_f5_02_countdown_sgt_loop_inductively_verified(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F5-02: Countdown `while i > 0` (`SGT` guard) loop proves `1 <= i < n`."""
+    res, _ = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f5_loops_ptrtoint.mojo",
+        emit="llvm",
+        extra_args=("--json",),
+        suffix=".ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    obs = res.obligations_for("fn_countdown_sgt_loop")
+    assert obs and all(ob["status"] == "PROVEN" for ob in obs), obs
+
+
+def test_t1_f5_03_ult_and_ne_loop_guards_verified(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F5-03: `while i != n` (`NE`) and `UInt64` `while u < u_lim` (`ULT`) loop guards verify."""
+    res, _ = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f5_loops_ptrtoint.mojo",
+        emit="llvm",
+        extra_args=("--json",),
+        suffix=".ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    obs = res.obligations_for("fn_ult_and_ne_loops")
+    assert len(obs) >= 2 and all(ob["status"] == "PROVEN" for ob in obs), obs
+
+
+def test_t1_f5_04_pow2_strides_4_8_16_32_64_prove_ivar_plus_stride_le_limit(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F5-04: Power-of-two strides `(4, 8, 16, 32, 64)` auto-prove `i + S <= n` with 0
+    `@invariant`.
+    """
+    res, _ = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f5_loops_ptrtoint.mojo",
+        emit="llvm",
+        extra_args=("--json",),
+        suffix=".ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    obs = res.obligations_for("fn_pow2_strides_4_8_16_32_64")
+    assert len(obs) >= 5 and all(ob["status"] == "PROVEN" for ob in obs), obs
+
+
+def test_t1_f5_05_nested_child_loop_exports_lowering_facts(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F5-05: Nested child loop (`collect_facts=True`) exports `align 16` upgrades &
+    branch folds.
+    """
+    res, ll_path = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f5_loops_ptrtoint.mojo",
+        emit="llvm",
+        extra_args=("--json",),
+        suffix=".ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    stats = get_lower_stats(res.json())
+    assert stats["mem_aligns_upgraded"] >= 2, stats
+    assert stats["branches_folded"] >= 2, stats
+
+    _, nested_body = extract_llvm_fn(
+        ll_path.read_text(encoding="utf-8"), "fn_nested_child_fact_export"
+    )
+    assert "align 16" in nested_body
+
+
+def test_t1_f5_06_unconditional_invariant_entailment_and_exit_ensures(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F5-06: Unconditional loop invariant entailment proves exit `ensures` and caller
+    `prove`.
+    """
+    res, _ = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f5_loops_ptrtoint.mojo",
+        emit="llvm",
+        extra_args=("--json",),
+        suffix=".ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    loop_obs = res.obligations_for("fn_uncond_invariant_entail")
+    kinds = {ob["kind"] for ob in loop_obs}
+    assert "invariant_entry" in kinds or "invariant_init" in kinds, kinds
+    assert {"invariant_step", "ensures"}.issubset(kinds), kinds
+    assert all(ob["status"] == "PROVEN" for ob in loop_obs), loop_obs
+
+    caller_obs = res.obligations_for("caller_entailed_ensures")
+    assert caller_obs and all(ob["status"] == "PROVEN" for ob in caller_obs), caller_obs
+
+
+# ===========================================================================
+# Feature F6: Human- & Agent-Readable Counterexamples and Failure Context (5)
+# ===========================================================================
+
+
+def test_t1_f6_01_slice_struct_counterexample_renders_addr_len_no_arg_field(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F6-01: `{ptr, i64}` Span counterexample renders `addr(buf)`/`len(buf)` with zero
+    `argN.fieldM`.
+    """
+    json_res = cached_mover("verify", FIXTURES_DIR / "t1_f6_counterexamples.mojo", "--json")
+    human_res = cached_mover("verify", FIXTURES_DIR / "t1_f6_counterexamples.mojo")
+    assert json_res.returncode == 1
+    assert human_res.returncode == 1
+
+    obs = [ob for ob in json_res.obligations_for("fn_cx_span_struct") if ob["status"] == "FAILED"]
+    assert obs
+    all_keys = {k for ob in obs for k in ob.get("counterexample", {})}
+    assert any("len(buf)" in k for k in all_keys) and any("addr(buf)" in k for k in all_keys), (
+        all_keys
+    )
+    assert not any(re.search(r"arg\d+\.field\d+", k) for k in all_keys), all_keys
+    assert "arg0.field0" not in human_res.stdout
+    assert "arg0.field1" not in human_res.stdout
+
+
+def test_t1_f6_02_loop_counterexample_resolves_mojo_loop_var_name(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F6-02: Loop obligation counterexample resolves Mojo loop variable `col_idx` (no
+    `%`/`phi`).
+    """
+    res = cached_mover("verify", FIXTURES_DIR / "t1_f6_counterexamples.mojo", "--json")
+    assert res.returncode == 1
+    obs = [ob for ob in res.obligations_for("fn_cx_loop_var_name") if ob["status"] == "FAILED"]
+    assert obs
+    cx = obs[0]["counterexample"]
+    assert "col_idx" in cx, cx
+    assert "n" in cx, cx
+    assert not any(k.startswith("%") or "phi" in k.lower() for k in cx), cx
+
+
+def test_t1_f6_03_counterexample_minimized_to_small_value_window(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F6-03: Failed arithmetic counterexamples are minimized into `[-16, 64]` when
+    satisfiable.
+    """
+    res = cached_mover("verify", FIXTURES_DIR / "t1_f6_counterexamples.mojo", "--json")
+    assert res.returncode == 1
+    obs = [ob for ob in res.obligations_for("fn_cx_minimized_small") if ob["status"] == "FAILED"]
+    assert obs
+    cx = obs[0]["counterexample"]
+    x_val = int(cx["x"])
+    y_val = int(cx["y"])
+    assert x_val + y_val >= 10
+    assert -16 <= x_val <= 64, cx
+    assert -16 <= y_val <= 64, cx
+
+
+def test_t1_f6_04_overflow_counterexample_tags_int64_max_boundary(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F6-04: Signed overflow counterexample at `2^63 - 1` tags `INT64_MAX` in human
+    diagnostics.
+    """
+    json_res = cached_mover("verify", FIXTURES_DIR / "t1_f6_counterexamples.mojo", "--json")
+    human_res = cached_mover("verify", FIXTURES_DIR / "t1_f6_counterexamples.mojo")
+    assert json_res.returncode == 1
+    obs = [
+        ob
+        for ob in json_res.obligations_for("fn_cx_int64_max_overflow")
+        if ob["status"] == "FAILED"
+    ]
+    assert obs
+    assert int(obs[0]["counterexample"]["x"]) == INT64_MAX
+    assert "INT64_MAX" in human_res.stdout
+
+
+def test_t1_f6_05_interproc_call_requires_reports_callee_location_and_hint(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F6-05: Failed `call_requires` reports `callee_requires_location` and actionable `hint`."""
+    src = FIXTURES_DIR / "t1_f6_counterexamples.mojo"
+    expected_callee_line = next(
+        idx
+        for idx, ln in enumerate(src.read_text(encoding="utf-8").splitlines(), start=1)
+        if "requires(k >= 16 and k <= 1024 and k % 16 == 0)" in ln
+    )
+    assert expected_callee_line == 46
+
+    json_res = cached_mover("verify", src, "--json")
+    human_res = cached_mover("verify", src)
+    assert json_res.returncode == 1
+
+    obs = [
+        ob
+        for ob in json_res.obligations_for("caller_violates_req")
+        if ob["kind"] == "call_requires" and ob["status"] == "FAILED"
+    ]
+    assert obs
+    ob = obs[0]
+    callee_loc = ob.get("callee_requires_location")
+    assert callee_loc is not None, ob
+    if isinstance(callee_loc, dict):
+        assert str(callee_loc.get("file", "")).endswith("t1_f6_counterexamples.mojo")
+        assert int(callee_loc.get("line", 0)) == expected_callee_line
+    else:
+        assert f"t1_f6_counterexamples.mojo:{expected_callee_line}" in str(callee_loc)
+
+    hint = ob.get("hint")
+    assert isinstance(hint, str) and len(hint.strip()) > 0, ob
+    assert hint.strip() in human_res.stdout or "hint" in human_res.stdout.lower()
+
+
+# ===========================================================================
+# Feature F7: Phase 2A Per-Instruction Div/Rem, Aliasing & Pitfall 4 Fix (6)
+# ===========================================================================
+
+
+def test_t1_f7_01_lower_nonneg_sdiv_srem_to_udiv_exact_urem_zero_assume(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F7-01: Non-negative `sdiv`/`srem` lower to `udiv`, `udiv exact`, and `urem` with 0
+    assumes.
+    """
+    res, ll_path = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f7_lowering.mojo",
+        emit="llvm",
+        extra_args=("--json",),
+        suffix=".ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    stats = get_lower_stats(res.json())
+    assert stats["div_rem_rewrites_applied"] >= 3, stats
+
+    _, body = extract_llvm_fn(ll_path.read_text(encoding="utf-8"), "fn_sdiv_srem_nonneg_and_exact")
+    assert "udiv exact" in body, body
+    assert re.search(r"\budiv\s+i(?:32|64)\b", body), body
+    assert re.search(r"\burem\s+i(?:32|64)\b", body), body
+    assert not re.search(r"\bsdiv\b", body), body
+    assert not re.search(r"\bsrem\b", body), body
+    assert "@llvm.assume" not in body, body
+
+
+def test_t1_f7_02_lower_const_pow2_sdiv_srem_to_shift_and_mask(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F7-02: Non-negative constant pow2 `// 16` and `% 16` lower to `lshr 4` and `and 15`."""
+    res, ll_path = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f7_lowering.mojo",
+        emit="llvm",
+        extra_args=("--json",),
+        suffix=".ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    _, body = extract_llvm_fn(ll_path.read_text(encoding="utf-8"), "fn_const_pow2_div_rem16")
+    assert re.search(r"\blshr\s+i(?:32|64)\b.*,\s*4\b", body), body
+    assert re.search(r"\band\s+i(?:32|64)\b.*,\s*15\b", body), body
+    assert not re.search(r"\b(?:sdiv|udiv|srem|urem)\b", body), body
+    assert "@llvm.assume" not in body, body
+
+
+def test_t1_f7_03_lower_dynamic_pow2_divisor_to_cttz_lshr_and_zero_assume(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F7-03: Dynamic pow2 `x // d` and `y % d` lower to `@llvm.cttz.i64` + `lshr` + `and`
+    (0 `idiv`).
+    """
+    res_ll, ll_path = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f7_lowering.mojo",
+        emit="llvm",
+        extra_args=("--json",),
+        suffix=".ll",
+    )
+    res_asm, asm_path = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f7_lowering.mojo",
+        emit="asm",
+        extra_args=("--json",),
+        suffix=".s",
+    )
+    assert res_ll.returncode == 0, f"{res_ll.stdout}\n{res_ll.stderr}"
+    assert res_asm.returncode == 0, f"{res_asm.stdout}\n{res_asm.stderr}"
+
+    _, ir_body = extract_llvm_fn(ll_path.read_text(encoding="utf-8"), "fn_dyn_pow2_div_rem")
+    assert "@llvm.cttz.i64" in ir_body or "@llvm.cttz" in ir_body, ir_body
+    assert re.search(r"\blshr\b", ir_body), ir_body
+    assert re.search(r"\band\b", ir_body), ir_body
+    assert not re.search(r"\b(?:sdiv|udiv|srem|urem)\b", ir_body), ir_body
+    assert "@llvm.assume" not in ir_body, ir_body
+
+    asm_body = extract_asm_fn(asm_path.read_text(encoding="utf-8"), "fn_dyn_pow2_div_rem")
+    assert not re.search(r"^\s*(?:idiv|div)[qlwb]?\b", asm_body, re.MULTILINE), asm_body
+
+
+def test_t1_f7_04_lower_requires_disjoint_to_noalias_param_attrs(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F7-04: `requires_disjoint(dst, src)` lowers to `noalias` pointer parameter attributes."""
+    res, ll_path = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f7_lowering.mojo",
+        emit="llvm",
+        extra_args=("--json",),
+        suffix=".ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    stats = get_lower_stats(res.json())
+    assert stats["noalias_params_added"] >= 2, stats
+
+    hdr, _ = extract_llvm_fn(ll_path.read_text(encoding="utf-8"), "fn_disjoint_noalias_params")
+    assert hdr.count("noalias") >= 2, hdr
+
+
+def test_t1_f7_05_lower_disjoint_slices_to_alias_scope_and_noalias_metadata(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F7-05: `requires_disjoint_slices` lowers to `!alias.scope` & `!noalias` metadata."""
+    res, ll_path = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f7_lowering.mojo",
+        emit="llvm",
+        extra_args=("--json",),
+        suffix=".ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    stats = get_lower_stats(res.json())
+    assert stats["alias_scopes_added"] >= 1, stats
+
+    _, body = extract_llvm_fn(ll_path.read_text(encoding="utf-8"), "fn_disjoint_slices_alias_scope")
+    assert "!alias.scope" in body, body
+    assert "!noalias" in body, body
+
+
+def test_t1_f7_06_lower_no_builtin_memcpy_eliminates_pitfall4_plt_call(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F7-06: `"no-builtin-memcpy"` prevents `memcpy@PLT` and suppressed
+    `DIVERGENT_ASSUME` passes `--deny-warnings`.
+    """
+    res_ll, ll_path = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f7_lowering.mojo",
+        emit="llvm",
+        extra_args=("--deny-warnings", "--json"),
+        suffix="_dw.ll",
+    )
+    res_asm, asm_path = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f7_lowering.mojo",
+        emit="asm",
+        extra_args=("--deny-warnings", "--json"),
+        suffix="_dw.s",
+    )
+    assert res_ll.returncode == 0, f"{res_ll.stdout}\n{res_ll.stderr}"
+    assert res_asm.returncode == 0, f"{res_asm.stdout}\n{res_asm.stderr}"
+
+    ir_text = ll_path.read_text(encoding="utf-8")
+    assert '"no-builtin-memcpy"' in ir_text
+
+    copy_asm = extract_asm_fn(asm_path.read_text(encoding="utf-8"), "fn_pitfall4_no_builtin_memcpy")
+    copy_body = "\n".join(copy_asm.splitlines()[1:])
+    assert "memcpy" not in copy_body, copy_asm
+
+
+# ===========================================================================
+# Feature F8: Phase 2A Native Executable & Object Compilation (`--emit`) (5)
+# ===========================================================================
+
+
+def test_t1_f8_01_lower_emit_llvm(cached_artifact: CachedArtifactFn) -> None:
+    """T1-F8-01: `mover lower --emit llvm` produces verified `.ll` defining `@mover_c_affine`."""
+    res, ll_path = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f8_emit_targets.mojo",
+        emit="llvm",
+        extra_args=("--json",),
+        suffix=".ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    assert res.json().get("ok") is True
+    ir_text = ll_path.read_text(encoding="utf-8")
+    assert "@mover_c_affine(" in ir_text
+    assert "__mover_" not in ir_text
+
+
+def test_t1_f8_02_lower_emit_asm(cached_artifact: CachedArtifactFn) -> None:
+    """T1-F8-02: `mover lower --emit asm` emits host assembly for `mover_c_affine` with 0 `idiv`."""
+    res, asm_path = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f8_emit_targets.mojo",
+        emit="asm",
+        extra_args=("--json",),
+        suffix=".s",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    assert res.json().get("ok") is True
+    asm_body = extract_asm_fn(asm_path.read_text(encoding="utf-8"), "mover_c_affine")
+    assert "ret" in asm_body
+    assert not re.search(r"^\s*(?:idiv|div)[qlwb]?\b", asm_body, re.MULTILINE), asm_body
+
+
+def test_t1_f8_03_lower_emit_object_and_obj_elf_relocatable(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F8-03: `--emit object` and `--emit obj` both emit valid `ET_REL` ELF `.o` files."""
+    res_object, obj1 = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f8_emit_targets.mojo",
+        emit="object",
+        extra_args=("--json",),
+        suffix="_object.o",
+    )
+    res_obj, obj2 = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f8_emit_targets.mojo",
+        emit="obj",
+        extra_args=("--json",),
+        suffix="_obj.o",
+    )
+    assert res_object.returncode == 0, f"{res_object.stdout}\n{res_object.stderr}"
+    assert res_obj.returncode == 0, f"{res_obj.stdout}\n{res_obj.stderr}"
+
+    for obj_path in (obj1, obj2):
+        assert read_elf_e_type(obj_path) == 1  # ET_REL
+        nm = subprocess.run(
+            ["nm", "--defined-only", str(obj_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert nm.returncode == 0, nm.stderr
+        assert "mover_c_affine" in nm.stdout
+
+
+def test_t1_f8_04_lower_emit_shared_lib_loadable_via_python_ctypes(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F8-04: `--emit shared-lib` emits an `ET_DYN` `.so` callable live via Python
+    `ctypes.CDLL`.
+    """
+    res, so_path = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f8_emit_targets.mojo",
+        emit="shared-lib",
+        extra_args=("--json",),
+        suffix=".so",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    assert read_elf_e_type(so_path) == 3  # ET_DYN
+
+    lib = ctypes.CDLL(str(so_path))
+    fn = lib.mover_c_affine
+    fn.argtypes = [ctypes.c_int64, ctypes.c_int64]
+    fn.restype = ctypes.c_int64
+    assert int(fn(100, 8)) == 40
+    assert int(fn(-5, 8)) == 0
+
+
+def test_t1_f8_05_lower_emit_exe_runs_natively_with_expected_stdout(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F8-05: `--emit exe` links a runnable native ELF executable producing `MOVER_EXE_OK 42`."""
+    res, exe_path = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f8_emit_targets.mojo",
+        emit="exe",
+        extra_args=("--json",),
+        suffix="_exe",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    assert read_elf_e_type(exe_path) in (2, 3)  # ET_EXEC or PIE ET_DYN
+    proc = run_native_binary(exe_path)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "MOVER_EXE_OK 42"
+
+
+# ===========================================================================
+# Feature F9: 3-Way `mover diff --lower` Workbench & Bulletproof `--json` (5)
+# ===========================================================================
+
+
+def test_t1_f9_01_diff_lower_human_three_way_table(cached_mover: CachedMoverFn) -> None:
+    """T1-F9-01: Human `mover diff --lower` renders a 3-way `Off` / `Assume` / `Lower` table."""
+    res = cached_mover("diff", FIXTURES_DIR / "t1_f9_diff_workbench.mojo", "--lower")
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    out = res.stdout
+    out_low = out.lower()
+    assert (
+        "off" in out_low and ("assume" in out_low or "verified" in out_low) and "lower" in out_low
+    ), f"Expected 3-way Off / Assume(or Verified) / Lower headers in diff output:\n{out}"
+    for token in ("kernel_pitfall4_copy", "kernel_dyn_pow2_index"):
+        assert token in out, f"Expected {token!r} in 3-way diff output:\n{out}"
+
+
+def test_t1_f9_02_diff_lower_json_three_way_fields_and_lower_stats(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F9-02: `mover diff --lower --json` exposes `*_off`/`*_verified`/`*_lower` &
+    `lower_stats`.
+    """
+    res = cached_mover("diff", FIXTURES_DIR / "t1_f9_diff_workbench.mojo", "--lower", "--json")
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    assert isinstance(data.get("lower_stats"), dict), data
+
+    required_row_keys = (
+        "insns_off",
+        "insns_verified",
+        "insns_lower",
+        "div_insns_off",
+        "div_insns_verified",
+        "div_insns_lower",
+        "branch_insns_off",
+        "branch_insns_verified",
+        "branch_insns_lower",
+        "call_insns_off",
+        "call_insns_verified",
+        "call_insns_lower",
+    )
+    copy_row = res.diff_row_for("kernel_pitfall4_copy")
+    div_row = res.diff_row_for("kernel_dyn_pow2_index")
+    for row in (copy_row, div_row):
+        for k in required_row_keys:
+            assert k in row, f"Missing {k!r} in diff --lower row: {row}"
+
+    assert div_row["div_insns_lower"] == 0
+    assert div_row["div_insns_lower"] < div_row["div_insns_off"]
+    assert copy_row["call_insns_verified"] >= 1, copy_row
+    assert copy_row["call_insns_lower"] == 0, copy_row
+
+
+def test_t1_f9_03_diff_lower_gpu_sm80_json_v4_and_byte_mem_metrics(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F9-03: GPU `sm_80` `mover diff --lower --json` exposes `v4_mem_insns_*` &
+    `byte_mem_insns_*`.
+    """
+    res = cached_mover(
+        "diff",
+        FIXTURES_DIR / "t1_f9_gpu_diff.mojo",
+        "--lower",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    assert res.json().get("ok") is True
+    row = res.diff_row_for("gpu_vec4_and_div_kernel")
+    for k in (
+        "v4_mem_insns_off",
+        "v4_mem_insns_verified",
+        "v4_mem_insns_lower",
+        "byte_mem_insns_off",
+        "byte_mem_insns_verified",
+        "byte_mem_insns_lower",
+    ):
+        assert k in row, f"Missing {k!r} in GPU diff --lower row: {row}"
+    assert row["v4_mem_insns_lower"] > row["v4_mem_insns_off"], row
+    assert row["byte_mem_insns_lower"] <= row["byte_mem_insns_off"], row
+
+
+def test_t1_f9_04_two_way_diff_json_backwards_compatibility(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F9-04: 2-way `mover diff --json` exposes `*_off` and `*_verified` metrics cleanly."""
+    res = cached_mover("diff", FIXTURES_DIR / "t1_f9_diff_workbench.mojo", "--json")
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    assert res.json().get("ok") is True
+    row = res.diff_row_for("kernel_dyn_pow2_index")
+    for k in (
+        "insns_off",
+        "insns_verified",
+        "div_insns_off",
+        "div_insns_verified",
+        "branch_insns_off",
+        "branch_insns_verified",
+        "call_insns_off",
+        "call_insns_verified",
+    ):
+        assert k in row, f"Missing 2-way key {k!r} in diff row: {row}"
+
+
+def test_t1_f9_05_enriched_obligation_json_schema_across_all_four_subcommands(
+    cached_mover: CachedMoverFn,
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F9-05: `verify`, `build`, `diff`, `lower` `--json` include `ok` and enriched
+    obligation fields.
+    """
+    src = FIXTURES_DIR / "t1_f9_diff_workbench.mojo"
+    r_verify = cached_mover("verify", src, "--json")
+    r_diff = cached_mover("diff", src, "--json")
+    r_build, _ = cached_artifact("build", src, emit="exe", extra_args=("--json",), suffix="_b")
+    r_lower, _ = cached_artifact("lower", src, emit="llvm", extra_args=("--json",), suffix=".ll")
+
+    for label, res in (
+        ("verify", r_verify),
+        ("build", r_build),
+        ("diff", r_diff),
+        ("lower", r_lower),
+    ):
+        assert res.returncode == 0, f"{label} failed:\n{res.stdout}\n{res.stderr}"
+        payload: dict[str, Any] = res.json()
+        assert payload.get("ok") is True, f"{label} missing ok=True: {payload}"
+        obligations = payload.get("obligations", [])
+        assert obligations, f"{label} returned empty obligations"
+        for ob in obligations:
+            assert isinstance(ob.get("loc"), dict), f"{label} obligation missing loc dict: {ob}"
+            assert set(ob["loc"].keys()) >= {"file", "line", "column"}, ob["loc"]
+            assert isinstance(ob.get("snippet"), str) and ob["snippet"].strip(), ob
+            for extra_key in ("callee_requires_location", "unknown_reason", "hint"):
+                assert extra_key in ob, f"{label} obligation missing {extra_key!r}: {ob}"
+
+
+# ===========================================================================
+# Feature F10: Expanded Upstream MAX Kernels, 3-Way Benchmarks & Skill (6)
+# ===========================================================================
+
+
+def test_t1_f10_01_upstream_max_rmsnorm_cpu_and_gpu_verify_comments_json(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F10-01: Upstream MAX `max_rms_norm_cpu` and `max_rms_norm_gpu_block` verify with 0
+    warnings.
+    """
+    cpu_file = find_max_kernel_file("max_rms_norm_cpu")
+    gpu_file = find_max_kernel_file("max_rms_norm_gpu_block")
+
+    r_cpu = cached_mover("verify", cpu_file, "--comments", "--json")
+    r_gpu = cached_mover(
+        "verify",
+        gpu_file,
+        "--comments",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    for res in (r_cpu, r_gpu):
+        assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+        data = res.json()
+        assert data.get("ok") is True
+        assert data["summary"]["failed"] == 0
+        assert data["summary"]["unknown"] == 0
+        assert data["warnings"] == []
+
+
+def test_t1_f10_02_upstream_max_softmax_and_rope_gpu_verify_and_lower_sm80(
+    cached_mover: CachedMoverFn,
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F10-02: Upstream MAX `max_softmax_gpu_block` & `max_rope_gpu` verify & lower to
+    `v4` PTX.
+    """
+    for fn_name in ("max_softmax_gpu_block", "max_rope_gpu"):
+        kfile = find_max_kernel_file(fn_name)
+        v_res = cached_mover(
+            "verify",
+            kfile,
+            "--comments",
+            "--target-accelerator",
+            "sm_80",
+            "--json",
+        )
+        assert v_res.returncode == 0, f"{fn_name} verify failed:\n{v_res.stdout}\n{v_res.stderr}"
+        v_data = v_res.json()
+        assert v_data.get("ok") is True
+        assert v_data["summary"]["failed"] == 0
+        assert v_data["summary"]["unknown"] == 0
+        assert any(fn_name in fn for fn in v_data.get("functions_checked", []))
+
+        l_res, out_base = cached_artifact(
+            "lower",
+            kfile,
+            emit="asm",
+            extra_args=("--comments", "--target-accelerator", "sm_80", "--json"),
+            suffix=f"_{fn_name}.ptx",
+        )
+        assert l_res.returncode == 0, f"{fn_name} lower failed:\n{l_res.stdout}\n{l_res.stderr}"
+        ptx_text = find_ptx_artifact(out_base).read_text(encoding="utf-8")
+        assert "ld.global.v4" in ptx_text, f"Expected ld.global.v4 in lowered PTX for {fn_name}"
+
+
+def test_t1_f10_03_upstream_max_gather_gpu_verifies_and_audits_vocab_axiom(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F10-03: Upstream MAX `max_gather_gpu` verifies on `sm_80` and audits vocabulary
+    range axiom.
+    """
+    kfile = find_max_kernel_file("max_gather_gpu")
+    res = cached_mover(
+        "verify",
+        kfile,
+        "--comments",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    assert data["summary"]["failed"] == 0
+    assert data["summary"]["unknown"] == 0
+    assert any("max_gather_gpu" in fn for fn in data.get("functions_checked", []))
+    gather_axioms = [
+        ax
+        for ax in data.get("axioms", [])
+        if "vocab" in str(ax.get("reason", "")).lower()
+        or "token" in str(ax.get("reason", "")).lower()
+    ]
+    assert gather_axioms, f"Expected audited vocab/token axiom for max_gather_gpu: {data['axioms']}"
+
+
+def test_t1_f10_04_upstream_max_swiglu_fused_zero_axiom_passes_forbid_axioms(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F10-04: Zero-axiom `TileTensor` `max_swiglu_fused` verifies with zero kernel axioms
+    and proven `disjoint_slices` (plus `--forbid-axioms` on standalone module).
+    """
+    kfile = find_max_kernel_file("max_swiglu_fused")
+    gpu_args = max_kernel_gpu_args(kfile)
+    base_res = cached_mover(
+        "verify",
+        kfile,
+        "--comments",
+        "--deny-warnings",
+        *gpu_args,
+        "--json",
+    )
+    assert base_res.returncode == 0, f"{base_res.stdout}\n{base_res.stderr}"
+    base_data = base_res.json()
+    is_standalone = assert_zero_axiom_max_swiglu_report(base_data)
+    assert base_data["policy_violations"] == []
+    assert base_data["summary"]["proven"] >= 1
+
+    if is_standalone:
+        res = cached_mover(
+            "verify",
+            kfile,
+            "--comments",
+            "--forbid-axioms",
+            "--deny-warnings",
+            *gpu_args,
+            "--json",
+        )
+        assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+        data = res.json()
+        assert data.get("ok") is True
+        assert data["axioms"] == []
+        assert data["entrypoint_preconditions"] == []
+        assert data["policy_violations"] == []
+        assert data["summary"]["proven"] >= 1
+
+
+def test_t1_f10_05_benchmark_runners_and_offline_ptx_only_mode(
+    e2e_session_dir: Path,
+) -> None:
+    """T1-F10-05: `benchmarks/run_all.py --help` and 3-way MAX GPU runner `--ptx-only`
+    succeed offline.
+    """
+    env = build_isolated_env()
+    help_proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "benchmarks" / "run_all.py"), "--help"],
+        cwd=str(e2e_session_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_proc.returncode == 0, help_proc.stderr
+
+    candidate_runners = [
+        *sorted((REPO_ROOT / "benchmarks" / "max_kernels").glob("*.py")),
+        *sorted((REPO_ROOT / "benchmarks" / "gpu_kernels").glob("*.py")),
+    ]
+    max_gpu_runners = [
+        p
+        for p in candidate_runners
+        if "--ptx-only" in p.read_text(encoding="utf-8")
+        and (
+            "load_function" in p.read_text(encoding="utf-8")
+            or "DeviceExternalFunction" in p.read_text(encoding="utf-8")
+        )
+    ]
+    assert max_gpu_runners, (
+        "Expected batched 3-way MAX GPU runner using DeviceContext.load_function / "
+        "DeviceExternalFunction with --ptx-only support in benchmarks/"
+    )
+
+    ptx_proc = subprocess.run(
+        [sys.executable, str(max_gpu_runners[0]), "--ptx-only"],
+        cwd=str(e2e_session_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300.0,
+        check=False,
+    )
+    assert ptx_proc.returncode == 0, f"{ptx_proc.stdout}\n{ptx_proc.stderr}"
+
+
+def test_t1_f10_06_mover_usage_skill_adr0007_note08_and_progress_docs() -> None:
+    """T1-F10-06: `mover-usage` skill, ADR-0007, Research Note 08, `PROGRESS.md`, and
+    `README.md` exist.
+    """
+    skill_path = REPO_ROOT / ".agents" / "skills" / "mover-usage" / "SKILL.md"
+    assert skill_path.exists(), f"Missing {skill_path}"
+    skill_text = skill_path.read_text(encoding="utf-8")
+    assert skill_text.startswith("---\n"), "SKILL.md must begin with YAML frontmatter"
+    assert "name: mover-usage" in skill_text
+    assert "description:" in skill_text
+    for expected_doc_item in (
+        "mover verify",
+        "mover diff --lower",
+        "mover lower",
+        "--emit exe",
+        "--comments",
+        "--forbid-axioms",
+        "--deny-warnings",
+        "--json",
+    ):
+        assert expected_doc_item in skill_text, f"SKILL.md missing {expected_doc_item!r}"
+
+    adrs = sorted((REPO_ROOT / "docs" / "decisions").glob("ADR-0007-*.md"))
+    notes = sorted((REPO_ROOT / "docs" / "research").glob("08-*.md"))
+    assert adrs and adrs[0].stat().st_size > 100, "Missing docs/decisions/ADR-0007-*.md"
+    assert notes and notes[0].stat().st_size > 100, "Missing docs/research/08-*.md"
+
+    progress_text = (REPO_ROOT / "docs" / "PROGRESS.md").read_text(encoding="utf-8")
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "--emit exe" in readme_text or "diff --lower" in readme_text
+    assert "mover-usage" in progress_text or "08-" in progress_text

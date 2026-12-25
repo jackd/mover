@@ -1,0 +1,611 @@
+"""Tier 3 Opaque-Box E2E Tests: Pairwise & 3-Way Cross-Feature Combinations (`14` tests).
+
+Tests realistic multi-feature interactions (`F1`-`F10`) across symlinked toolchains,
+`--comments` desugaring, `ptrtoint` + strided/nested loops, hybrid SMT, explainable
+counterexamples, per-instruction div/rem & aliasing lowering, native `.so`/`exe`
+emission, 3-way `mover diff --lower`, and upstream MAX kernels.
+Zero modules from `mover` or `src/mover/*` are imported.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import math
+import os
+import re
+import sys
+from pathlib import Path
+
+from e2e.conftest import (
+    FIXTURES_DIR,
+    REPO_ROOT,
+    CachedArtifactFn,
+    CachedMoverFn,
+    RunMoverFn,
+    assert_exit1_verification_or_policy,
+    assert_zero_axiom_max_swiglu_report,
+    extract_asm_fn,
+    extract_llvm_fn,
+    find_max_kernel_file,
+    find_ptx_artifact,
+    get_lower_stats,
+    has_warning,
+    max_kernel_gpu_args,
+    read_elf_e_type,
+    run_mojo_build,
+    run_native_binary,
+)
+
+
+def _parse_max_cpu_checksums(stdout: str) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for line in stdout.strip().splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[0].startswith("max_"):
+            out[parts[0]] = float(parts[2])
+    return out
+
+
+def test_t3_c01_symlink_venv_comments_lower_emit_exe(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T3-C01 (`F1 x F2 x F8`): Symlinked venv `mover lower --comments --emit exe` matches
+    stock `mojo build`.
+    """
+    ext_venv = tmp_path / "ext_venv"
+    os.symlink(Path(sys.prefix), ext_venv)
+    symlink_python = ext_venv / "bin" / "python"
+
+    src = FIXTURES_DIR / "t1_f2_comments.mojo"
+    lower_exe = tmp_path / "c01_lower_exe"
+    stock_exe = tmp_path / "c01_stock_exe"
+
+    res = run_mover(
+        "lower",
+        src,
+        "--comments",
+        "--emit",
+        "exe",
+        "-o",
+        lower_exe,
+        "--json",
+        python_exe=symlink_python,
+        env_overrides={"PATH": "/usr/bin:/bin"},
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    assert res.json().get("ok") is True
+
+    stock_build = run_mojo_build("-O3", src, "-o", stock_exe)
+    assert stock_build.returncode == 0, stock_build.stderr
+
+    lower_run = run_native_binary(lower_exe)
+    stock_run = run_native_binary(stock_exe)
+    assert lower_run.returncode == 0, lower_run.stderr
+    assert stock_run.returncode == 0, stock_run.stderr
+    assert lower_run.stdout == stock_run.stdout
+    assert lower_run.stdout.strip() == "T1_F2_COMMENTS_OK 78"
+
+
+def test_t3_c02_comments_ptrtoint_strided_loop_and_div_lowering(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T3-C02 (`F2 x F5 x F7`): `--comments --forbid-axioms` folds `Int(p) % 16 == 0`,
+    upgrades align 16, & shifts div.
+    """
+    combo = tmp_path / "c02_combo.mojo"
+    combo.write_text(
+        "from std.memory import Pointer\n"
+        "\n"
+        "@no_inline\n"
+        "def _c02_aligned_stride16(\n"
+        "    p: Pointer[Float32, MutAnyOrigin],\n"
+        "    sink: Pointer[Int64, MutAnyOrigin],\n"
+        "    n: Int,\n"
+        "):\n"
+        "    # @requires(n >= 0 and n <= 65536 and n % 16 == 0)\n"
+        "    # @requires_aligned[16](p)\n"
+        "    if Int(p) % 16 == 0:\n"
+        "        var i = 0\n"
+        "        while i < n:\n"
+        "            # @prove(i >= 0 and i + 16 <= n)\n"
+        "            var v = p.unsafe_load[width=4, alignment=1](i)\n"
+        "            p.unsafe_store[alignment=1](i, v * Float32(2.0))\n"
+        "            var q = i // 16\n"
+        "            var r = i % 16\n"
+        "            sink.unsafe_store(0, Int64(q + r))\n"
+        "            i += 16\n"
+        "\n"
+        "@no_inline\n"
+        "def run_c02(\n"
+        "    p: Pointer[Float32, MutAnyOrigin],\n"
+        "    sink: Pointer[Int64, MutAnyOrigin],\n"
+        "    n: Int,\n"
+        "):\n"
+        "    if n < 0 or n > 65536 or n % 16 != 0:\n"
+        "        return\n"
+        "    if Int(p) % 16 == 0:\n"
+        "        _c02_aligned_stride16(p, sink, n)\n"
+        "\n"
+        "def main():\n"
+        "    var a = List[Float32](length=64, fill=Float32(1.0))\n"
+        "    var s = List[Int64](length=4, fill=Int64(0))\n"
+        "    run_c02(a.unsafe_ptr(), s.unsafe_ptr(), 64)\n"
+        f'\n# cache_nonce: {tmp_path}\ncomptime _MOVER_CACHE_NONCE = "{tmp_path}"\n',
+        encoding="utf-8",
+    )
+    out_ll = tmp_path / "c02.ll"
+    res = run_mover(
+        "lower",
+        combo,
+        "--comments",
+        "--forbid-axioms",
+        "--emit",
+        "llvm",
+        "-o",
+        out_ll,
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    stats = get_lower_stats(data)
+    assert stats["branches_folded"] >= 1, stats
+    assert stats["mem_aligns_upgraded"] >= 1, stats
+    assert stats["div_rem_rewrites_applied"] >= 1, stats
+
+    _, body = extract_llvm_fn(out_ll.read_text(encoding="utf-8"), "_c02_aligned_stride16")
+    assert "@llvm.assume" not in body, body
+
+
+def test_t3_c03_comments_span_counterexample_callee_loc_and_json_columns(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T3-C03 (`F2 x F6 x F9`): `--comments` Span `call_requires` failure remaps callee loc,
+    `len(s)`, & `column > 0`.
+    """
+    src = FIXTURES_DIR / "t2_f2_col_bug.mojo"
+    callee_req_line = next(
+        idx
+        for idx, ln in enumerate(src.read_text(encoding="utf-8").splitlines(), start=1)
+        if "# @requires(len(s) >= 16)" in ln
+    )
+    res = cached_mover("verify", src, "--comments", "--json")
+    assert_exit1_verification_or_policy(res)
+
+    obs = [
+        ob
+        for ob in res.obligations_for("caller_bad_span_comment")
+        if ob["kind"] == "call_requires" and ob["status"] == "FAILED"
+    ]
+    assert obs
+    ob = obs[0]
+    loc = ob.get("loc")
+    assert isinstance(loc, dict), ob
+    assert str(loc["file"]).endswith("t2_f2_col_bug.mojo")
+    assert ".desugared" not in str(loc["file"])
+    assert int(loc["column"]) > 0, loc
+
+    callee_loc = ob.get("callee_requires_location")
+    assert callee_loc is not None, ob
+    if isinstance(callee_loc, dict):
+        assert str(callee_loc.get("file", "")).endswith("t2_f2_col_bug.mojo")
+        assert ".desugared" not in str(callee_loc.get("file", ""))
+        assert int(callee_loc.get("line", 0)) == callee_req_line
+    else:
+        assert ".desugared" not in str(callee_loc)
+        assert f"t2_f2_col_bug.mojo:{callee_req_line}" in str(callee_loc)
+
+    cx = ob["counterexample"]
+    assert any("len(s)" in k for k in cx), cx
+    assert not any(re.search(r"arg\d+\.field\d+", k) for k in cx), cx
+    assert isinstance(ob.get("hint"), str) and ob["hint"].strip(), ob
+
+
+def test_t3_c04_pure_helper_hybrid_smt_uint64_div_lower_dce(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T3-C04 (`F3 x F4 x F7`): Pure `UInt64` division helper lowers with `memory(none)`, `0`
+    assumes, and caller DCE.
+    """
+    res, ll_path = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f4_hybrid_smt.mojo",
+        emit="llvm",
+        extra_args=("--json",),
+        suffix=".ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    assert res.json().get("ok") is True
+
+    ir_text = ll_path.read_text(encoding="utf-8")
+    pure_hdr, pure_body = extract_llvm_fn(ir_text, "pure_u64_div_helper")
+    assert "@llvm.assume" not in pure_body
+    assert "lshr" in pure_body
+
+    attr_match = re.search(r"#(\d+)", pure_hdr)
+    has_mem_none = "memory(none)" in pure_hdr or "readnone" in pure_hdr
+    if not has_mem_none and attr_match:
+        grp = f"attributes #{attr_match.group(1)} ="
+        has_mem_none = any(
+            ln.startswith(grp) and ("memory(none)" in ln or "readnone" in ln)
+            for ln in ir_text.splitlines()
+        )
+    assert has_mem_none, pure_hdr
+
+    _, caller_body = extract_llvm_fn(ir_text, "caller_pure_u64")
+    assert "pure_u64_div_helper" not in "\n".join(caller_body.splitlines()[1:]), caller_body
+
+
+def test_t3_c05_gpu_sm80_addrspace_nested_stride_lower_deny_warnings(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T3-C05 (`F3 x F5 x F8`): `sm_80` shared-mem GPU kernel passes `lower --deny-warnings`
+    & emits `ld/st.global.v4`.
+    """
+    res, out_base = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f3_gpu_addrspace.mojo",
+        emit="asm",
+        extra_args=("--target-accelerator", "sm_80", "--deny-warnings", "--json"),
+        suffix="_dw.ptx",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    assert data.get("warnings") == []
+
+    ptx_text = find_ptx_artifact(out_base).read_text(encoding="utf-8")
+    assert "ld.global.v4" in ptx_text
+    assert "st.global.v4" in ptx_text
+
+
+def test_t3_c06_nonlinear_strided_tile_oob_minimized_loop_counterexample(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T3-C06 (`F4 x F5 x F6`): Nonlinear strided tile tail OOB fails with resolved `step_k`
+    loop counterexample.
+    """
+    res = cached_mover("verify", FIXTURES_DIR / "t2_f5_loop_ptr_traps.mojo", "--json")
+    data = assert_exit1_verification_or_policy(res)
+    assert data["summary"]["unknown"] == 0
+
+    obs = res.obligations_for("fn_nonlinear_tile_tail_oob")
+    assert obs and obs[0]["status"] == "FAILED", obs
+    cx = obs[0]["counterexample"]
+    assert "step_k" in cx, cx
+    assert not any(k.startswith("%") or "phi" in k.lower() for k in cx), cx
+    assert int(cx["b"]) * int(cx["block_sz"]) + int(cx["step_k"]) + 8 > int(cx["total_n"]), cx
+
+
+def test_t3_c07_comments_zero_axiom_disjoint_slices_shared_lib_ctypes(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T3-C07 (`F2 x F7 x F8`): Zero-axiom `--comments` C-ABI sub-slice `.so` lowers
+    `!alias.scope` & runs via `ctypes`.
+    """
+    src = tmp_path / "c07_c_swiglu.mojo"
+    src.write_text(
+        "from std.memory import Pointer\n"
+        "\n"
+        "@no_inline\n"
+        "def _c07_slice_worker(\n"
+        "    gate: Span[Float32, MutAnyOrigin],\n"
+        "    up: Span[Float32, MutAnyOrigin],\n"
+        "    d: Int,\n"
+        "):\n"
+        "    # @requires(d > 0 and d <= len(gate) and d <= len(up) and (d & (d - 1)) == 0)\n"
+        "    # @requires_disjoint_slices(gate, up)\n"
+        "    for i in range(d):\n"
+        "        # @invariant(i >= 0 and i <= d)\n"
+        "        # @prove(i >= 0 and i < len(gate) and i < len(up))\n"
+        "        var blk = i // d\n"
+        "        gate[i] = gate[i] * up[i] + Float32(blk)\n"
+        "\n"
+        '@export("c_split_mul")\n'
+        "@no_inline\n"
+        'def c_split_mul(ptr: Pointer[Float32, MutAnyOrigin], d: Int64) abi("C"):\n'
+        "    var di = Int(d)\n"
+        "    if di <= 0 or di > 4096 or (di & (di - 1)) != 0:\n"
+        "        return\n"
+        "    var gate = Span[Float32, MutAnyOrigin](unsafe_ptr=ptr, length=di)\n"
+        "    var up = Span[Float32, MutAnyOrigin](unsafe_ptr=ptr.unsafe_offset(di), length=di)\n"
+        "    # @prove_disjoint_slices(gate, up)\n"
+        "    _c07_slice_worker(gate, up, di)\n"
+        f'\n# cache_nonce: {tmp_path}\ncomptime _MOVER_CACHE_NONCE = "{tmp_path}"\n',
+        encoding="utf-8",
+    )
+    so_path = tmp_path / "libc07.so"
+    res = run_mover(
+        "lower",
+        src,
+        "--comments",
+        "--forbid-axioms",
+        "--deny-warnings",
+        "--emit",
+        "shared-lib",
+        "-o",
+        so_path,
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    assert data["axioms"] == []
+    assert "c_split_mul" in data.get("functions_checked", []), data.get("functions_checked")
+    stats = get_lower_stats(data)
+    assert stats["alias_scopes_added"] >= 1, stats
+    assert read_elf_e_type(so_path) == 3
+
+    lib = ctypes.CDLL(str(so_path))
+    fn = lib.c_split_mul
+    fn.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.c_int64]
+    fn.restype = None
+
+    arr_ty = ctypes.c_float * 16
+    buf = arr_ty(*(float(i + 1) for i in range(16)))
+    fn(buf, 8)
+    for i in range(8):
+        expected = float(i + 1) * float(i + 9)
+        assert math.isclose(float(buf[i]), expected, rel_tol=1e-6), (i, buf[i], expected)
+
+
+def test_t3_c08_pitfall4_three_way_diff_and_emit_exe_equivalence(
+    cached_mover: CachedMoverFn,
+    cached_artifact: CachedArtifactFn,
+    tmp_path: Path,
+) -> None:
+    """T3-C08 (`F7 x F8 x F9`): Pitfall 4 copy kernel has `call_insns_lower == 0` and
+    bit-exact `--emit exe` output.
+    """
+    src = FIXTURES_DIR / "t1_f9_diff_workbench.mojo"
+    diff_res = cached_mover("diff", src, "--lower", "--json")
+    assert diff_res.returncode == 0, f"{diff_res.stdout}\n{diff_res.stderr}"
+    row = diff_res.diff_row_for("kernel_pitfall4_copy")
+    assert row["call_insns_verified"] >= 1, row
+    assert row["call_insns_lower"] == 0, row
+
+    lower_res, lower_exe = cached_artifact(
+        "lower",
+        src,
+        emit="exe",
+        extra_args=("--json",),
+        suffix="_exe",
+    )
+    assert lower_res.returncode == 0, f"{lower_res.stdout}\n{lower_res.stderr}"
+
+    off_exe = tmp_path / "c08_off_exe"
+    off_build = run_mojo_build(
+        "-O3",
+        "-I",
+        REPO_ROOT / "mojo",
+        "-D",
+        "MOVER_MODE=off",
+        src,
+        "-o",
+        off_exe,
+    )
+    assert off_build.returncode == 0, off_build.stderr
+
+    r_low = run_native_binary(lower_exe)
+    r_off = run_native_binary(off_exe)
+    assert r_low.returncode == 0 and r_off.returncode == 0
+    assert r_low.stdout == r_off.stdout
+
+
+def test_t3_c09_unparsed_comments_warning_blocks_diff_lower_until_comments_enabled(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T3-C09 (`F2 x F3 x F9`): `mover diff --lower --deny-warnings` blocks forgotten
+    `--comments` then passes with `--comments`.
+    """
+    src = FIXTURES_DIR / "t1_f2_comments.mojo"
+    r_blocked = cached_mover("diff", src, "--lower", "--deny-warnings", "--json")
+    d_blocked = assert_exit1_verification_or_policy(r_blocked)
+    assert has_warning(d_blocked, "UNPARSED_COMMENT_CONTRACTS"), d_blocked
+
+    r_ok = cached_mover("diff", src, "--comments", "--lower", "--deny-warnings", "--json")
+    assert r_ok.returncode == 0, f"{r_ok.stdout}\n{r_ok.stderr}"
+    d_ok = r_ok.json()
+    assert d_ok.get("ok") is True
+    assert d_ok.get("codegen_diff")
+    assert isinstance(d_ok.get("lower_stats"), dict)
+
+
+def test_t3_c10_dyn_pow2_and_exact_div_emit_exe_edge_inputs_and_zero_idiv(
+    cached_artifact: CachedArtifactFn,
+    tmp_path: Path,
+) -> None:
+    """T3-C10 (`F4 x F7 x F8`): Dynamic pow2 & exact div `--emit exe` matches
+    `MOVER_MODE=off` across edge inputs with 0 `idiv`.
+    """
+    src = FIXTURES_DIR / "t1_f7_lowering.mojo"
+    l_exe_res, lower_exe = cached_artifact(
+        "lower", src, emit="exe", extra_args=("--json",), suffix="_exe"
+    )
+    b_exe_res, assume_exe = cached_artifact(
+        "build", src, emit="exe", extra_args=("--json",), suffix="_b_exe"
+    )
+    l_asm_res, lower_asm = cached_artifact(
+        "lower", src, emit="asm", extra_args=("--json",), suffix=".s"
+    )
+    assert l_exe_res.returncode == 0, f"{l_exe_res.stdout}\n{l_exe_res.stderr}"
+    assert b_exe_res.returncode == 0, f"{b_exe_res.stdout}\n{b_exe_res.stderr}"
+    assert l_asm_res.returncode == 0, f"{l_asm_res.stdout}\n{l_asm_res.stderr}"
+
+    off_exe = tmp_path / "c10_off_exe"
+    off_build = run_mojo_build(
+        "-O3",
+        "-I",
+        REPO_ROOT / "mojo",
+        "-D",
+        "MOVER_MODE=off",
+        src,
+        "-o",
+        off_exe,
+    )
+    assert off_build.returncode == 0, off_build.stderr
+
+    out_low = run_native_binary(lower_exe)
+    out_ass = run_native_binary(assume_exe)
+    out_off = run_native_binary(off_exe)
+    assert out_low.returncode == 0 and out_ass.returncode == 0 and out_off.returncode == 0
+    assert out_low.stdout == out_off.stdout
+    assert out_ass.stdout == out_off.stdout
+
+    asm_body = extract_asm_fn(lower_asm.read_text(encoding="utf-8"), "fn_dyn_pow2_div_rem")
+    assert not re.search(r"^\s*(?:idiv|div)[qlwb]?\b", asm_body, re.MULTILINE), asm_body
+
+
+def test_t3_c11_nested_loop_noalias_and_align16_three_way_diff(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T3-C11 (`F5 x F7 x F9`): Nested loop 3-way `diff --lower` upgrades inner `align 16` &
+    folds bounds.
+    """
+    res = cached_mover("diff", FIXTURES_DIR / "t1_f5_loops_ptrtoint.mojo", "--lower", "--json")
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    lower_stats = data.get("lower_stats", {})
+    assert lower_stats.get("mem_aligns_upgraded", 0) >= 2, lower_stats
+    assert lower_stats.get("branches_folded", 0) >= 2, lower_stats
+
+    row = res.diff_row_for("fn_nested_child_fact_export")
+    assert (
+        row["branch_insns_lower"] < row["branch_insns_off"]
+        or row["insns_lower"] <= row["insns_off"]
+    ), row
+    assert row["branch_insns_lower"] <= row["branch_insns_off"], row
+
+
+def test_t3_c12_upstream_max_gpu_rmsnorm_three_way_ptx_diff(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T3-C12 (`F2 x F9 x F10`): Upstream MAX `max_rms_norm_gpu_block` 3-way `sm_80` PTX diff
+    shows `v4 >= 6`, `byte == 0`, `div == 0`.
+    """
+    gpu_src = REPO_ROOT / "benchmarks" / "max_kernels" / "max_gpu_rmsnorm.mojo"
+    res = cached_mover(
+        "diff",
+        gpu_src,
+        "--comments",
+        "--lower",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    assert res.json().get("ok") is True
+    row = res.diff_row_for("max_rms_norm_gpu_block")
+    assert row["v4_mem_insns_lower"] >= 6, row
+    assert row["v4_mem_insns_lower"] > row["v4_mem_insns_off"], row
+    assert row["byte_mem_insns_lower"] == 0, row
+    assert row["byte_mem_insns_lower"] < row["byte_mem_insns_off"], row
+    assert row["div_insns_lower"] == 0, row
+
+
+def test_t3_c13_upstream_max_cpu_kernels_lower_emit_exe_checksum_parity(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T3-C13 (`F7 x F8 x F10`): Upstream MAX CPU suite compiled via `mover lower --comments
+    --emit exe` matches stock `mojo build -O3`.
+    """
+    orig = (REPO_ROOT / "benchmarks" / "max_kernels" / "max_cpu_kernels.mojo").read_text(
+        encoding="utf-8"
+    )
+    fast_src = tmp_path / "fast_max_cpu.mojo"
+    fast_src.write_text(
+        orig.replace("comptime TRIALS = 9", "comptime TRIALS = 1")
+        + f'\n# cache_nonce: {tmp_path}\ncomptime _MOVER_CACHE_NONCE = "{tmp_path}"\n',
+        encoding="utf-8",
+    )
+
+    lower_exe = tmp_path / "max_cpu_lower_exe"
+    off_exe = tmp_path / "max_cpu_off_exe"
+
+    l_res = run_mover("lower", fast_src, "--comments", "--emit", "exe", "-o", lower_exe, "--json")
+    assert l_res.returncode == 0, f"{l_res.stdout}\n{l_res.stderr}"
+
+    off_build = run_mojo_build("-O3", fast_src, "-o", off_exe)
+    assert off_build.returncode == 0, off_build.stderr
+
+    r_low = run_native_binary(lower_exe, timeout=120.0)
+    r_off = run_native_binary(off_exe, timeout=120.0)
+    assert r_low.returncode == 0, r_low.stderr
+    assert r_off.returncode == 0, r_off.stderr
+
+    chk_low = _parse_max_cpu_checksums(r_low.stdout)
+    chk_off = _parse_max_cpu_checksums(r_off.stdout)
+    for kname in (
+        "max_rms_norm_cpu",
+        "max_softmax_step3_cpu",
+        "max_rope_apply_cpu",
+        "max_gather_checked_cpu",
+    ):
+        assert kname in chk_low and kname in chk_off, (chk_low, chk_off)
+        assert math.isclose(chk_low[kname], chk_off[kname], rel_tol=1e-5, abs_tol=1e-5), (
+            kname,
+            chk_low[kname],
+            chk_off[kname],
+        )
+
+
+def test_t3_c14_skill_recipe_cli_execution_on_zero_axiom_max_swiglu(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T3-C14 (`F1 x F9 x F10`): `mover-usage` skill recipe runs cleanly on zero-axiom
+    `max_swiglu_fused`.
+    """
+    skill_path = REPO_ROOT / ".agents" / "skills" / "mover-usage" / "SKILL.md"
+    assert skill_path.exists(), f"Missing {skill_path}"
+    skill_text = skill_path.read_text(encoding="utf-8")
+
+    kfile = find_max_kernel_file("max_swiglu_fused")
+    gpu_args = max_kernel_gpu_args(kfile)
+    v_res = cached_mover(
+        "verify",
+        kfile,
+        "--comments",
+        "--deny-warnings",
+        *gpu_args,
+        "--json",
+    )
+    assert v_res.returncode == 0, f"{v_res.stdout}\n{v_res.stderr}"
+    is_standalone = assert_zero_axiom_max_swiglu_report(v_res.json())
+    policy_args = ("--forbid-axioms", "--deny-warnings") if is_standalone else ("--deny-warnings",)
+
+    res = cached_mover(
+        "diff",
+        kfile,
+        "--comments",
+        "--lower",
+        *policy_args,
+        *gpu_args,
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    if is_standalone:
+        assert data["axioms"] == []
+    else:
+        assert [
+            ax for ax in data.get("axioms", []) if "max_swiglu_fused" in str(ax.get("function", ""))
+        ] == []
+    assert data["warnings"] == []
+    assert isinstance(data.get("lower_stats"), dict)
+    for key in (
+        "ok",
+        "summary",
+        "obligations",
+        "axioms",
+        "warnings",
+        "codegen_diff",
+        "lower_stats",
+    ):
+        assert key in data, f"Missing expected top-level key {key!r}"
+    assert "forbid-axioms" in skill_text
