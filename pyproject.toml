@@ -9,6 +9,7 @@ description = "Mojo verifier for proving runtime value contracts and emitting so
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "max",
     "mojo",
     "z3-solver",
 ]
@@ -18,6 +19,7 @@ mover = "mover.cli:main"
 
 [dependency-groups]
 dev = [
+    "prek",
     "pytest>=8.0",
     "ruff>=0.9",
     "ty",

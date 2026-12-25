@@ -44,3 +44,6 @@ bazel-*
 
 # Local external checkouts (e.g. modular/MAX fork if kept locally inside workspace)
 external/
+
+# Ephemeral multi-agent teamwork workspace
+.agents/teamwork/
