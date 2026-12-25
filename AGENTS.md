@@ -32,6 +32,7 @@ Start every session by reading [docs/PROGRESS.md](docs/PROGRESS.md). Load other 
 
 Repeatable procedures live as Antigravity skills and load on demand:
 - `git-workflow` — verifying repo-local git identity, branching, and Conventional Commits.
+- `mover-usage` — verifying, diagnosing, 3-way diffing, and lowering Mojo/MAX kernels with `mover`.
 - `session-handoff` — starting a session, updating `docs/PROGRESS.md`, and recording ADRs.
 
 ## Working Rules

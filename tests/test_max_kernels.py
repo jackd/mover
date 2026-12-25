@@ -1,17 +1,22 @@
-"""Phase 3 tests for real upstream MAX kernels (`benchmarks/max_kernels/`).
+"""Tests for real upstream MAX CPU and GPU kernels (`benchmarks/max_kernels/`).
 
 Covers:
   - Comment desugaring for `# @gpu_launch_bounds(...)` and `# @prove_aligned[A](ptr)`.
   - Zero-dependency (`--comments`) verification and Axiom & Trust Boundary Audit
     of 4 real upstream MAX CPU kernels (`max_rms_norm_cpu`, `max_softmax_step3_cpu`,
     `max_rope_apply_cpu`, `max_gather_checked_cpu`) using `layout.TileTensor`.
-  - Phase 2A `mover lower --comments` automatic `alignment=1 -> align 16` upgrades
-    and direct branch folding on both CPU x86_64 and GPU NVPTX `sm_80` (`max_rms_norm_gpu_block`).
+  - Zero-axiom standalone CPU `max_swiglu_fused` (`--forbid-axioms --deny-warnings`,
+    `# @prove_disjoint_slices(gate, up)`, and `--emit exe` native execution).
+  - Phase 2A `mover lower --comments` automatic `alignment=1 -> align 16` upgrades,
+    direct branch folding, and div/rem rewrites on CPU x86_64 and all 4 GPU NVPTX `sm_80`
+    kernels (`max_rms_norm_gpu_block`, `max_softmax_gpu_block`, `max_rope_gpu`, `max_gather_gpu`).
 """
 
 from __future__ import annotations
 
+import importlib.util
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -21,6 +26,7 @@ from mover.pipeline import lower_verified, verify_file
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_BENCH = ROOT / "benchmarks" / "max_kernels"
+HAS_MAX = importlib.util.find_spec("max") is not None
 HAS_LLVM20 = shutil.which("opt-20") is not None and shutil.which("llc-20") is not None
 
 
@@ -39,6 +45,7 @@ def test_desugar_gpu_launch_bounds_and_prove_aligned() -> None:
     assert "prove_aligned" in res.source.splitlines()[0]
 
 
+@pytest.mark.skipif(not HAS_MAX, reason="Modular `max` package not installed")
 def test_phase3_max_cpu_kernels_verify_and_axiom_audit(tmp_path: Path) -> None:
     cpu_src = MAX_BENCH / "max_cpu_kernels.mojo"
     report = verify_file(
@@ -64,6 +71,7 @@ def test_phase3_max_cpu_kernels_verify_and_axiom_audit(tmp_path: Path) -> None:
     assert any("forbid-axioms" in v for v in violations)
 
 
+@pytest.mark.skipif(not HAS_MAX, reason="Modular `max` package not installed")
 @pytest.mark.skipif(not HAS_LLVM20, reason="requires opt-20 and llc-20")
 def test_phase3_max_cpu_kernels_phase2a_lower(tmp_path: Path) -> None:
     cpu_src = MAX_BENCH / "max_cpu_kernels.mojo"
@@ -79,12 +87,14 @@ def test_phase3_max_cpu_kernels_phase2a_lower(tmp_path: Path) -> None:
     assert report.verification.ok, report.verification.format_text()
     assert report.stats.mem_aligns_upgraded >= 15
     assert report.stats.branches_folded >= 2
+    assert report.stats.div_rem_rewrites_applied >= 10
 
     ir_text = out_ll.read_text(encoding="utf-8")
     assert "__mover_" not in ir_text
     assert "align 16" in ir_text
 
 
+@pytest.mark.skipif(not HAS_MAX, reason="Modular `max` package not installed")
 @pytest.mark.skipif(not HAS_LLVM20, reason="requires opt-20 and llc-20")
 def test_phase3_max_gpu_rmsnorm_phase2a_lower_sm80(tmp_path: Path) -> None:
     gpu_src = MAX_BENCH / "max_gpu_rmsnorm.mojo"
@@ -122,3 +132,127 @@ def test_phase3_max_gpu_rmsnorm_phase2a_lower_sm80(tmp_path: Path) -> None:
         if ln.strip().startswith(("div.s", "div.u", "rem.s", "rem.u"))
     ]
     assert int_divs == []
+
+
+@pytest.mark.skipif(not HAS_MAX, reason="Modular `max` package not installed")
+@pytest.mark.skipif(not HAS_LLVM20, reason="requires opt-20 and llc-20")
+def test_max_swiglu_fused_zero_axiom_verify_and_lower_exe(tmp_path: Path) -> None:
+    src = MAX_BENCH / "max_swiglu_fused.mojo"
+    report = verify_file(
+        src,
+        desugar_comments=True,
+        cache_dir=tmp_path / "cache",
+    )
+    assert report.ok, report.format_text()
+    assert report.failed_count == 0
+    assert report.unknown_count == 0
+    assert report.proven_count >= 1
+    assert report.axioms == []
+    assert report.entrypoint_preconditions == []
+    assert report.warnings == []
+    assert report.policy_violations(forbid_axioms=True, deny_warnings=True) == []
+    assert any(
+        ob.status == "PROVEN" and "disjoint_slices" in (ob.detail or ob.kind)
+        for ob in report.obligations
+    )
+
+    # Lower to a native executable (with TRIALS = 1 for fast test execution) and run it.
+    fast_src = tmp_path / "max_swiglu_fast.mojo"
+    fast_src.write_text(
+        src.read_text(encoding="utf-8").replace("comptime TRIALS = 9", "comptime TRIALS = 1"),
+        encoding="utf-8",
+    )
+    exe_path = tmp_path / "max_swiglu_lower"
+    low = lower_verified(
+        fast_src,
+        exe_path,
+        emit="exe",
+        opt_level=3,
+        desugar_comments=True,
+        forbid_axioms=True,
+        deny_warnings=True,
+        cache_dir=tmp_path / "cache",
+    )
+    assert low.verification.ok, low.verification.format_text()
+    assert exe_path.exists()
+    proc = subprocess.run([str(exe_path)], capture_output=True, text=True, check=True)
+    assert proc.stdout.strip().startswith("max_swiglu_fused ")
+
+
+@pytest.mark.skipif(not HAS_MAX, reason="Modular `max` package not installed")
+@pytest.mark.skipif(not HAS_LLVM20, reason="requires opt-20 and llc-20")
+def test_max_gpu_softmax_verify_and_lower_sm80(tmp_path: Path) -> None:
+    gpu_src = MAX_BENCH / "max_gpu_softmax.mojo"
+    out_ptx = tmp_path / "max_gpu_softmax.ptx"
+    report = lower_verified(
+        gpu_src,
+        out_ptx,
+        emit="asm",
+        opt_level=3,
+        desugar_comments=True,
+        target_accelerator="sm_80",
+        cache_dir=tmp_path / "cache",
+    )
+    assert report.verification.ok, report.verification.format_text()
+    assert len(report.verification.warnings) == 0
+    assert report.stats.mem_aligns_upgraded >= 4
+    assert report.stats.branches_folded >= 3
+
+    ptx = out_ptx.read_text(encoding="utf-8")
+    assert "ld.global.v4" in ptx
+    assert "st.global.v4" in ptx
+    assert ptx.count("ld.global.b8") == 0
+
+
+@pytest.mark.skipif(not HAS_MAX, reason="Modular `max` package not installed")
+@pytest.mark.skipif(not HAS_LLVM20, reason="requires opt-20 and llc-20")
+def test_max_gpu_rope_verify_and_lower_sm80(tmp_path: Path) -> None:
+    gpu_src = MAX_BENCH / "max_gpu_rope.mojo"
+    out_ptx = tmp_path / "max_gpu_rope.ptx"
+    report = lower_verified(
+        gpu_src,
+        out_ptx,
+        emit="asm",
+        opt_level=3,
+        desugar_comments=True,
+        target_accelerator="sm_80",
+        cache_dir=tmp_path / "cache",
+    )
+    assert report.verification.ok, report.verification.format_text()
+    assert len(report.verification.warnings) == 0
+    assert report.stats.mem_aligns_upgraded >= 3
+    assert report.stats.branches_folded >= 1
+
+    ptx = out_ptx.read_text(encoding="utf-8")
+    assert "ld.global.v4" in ptx
+    assert "st.global.v4" in ptx
+    assert ptx.count("ld.global.b8") == 0
+
+
+@pytest.mark.skipif(not HAS_MAX, reason="Modular `max` package not installed")
+@pytest.mark.skipif(not HAS_LLVM20, reason="requires opt-20 and llc-20")
+def test_max_gpu_gather_verify_audits_vocab_axiom_and_lower_sm80(tmp_path: Path) -> None:
+    gpu_src = MAX_BENCH / "max_gpu_gather.mojo"
+    out_ptx = tmp_path / "max_gpu_gather.ptx"
+    report = lower_verified(
+        gpu_src,
+        out_ptx,
+        emit="asm",
+        opt_level=3,
+        desugar_comments=True,
+        target_accelerator="sm_80",
+        cache_dir=tmp_path / "cache",
+    )
+    assert report.verification.ok, report.verification.format_text()
+    assert len(report.verification.warnings) == 0
+    assert any(
+        "vocab" in ax.reason.lower() or "token" in ax.reason.lower()
+        for ax in report.verification.axioms
+    )
+    assert report.stats.mem_aligns_upgraded >= 2
+    assert report.stats.branches_folded >= 2
+
+    ptx = out_ptx.read_text(encoding="utf-8")
+    assert "ld.global.v4" in ptx
+    assert "st.global.v4" in ptx
+    assert ptx.count("ld.global.b8") == 0
