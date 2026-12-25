@@ -344,15 +344,19 @@ def run_live_batched_gpu(sm_arch: str, opt_level: int) -> str:
         if sidecar != off_ptx and sidecar.exists():
             off_ptx.write_text(sidecar.read_text(encoding="utf-8"), encoding="utf-8")
 
+        assume_s = CACHE_DIR / f"{spec.name}_{sm_arch}_assume.s"
         build_verified(
             spec.path,
-            assume_ptx,
+            assume_s,
             emit="asm",
             opt_level=opt_level,
             cache_dir=CACHE_DIR,
             target_accelerator=sm_arch,
             desugar_comments=True,
         )
+        assume_cands = sorted(CACHE_DIR.glob(f"{spec.name}_{sm_arch}_assume*.ptx"))
+        if assume_cands:
+            assume_ptx.write_text(assume_cands[0].read_text(encoding="utf-8"), encoding="utf-8")
         lower_verified(
             spec.path,
             lower_ptx,

@@ -85,9 +85,11 @@ Measured on Linux x86_64 (`-O3`, 3 interleaved rounds, median of medians). Every
 
 ---
 
-## 5. Real Measured Offline 3-Way GPU PTX Metrics (`sm_80`, `--ptx-only`)
+## 5. Real Measured 3-Way GPU PTX & Live NVIDIA L4 (`sm_89`) Hardware Benchmarks
 
-Measured on this CPU-only host via `uv run python benchmarks/max_kernels/run_max_gpu_benchmarks.py --ptx-only` (`sm_80`, `-O3`). Because no local NVIDIA GPU (`nvidia-smi`) or Colab CLI binary is installed in this sandbox, **no live GPU hardware timings are reported or fabricated for the 4 MAX GPU kernels** (for prior Phase 1.75 Tesla T4 `sm_75` hardware timings across 13 GPU kernels, see [Research Note 05](05-gpu-hint-benchmarks.md)).
+### 5.1 Offline 3-Way PTX Metrics (`sm_80`, `--ptx-only`)
+
+Measured via `uv run python benchmarks/max_kernels/run_max_gpu_benchmarks.py --ptx-only` (`sm_80`, `-O3`):
 
 | Kernel | PTX Insns (`Off -> Assume -> Lower`) | `v4` Ops (`Off -> Assume -> Lower`) | `b8` Ops (`Off -> Assume -> Lower`) | Divs (`Off -> Assume -> Lower`) | Branches (`Off -> Assume -> Lower`) | Lower Stats (`align`/`fold`/`divrem`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -98,9 +100,25 @@ Measured on this CPU-only host via `uv run python benchmarks/max_kernels/run_max
 
 > **Why `Lower` emits more `v4` ops (`12`, `15`, `10`) than `Assume` (`4`, `5`, `2`) on RMSNorm/Softmax/Gather:** Once Phase 2A folds the inner-loop `if offset < num_cols` branch directly in IR and upgrades `alignment=1 -> align 16`, `opt-20 -O3` unrolls the now-branchless vector loop, issuing multiple 128-bit `ld.global.v4.f32` / `st.global.v4.f32` transactions per iteration with zero 1-byte `b8` ops.
 
+### 5.2 Live NVIDIA L4 (`sm_89`) Hardware Timings & `ptxas` SASS Registers
+
+Measured in a **single batched Colab GPU session** on **NVIDIA L4** (`sm_89`, Ada Lovelace, 23,034 MiB GDDR6, 300 GB/s peak bandwidth, Driver `580.82.07`, `ptxas` CUDA `13.0.r13.0`), using CUDA hardware events (`cuEventElapsedTime`), 5 interleaved rounds × 25 reps per kernel, full output numerical parity checks across all 16.8M `Float32` elements (`[4096, 4096]`, plus `[32768, 4096]` vocab table for gather), and immediate session teardown (`Active assignments: 0`):
+
+| Kernel (`[4096, 4096]`) | `ptxas` Regs (`Off / Assume / Lower`) | Spills | `Off` (μs) | `Assume` (μs) | `Lower` (μs) | Speedup (`Assume` / `Lower`) | Max Abs Diff (`Assume` / `Lower`) |
+| :--- | :---: | :---: | ---: | ---: | ---: | :---: | :---: |
+| `max_softmax_gpu_block` | `40 / 31 / 40` | `0` | 1,348.98 | 560.29 | 562.59 | **2.41x** / **2.40x** | `2.7e-8` / `2.7e-8` |
+| `max_gather_gpu` | `40 / 27 / 40` | `0` | 866.63 | 558.49 | 553.82 | **1.55x** / **1.57x** | **`0.0`** / **`0.0`** |
+| `max_rms_norm_gpu_block` | `40 / 32 / 39` | `0` | 553.74 | 571.19 | 570.90 | 0.97x / 0.97x | `6.1e-5` / `6.1e-5` |
+| `max_rope_gpu` | `38 / 25 / 31` | `0` | 799.78 | 846.97 | 843.74 | 0.94x / 0.95x | `1.2e-4` / `1.2e-4` |
+
+**Honest hardware findings:**
+- **Big real-hardware wins on Softmax (`2.41x` / `2.40x`) and Gather (`1.55x` / `1.57x`):** Eliminating `80` 1-byte `b8` ops across Softmax's 3 passes cut runtime from `1,348.98 μs -> 560.29 μs` (`Assume`) / `562.59 μs` (`Lower`). On `max_gather_gpu`, random vocabulary rows miss L2 cache, so eliminating `32` 1-byte `b8` ops + folding negative-wrap/OOB bounds pushed throughput right to L4's ~242 GB/s practical GDDR6 ceiling, with Phase 2A `Lower` fastest of all three (**`1.57x`**, bit-exact `0.0` diff).
+- **L2/DRAM bandwidth saturation on RMSNorm (`0.97x`) and RoPE (`0.95x`):** Both kernels stream contiguous rows at ~240–251 GB/s on L4's 300 GB/s peak GDDR6 (with L4's 48 MiB L2 cache coalescing contiguous byte accesses), while `Assume`/`Lower` still cut SASS registers by up to **-34%** (`38 -> 25` / `31` on RoPE, `0` spills across all 12 compiled cubins).
+- **Real LLVM 22 → LLVM 20 hardware catch fixed:** Running real `ptxas` (CUDA 13.0) on Colab immediately caught that Mojo 1.3.0 (LLVM 22) emits `@llvm.nvvm.barrier.cta.sync.aligned.all(i32 0)`, which LLVM 20 (`llc-20`) emitted as an unresolved `.extern .func`. Adding the 1-line downgrade rewrite to `@llvm.nvvm.barrier.sync` in `src/mover/ir_lower.py` (`downgrade_llvm_ir_for_opt20`) restored native `barrier.sync 0;` emission and clean `ptxas` assembly across all 4 MAX GPU kernels.
+
 ### Batched GPU Execution & Colab CLI OAuth Workflow
 
-When an NVIDIA GPU host (local or Colab) is available, `benchmarks/max_kernels/run_max_gpu_benchmarks.py` compiles `Off`, `Assume`, and `Lower` `.ptx` files for all MAX GPU kernels and executes them inside a **single** `with DeviceContext() as ctx:` session using MAX's `ctx.load_function[...](function_name=..., asm=ptx_text)` (`DeviceExternalFunction`). On Colab:
+When an NVIDIA GPU host (local or Colab) is available, `benchmarks/max_kernels/run_max_gpu_benchmarks.py` compiles `Off`, `Assume`, and `Lower` `.ptx` files for all MAX GPU kernels and executes them inside a **single** GPU session. On Colab:
 1. Authenticate using a **Colab CLI OAuth token JSON** (via `COLAB_TOKEN_JSON` — never print or commit token contents).
-2. Run all GPU benchmarks in a single batched session.
-3. Tear down the Colab session immediately upon completion and verify `Active assignments: 0`.
+2. Run all GPU benchmarks in a single batched session (e.g. `colab run --gpu L4`).
+3. Tear down the Colab session immediately upon completion and verify `No active sessions found on server`.

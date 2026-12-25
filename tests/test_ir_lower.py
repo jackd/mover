@@ -458,3 +458,24 @@ declare void @__mover_requires_aligned(ptr, i64)
     assert "%8 = and i64 %1, %_mv_mask_" in lowered.ir_text
     if HAS_LLVM20:
         verify_llvm_ir_syntax(lowered.ir_text)
+
+
+def test_downgrade_llvm22_nvvm_cta_barrier() -> None:
+    """Downgrade LLVM 22 NVVM CTA barrier intrinsic to LLVM 20 @llvm.nvvm.barrier.sync."""
+    ir = """\
+target triple = "nvptx64-nvidia-cuda"
+
+define ptx_kernel void @cta_sync_kernel() {
+entry:
+  call void @llvm.nvvm.barrier.cta.sync.aligned.all(i32 0)
+  ret void
+}
+
+declare void @llvm.nvvm.barrier.cta.sync.aligned.all(i32)
+"""
+    downgraded = downgrade_llvm_ir_for_opt20(ir)
+    assert "@llvm.nvvm.barrier.cta.sync.aligned.all" not in downgraded
+    assert "call void @llvm.nvvm.barrier.sync(i32 0)" in downgraded
+    assert "declare void @llvm.nvvm.barrier.sync(i32)" in downgraded
+    if HAS_LLVM20:
+        verify_llvm_ir_syntax(downgraded)

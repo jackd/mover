@@ -136,6 +136,10 @@ def downgrade_llvm_ir_for_opt20(ir_text: str) -> str:
     out = _LIFETIME_DECL_RE.sub(r"\1(i64 immarg, ptr\2)", out)
     out = _FLOAT_DEC_RE.sub(_normalize_float32_literal, out)
     out = _FLOAT_F0X_RE.sub(_normalize_f0x_literal, out)
+    # LLVM 22 renamed `@llvm.nvvm.barrier.sync(i32)` to
+    # `@llvm.nvvm.barrier.cta.sync.aligned.all(i32)`; rewrite back for LLVM 20
+    # so `llc-20` emits native `bar.sync` rather than an unresolved `.extern .func`.
+    out = out.replace("@llvm.nvvm.barrier.cta.sync.aligned.all", "@llvm.nvvm.barrier.sync")
     return out
 
 
