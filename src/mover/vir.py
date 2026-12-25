@@ -24,6 +24,36 @@ class SourceLoc:
         return f"{self.file}:{self.line}"
 
 
+ObligationStatus = Literal["PROVEN", "FAILED", "UNKNOWN"]
+ObligationKind = Literal[
+    "prove",
+    "ensures",
+    "call_requires",
+    "invariant_entry",
+    "invariant_step",
+    "loop_unsupported",
+]
+
+
+@dataclass(frozen=True)
+class ObligationResult:
+    """Verification outcome for a single proof obligation (aliased as `ProofObligation`)."""
+
+    kind: ObligationKind
+    function: str
+    loc: SourceLoc | None
+    status: ObligationStatus
+    detail: str
+    counterexample: dict[str, int] = field(default_factory=dict)
+    callee_loc: SourceLoc | None = None
+    callee_snippet: str | None = None
+    unknown_reason: str | None = None
+    hint: str | None = None
+
+
+ProofObligation = ObligationResult
+
+
 @dataclass(frozen=True)
 class VIRType:
     """Simplified value type relevant to scalar/index verification."""
@@ -31,6 +61,7 @@ class VIRType:
     kind: Literal["int", "ptr", "struct", "void", "other"]
     bits: int = 64  # Only meaningful when kind == "int" (e.g. 1, 8, 16, 32, 64)
     fields: tuple[VIRType, ...] = ()  # Only meaningful when kind == "struct"
+    raw: str = ""
 
 
 I1_TYPE = VIRType(kind="int", bits=1)
@@ -74,6 +105,7 @@ class BinOpInst:
     lhs: Operand
     rhs: Operand
     loc: SourceLoc | None = None
+    ir_line: int = 0
 
 
 @dataclass(frozen=True)
@@ -99,11 +131,12 @@ class SelectInst:
 @dataclass(frozen=True)
 class CastInst:
     dest: str
-    op: str  # zext, sext, trunc
+    op: str  # zext, sext, trunc, ptrtoint, inttoptr, addrspacecast, bitcast
     src_ty: VIRType
     dst_ty: VIRType
     val: Operand
     loc: SourceLoc | None = None
+    ir_line: int = 0
 
 
 @dataclass(frozen=True)

@@ -11,6 +11,8 @@ Currently implements:
 
 from __future__ import annotations
 
+import re
+
 from mover.divergence import DivergenceWarning
 from mover.vir import (
     CallInst,
@@ -20,12 +22,22 @@ from mover.vir import (
     VIRFunction,
 )
 
+_SSA_ASSIGN_PREFIX_RE = re.compile(r'^%(?:"[^"]+"|[^\s=]+)\s*=\s*')
+
 _IMPURE_RAW_PREFIXES = (
     "store ",
     "atomicrmw ",
     "cmpxchg ",
     "fence ",
+    "va_arg ",
+    "landingpad ",
+    "catchpad ",
+    "cleanuppad ",
+    "load volatile ",
+    "load atomic ",
 )
+
+_UNKNOWN_CALL_OR_INVOKE_RE = re.compile(r"(?:^|\s)(?:call|invoke|callbr)\s")
 
 _IMPURE_MEM_INTRINSICS = (
     "llvm.memcpy",
@@ -69,10 +81,12 @@ def is_pure_value_function(fn: VIRFunction) -> bool:
     for blk in fn.blocks:
         for inst in blk.instructions:
             if isinstance(inst, UnknownInst):
-                raw = inst.raw.strip()
+                raw = _SSA_ASSIGN_PREFIX_RE.sub("", inst.raw.strip(), count=1).lstrip()
                 if raw.startswith(_IMPURE_RAW_PREFIXES):
                     return False
                 if any(tok in raw for tok in _IMPURE_MEM_INTRINSICS):
+                    return False
+                if _UNKNOWN_CALL_OR_INVOKE_RE.search(raw):
                     return False
             elif isinstance(inst, CallInst) and not _is_pure_callee(inst.callee):
                 return False
