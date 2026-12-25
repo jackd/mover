@@ -8,8 +8,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from mover.diagnostics import read_source_line
 from mover.diff import CodegenDiffReport, diff_verified
-from mover.ir_lower import IRLoweringError
+from mover.ir_lower import IRLoweringError, LoweringStats
 from mover.pipeline import (
     LowerReport,
     MojoCompileError,
@@ -18,6 +19,25 @@ from mover.pipeline import (
     verify_file,
 )
 from mover.prover import VerificationReport
+
+
+def _lowering_stats_to_dict(st: LoweringStats) -> dict[str, int]:
+    return {
+        "functions_lowered": st.functions_lowered,
+        "param_ranges_added": st.param_ranges_added,
+        "return_ranges_added": st.return_ranges_added,
+        "param_aligns_added": st.param_aligns_added,
+        "param_nonnulls_added": st.param_nonnulls_added,
+        "mem_aligns_upgraded": st.mem_aligns_upgraded,
+        "branches_folded": st.branches_folded,
+        "pure_fn_assumes_stripped": st.pure_fn_assumes_stripped,
+        "divergent_assumes_suppressed": st.divergent_assumes_suppressed,
+        "uniform_assumes_emitted": st.uniform_assumes_emitted,
+        "operand_bundles_emitted": st.operand_bundles_emitted,
+        "div_rem_rewrites_applied": st.div_rem_rewrites_applied,
+        "noalias_params_added": st.noalias_params_added,
+        "alias_scopes_added": st.alias_scopes_added,
+    }
 
 
 def _report_to_dict(
@@ -41,9 +61,27 @@ def _report_to_dict(
                 "kind": ob.kind,
                 "function": ob.function,
                 "location": ob.loc.format() if ob.loc else None,
+                "loc": (
+                    {"file": ob.loc.file, "line": ob.loc.line, "column": ob.loc.column}
+                    if ob.loc is not None
+                    else None
+                ),
+                "snippet": read_source_line(ob.loc),
                 "status": ob.status,
                 "detail": ob.detail,
                 "counterexample": ob.counterexample,
+                "callee_requires_location": (
+                    {
+                        "file": ob.callee_loc.file,
+                        "line": ob.callee_loc.line,
+                        "column": ob.callee_loc.column,
+                    }
+                    if ob.callee_loc is not None
+                    else None
+                ),
+                "callee_snippet": ob.callee_snippet,
+                "unknown_reason": ob.unknown_reason,
+                "hint": ob.hint,
             }
             for ob in report.obligations
         ],
@@ -172,19 +210,27 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Target GPU/accelerator architecture (e.g. sm_80, sm_89, sm_90, gfx942).",
     )
+    p_diff.add_argument(
+        "--lower",
+        action="store_true",
+        help="Include Phase 2A verified IR lowering in a 3-way Off -> Assume -> Lower diff.",
+    )
     p_diff.add_argument("--json", dest="as_json", action="store_true")
 
     p_lower = sub.add_parser(
         "lower",
-        help="Verify contracts, apply Phase 2A Z3-proven LLVM IR lowering, and run opt-20/llc-20.",
+        help=(
+            "Verify contracts, apply Phase 2A Z3-proven LLVM IR lowering, "
+            "and emit native artifacts."
+        ),
     )
     p_lower.add_argument("source", type=Path, help="Path to the .mojo source file.")
     p_lower.add_argument("-o", "--output", type=Path, required=True, help="Output artifact path.")
     p_lower.add_argument(
         "--emit",
-        choices=("llvm", "asm"),
+        choices=("llvm", "asm", "object", "obj", "shared-lib", "exe"),
         default="llvm",
-        help="Emit optimized LLVM IR ('llvm') or target assembly/PTX ('asm').",
+        help="Emit target: llvm, asm, object/obj, shared-lib, or exe.",
     )
     p_lower.add_argument("-O", "--opt-level", type=int, default=3)
     p_lower.add_argument("-I", "--include", dest="includes", type=Path, action="append", default=[])
@@ -235,6 +281,9 @@ def main(argv: list[str] | None = None) -> int:
                 timeout_ms=args.timeout_ms,
                 desugar_comments=args.comments,
                 target_accelerator=args.target_accelerator,
+                include_lower=args.lower,
+                forbid_axioms=args.forbid_axioms,
+                deny_warnings=args.deny_warnings,
             )
             passed = diff_report.verification.passes_policy(
                 forbid_axioms=args.forbid_axioms,
@@ -246,19 +295,45 @@ def main(argv: list[str] | None = None) -> int:
                     forbid_axioms=args.forbid_axioms,
                     deny_warnings=args.deny_warnings,
                 )
-                payload["codegen_diff"] = [
-                    {
+                diff_rows: list[dict[str, Any]] = []
+                for r in diff_report.rows:
+                    row_dict: dict[str, Any] = {
                         "function": r.display_name,
+                        "insns_off": r.base_insns,
+                        "insns_verified": r.verified_insns,
+                        "div_insns_off": r.base_divs,
+                        "div_insns_verified": r.verified_divs,
+                        "branch_insns_off": r.base_branches,
+                        "branch_insns_verified": r.verified_branches,
+                        "call_insns_off": r.base_calls,
+                        "call_insns_verified": r.verified_calls,
+                        "v4_mem_insns_off": r.base_v4_mem,
+                        "v4_mem_insns_verified": r.verified_v4_mem,
+                        "byte_mem_insns_off": r.base_byte_mem,
+                        "byte_mem_insns_verified": r.verified_byte_mem,
+                        "delta_pct": round(r.insn_delta_pct, 2),
                         "base_insns": r.base_insns,
                         "verified_insns": r.verified_insns,
-                        "delta_pct": round(r.insn_delta_pct, 2),
                         "base_divs": r.base_divs,
                         "verified_divs": r.verified_divs,
                         "base_branches": r.base_branches,
                         "verified_branches": r.verified_branches,
                     }
-                    for r in diff_report.rows
-                ]
+                    if r.lower_insns is not None:
+                        row_dict.update(
+                            {
+                                "insns_lower": r.lower_insns,
+                                "div_insns_lower": r.lower_divs,
+                                "branch_insns_lower": r.lower_branches,
+                                "call_insns_lower": r.lower_calls,
+                                "v4_mem_insns_lower": r.lower_v4_mem,
+                                "byte_mem_insns_lower": r.lower_byte_mem,
+                            }
+                        )
+                    diff_rows.append(row_dict)
+                payload["codegen_diff"] = diff_rows
+                if diff_report.lower_stats is not None:
+                    payload["lower_stats"] = _lowering_stats_to_dict(diff_report.lower_stats)
                 print(json.dumps(payload, indent=2))
             else:
                 print(diff_report.format_markdown())
@@ -286,24 +361,19 @@ def main(argv: list[str] | None = None) -> int:
                 deny_warnings=args.deny_warnings,
             )
             st = lower_report.stats
+            emit_mode = "object" if args.emit == "obj" else args.emit
+            stats_dict = _lowering_stats_to_dict(st)
             if args.as_json:
                 payload = _report_to_dict(
                     lower_report.verification,
                     forbid_axioms=args.forbid_axioms,
                     deny_warnings=args.deny_warnings,
                 )
+                payload["emit"] = emit_mode
+                payload["output"] = str(args.output) if lower_report.output_paths else None
+                payload["stats"] = stats_dict
                 payload["lowering"] = {
-                    "functions_lowered": st.functions_lowered,
-                    "param_ranges_added": st.param_ranges_added,
-                    "return_ranges_added": st.return_ranges_added,
-                    "param_aligns_added": st.param_aligns_added,
-                    "param_nonnulls_added": st.param_nonnulls_added,
-                    "mem_aligns_upgraded": st.mem_aligns_upgraded,
-                    "branches_folded": st.branches_folded,
-                    "pure_fn_assumes_stripped": st.pure_fn_assumes_stripped,
-                    "divergent_assumes_suppressed": st.divergent_assumes_suppressed,
-                    "uniform_assumes_emitted": st.uniform_assumes_emitted,
-                    "operand_bundles_emitted": st.operand_bundles_emitted,
+                    **stats_dict,
                     "outputs": [str(p) for p in lower_report.output_paths],
                 }
                 print(json.dumps(payload, indent=2))
@@ -319,10 +389,13 @@ def main(argv: list[str] | None = None) -> int:
                         "\nPhase 2A Verified IR Lowering Summary:\n"
                         f"  Functions lowered: {st.functions_lowered} | "
                         f"Param/ret ranges: {st.param_ranges_added}/{st.return_ranges_added} | "
-                        f"Param align/nonnull: {st.param_aligns_added}/{st.param_nonnulls_added}\n"
+                        f"Param align/nonnull/noalias: "
+                        f"{st.param_aligns_added}/{st.param_nonnulls_added}/{st.noalias_params_added}\n"
                         f"  Mem align upgrades: {st.mem_aligns_upgraded} | "
                         f"Branches folded: {st.branches_folded} | "
-                        f"Pure assumes stripped: {st.pure_fn_assumes_stripped} | "
+                        f"Div/rem rewrites: {st.div_rem_rewrites_applied} | "
+                        f"Alias scopes: {st.alias_scopes_added}\n"
+                        f"  Pure assumes stripped: {st.pure_fn_assumes_stripped} | "
                         f"Divergent suppressed: {st.divergent_assumes_suppressed}\n"
                         f"  Outputs: {', '.join(str(p) for p in lower_report.output_paths)}"
                     )
@@ -346,7 +419,22 @@ def main(argv: list[str] | None = None) -> int:
                 target_accelerator=args.target_accelerator,
             )
     except (FileNotFoundError, MojoCompileError, IRLoweringError, ValueError) as exc:
-        print(f"mover error: {exc}", file=sys.stderr)
+        if getattr(args, "as_json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "passed": False,
+                        "error": {
+                            "type": type(exc).__name__,
+                            "message": str(exc),
+                        },
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(f"mover error: {exc}", file=sys.stderr)
         return 2
 
     passed = report.passes_policy(

@@ -56,6 +56,9 @@ class LoweringStats:
     divergent_assumes_suppressed: int = 0
     uniform_assumes_emitted: int = 0
     operand_bundles_emitted: int = 0
+    div_rem_rewrites_applied: int = 0
+    noalias_params_added: int = 0
+    alias_scopes_added: int = 0
 
     def merge(self, other: LoweringStats) -> None:
         self.functions_lowered += other.functions_lowered
@@ -69,6 +72,9 @@ class LoweringStats:
         self.divergent_assumes_suppressed += other.divergent_assumes_suppressed
         self.uniform_assumes_emitted += other.uniform_assumes_emitted
         self.operand_bundles_emitted += other.operand_bundles_emitted
+        self.div_rem_rewrites_applied += other.div_rem_rewrites_applied
+        self.noalias_params_added += other.noalias_params_added
+        self.alias_scopes_added += other.alias_scopes_added
 
 
 @dataclass
@@ -144,8 +150,43 @@ _MOVER_CALL_RE = re.compile(
 _MOVER_DECL_RE = re.compile(r'^\s*declare\s+void\s+@(?:"__mover_[^"]*"|__mover_[^\s(]+)\s*\(')
 _ALIGN_TOKEN_RE = re.compile(r"(,\s*align\s+)\d+")
 _BR_COND_RE = re.compile(r"^(\s*br\s+i1\s+)([^\s,]+)(,\s*label\s+.*)$")
+_DIV_REM_RE = re.compile(
+    r"^(\s*)(%(?:\"[^\"]+\"|[A-Za-z0-9_.$-]+)\s*=\s*)(sdiv|srem)(\s+exact)?\s+"
+    r"(i\d+)\s+([^,\s]+)\s*,\s*([^,\s]+)((?:\s*,\s*![^\n]*)?)\s*$"
+)
+_ICMP_ZERO_RE = re.compile(
+    r"^\s*(%(?:\"[^\"]+\"|[A-Za-z0-9_.$-]+))\s*=\s*icmp\s+(eq|ne)\s+"
+    r"i\d+\s+([^,\s]+)\s*,\s*([^,\s]+)"
+)
+_SELECT_NONZERO_RE = re.compile(
+    r"^\s*(%(?:\"[^\"]+\"|[A-Za-z0-9_.$-]+))\s*=\s*select\s+i1\s+"
+    r"(%(?:\"[^\"]+\"|[A-Za-z0-9_.$-]+))\s*,\s*"
+    r"i\d+\s+([^,\s]+)\s*,\s*i\d+\s+([^,\s]+)"
+)
+_MUL_RE = re.compile(
+    r"^\s*(%(?:\"[^\"]+\"|[A-Za-z0-9_.$-]+))\s*=\s*mul(?:\s+(?:nuw|nsw))*\s+"
+    r"(i\d+)\s+([^,\s]+)\s*,\s*([^,\s]+)"
+)
+_SUB_RE = re.compile(
+    r"^(\s*)(%(?:\"[^\"]+\"|[A-Za-z0-9_.$-]+)\s*=\s*)sub(?:\s+(?:nuw|nsw))*\s+"
+    r"(i\d+)\s+([^,\s]+)\s*,\s*([^,\s]+)((?:\s*,\s*![^\n]*)?)\s*$"
+)
+_MD_DEF_RE = re.compile(r"^\s*!(\d+)\s*=")
+_ATTR_GROUP_RE = re.compile(r"^\s*attributes\s+#(\d+)\s*=\s*\{([^}]*)\}")
+_TAIL_ATTR_REF_RE = re.compile(r"#(\d+)\b")
+_MEM_OP_RE = re.compile(r"\b(?:load|store)\b")
 _PARAM_VAR_RE = re.compile(r"(\s+%[A-Za-z0-9_.$-]+\s*)$")
 _GPU_HW_AXIOM_HEX_PREFIX = "__mover_axiom_hex_4750552068617264776172652067756172616e74656573"
+
+
+def _extract_arg_ssa(arg: str) -> str | None:
+    m = _PARAM_VAR_RE.search(arg.rstrip())
+    return m.group(1).strip() if m else None
+
+
+def _extract_arg_int(arg: str) -> int | None:
+    m = re.search(r"(-?\d+)\s*$", arg.strip())
+    return int(m.group(1)) if m else None
 
 
 def _insert_param_attrs(param_str: str, attrs: list[str]) -> str:
@@ -169,11 +210,14 @@ def _rewrite_define_header(
     if not m_def:
         return line
 
-    # 1) Rewrite parameter list with proven param ranges, alignments, and nonnull.
+    # 1) Rewrite parameter list with proven param ranges, alignments, nonnull, and noalias.
     params_start, params_end = m_def.span(3)
     raw_params = m_def.group(3)
     if raw_params.strip() and (
-        fn_facts.param_ranges or fn_facts.param_align or fn_facts.param_nonnull
+        fn_facts.param_ranges
+        or fn_facts.param_align
+        or fn_facts.param_nonnull
+        or fn_facts.param_noalias
     ):
         parts = _split_top_level(raw_params)
         new_parts: list[str] = []
@@ -200,6 +244,10 @@ def _rewrite_define_header(
             if idx in fn_facts.param_nonnull and not re.search(r"\bnonnull\b", updated):
                 add_attrs.append("nonnull")
                 stats.param_nonnulls_added += 1
+
+            if idx in fn_facts.param_noalias and not re.search(r"\bnoalias\b", updated):
+                add_attrs.append("noalias")
+                stats.noalias_params_added += 1
 
             updated = _insert_param_attrs(updated, add_attrs)
             new_parts.append(updated)
@@ -232,6 +280,8 @@ def _rewrite_mover_marker_call(
     ir_line: int,
     fn_facts: ProvenFunctionFacts | None,
     stats: LoweringStats,
+    param_name_to_idx: dict[str, int] | None = None,
+    is_gpu_module: bool = False,
 ) -> tuple[str | None, bool]:
     """Rewrite or delete a `call void @__mover_*(...)` line.
 
@@ -272,8 +322,12 @@ def _rewrite_mover_marker_call(
         return None, False
 
     args = [a.strip() for a in _split_top_level(raw_args)] if raw_args else []
+    p_map = param_name_to_idx or {}
 
-    # Scalar boolean contracts -> `@llvm.assume(i1 %cond)`
+    # Scalar boolean contracts -> `@llvm.assume(i1 %cond)`, except when direct
+    # per-instruction `div_rem_rewrites` already lowered the contract without assumes
+    # (keeping `@llvm.assume` alive would preserve dead precondition `sdiv`/`ctpop` code
+    # and prevent `udiv exact` from surviving CSE).
     if (
         callee in ("__mover_requires", "__mover_prove") or callee.startswith("__mover_axiom")
     ) and not callee.startswith(
@@ -283,16 +337,34 @@ def _rewrite_mover_marker_call(
             "__mover_axiom_disjoint",
         )
     ):
+        if (
+            not is_gpu_module
+            and fn_facts is not None
+            and fn_facts.div_rem_rewrites
+            and callee in ("__mover_requires", "__mover_prove")
+        ):
+            return None, False
         if len(args) == 1:
             stats.uniform_assumes_emitted += 1
             return f"{indent}call void @llvm.assume({args[0]}){dbg_suffix}", True
         return None, False
 
     # Pointer alignment contracts -> `@llvm.assume(i1 true) [ "align"(ptr %p, i64 A) ]`
+    # On host modules, skip if the parameter already carries an equal-or-stronger `align` attr.
     if (
         callee in ("__mover_requires_aligned", "__mover_prove_aligned")
         or callee.startswith("__mover_axiom_aligned")
     ) and len(args) == 2:
+        if not is_gpu_module and fn_facts is not None:
+            p_ssa = _extract_arg_ssa(args[0])
+            align_val = _extract_arg_int(args[1])
+            if (
+                p_ssa is not None
+                and align_val is not None
+                and p_ssa in p_map
+                and fn_facts.param_align.get(p_map[p_ssa], 0) >= align_val
+            ):
+                return None, False
         stats.operand_bundles_emitted += 1
         return (
             f'{indent}call void @llvm.assume(i1 true) [ "align"({args[0]}, {args[1]}) ]'
@@ -301,10 +373,23 @@ def _rewrite_mover_marker_call(
         )
 
     # Pointer disjointness -> `@llvm.assume(i1 true) [ "separate_storage"(ptr %a, ptr %b) ]`
+    # On host modules, skip if both parameters already carry `noalias` on the function header.
     if (
         callee in ("__mover_requires_disjoint", "__mover_prove_disjoint")
         or callee.startswith("__mover_axiom_disjoint")
     ) and len(args) == 2:
+        if not is_gpu_module and fn_facts is not None:
+            a_ssa = _extract_arg_ssa(args[0])
+            b_ssa = _extract_arg_ssa(args[1])
+            if (
+                a_ssa is not None
+                and b_ssa is not None
+                and a_ssa in p_map
+                and b_ssa in p_map
+                and p_map[a_ssa] in fn_facts.param_noalias
+                and p_map[b_ssa] in fn_facts.param_noalias
+            ):
+                return None, False
         stats.operand_bundles_emitted += 1
         return (
             f'{indent}call void @llvm.assume(i1 true) [ "separate_storage"({args[0]}, {args[1]}) ]'
@@ -313,10 +398,15 @@ def _rewrite_mover_marker_call(
         )
 
     # Pointer non-null contracts -> `@llvm.assume(i1 true) [ "nonnull"(ptr %p) ]`
+    # On host modules, skip if the parameter already carries `nonnull` on the function header.
     if (
         callee in ("__mover_requires_nonnull", "__mover_prove_nonnull")
         or callee.startswith("__mover_axiom_nonnull")
     ) and len(args) == 1:
+        if not is_gpu_module and fn_facts is not None:
+            p_ssa = _extract_arg_ssa(args[0])
+            if p_ssa is not None and p_ssa in p_map and p_map[p_ssa] in fn_facts.param_nonnull:
+                return None, False
         stats.operand_bundles_emitted += 1
         return (
             f'{indent}call void @llvm.assume(i1 true) [ "nonnull"({args[0]}) ]{dbg_suffix}',
@@ -327,16 +417,125 @@ def _rewrite_mover_marker_call(
     return None, False
 
 
+def _attach_no_builtin_memcpy(
+    line: str,
+    *,
+    attr_groups: dict[int, str],
+    cloned_groups: dict[int | None, int],
+    new_attr_lines: list[str],
+    next_attr_id: list[int],
+) -> str:
+    """Attach `"no-builtin-memcpy"` to a lowered function without mutating shared `#N` groups."""
+    m_def = _DEFINE_RE.match(line)
+    if not m_def:
+        return line
+
+    tail_start = m_def.end(3) + 1
+    head = line[:tail_start]
+    tail = line[tail_start:]
+
+    m_ref = _TAIL_ATTR_REF_RE.search(tail)
+    if m_ref is not None:
+        orig_id = int(m_ref.group(1))
+        orig_body = attr_groups.get(orig_id, "")
+        if '"no-builtin-memcpy"' in orig_body:
+            return line
+        new_id = cloned_groups.get(orig_id)
+        if new_id is None:
+            new_id = next_attr_id[0]
+            next_attr_id[0] += 1
+            body_stripped = orig_body.strip()
+            new_body = (
+                f'{body_stripped} "no-builtin-memcpy"' if body_stripped else '"no-builtin-memcpy"'
+            )
+            new_attr_lines.append(f"attributes #{new_id} = {{ {new_body} }}")
+            cloned_groups[orig_id] = new_id
+        new_tail = f"{tail[: m_ref.start()]}#{new_id}{tail[m_ref.end() :]}"
+        return f"{head}{new_tail}"
+
+    # Function header has no `#N` attribute group yet; allocate/reuse a standalone group.
+    new_id = cloned_groups.get(None)
+    if new_id is None:
+        new_id = next_attr_id[0]
+        next_attr_id[0] += 1
+        new_attr_lines.append(f'attributes #{new_id} = {{ "no-builtin-memcpy" }}')
+        cloned_groups[None] = new_id
+
+    m_meta = re.search(r"\s+![A-Za-z0-9_.-]+", tail)
+    if m_meta is not None:
+        insert_pos = m_meta.start()
+        new_tail = f"{tail[:insert_pos]} #{new_id}{tail[insert_pos:]}"
+    else:
+        brace_idx = tail.rfind("{")
+        if brace_idx >= 0:
+            before_brace = tail[:brace_idx].rstrip()
+            new_tail = f"{before_brace} #{new_id} {tail[brace_idx:]}"
+        else:
+            new_tail = f"{tail} #{new_id}"
+    return f"{head}{new_tail}"
+
+
 def lower_llvm_ir(ir_text: str, facts: ProvenModuleFacts) -> LowerIRResult:
     """Apply verified Z3-proven facts to raw LLVM IR and translate syntax for LLVM 20."""
     lines = ir_text.splitlines()
     out_lines: list[str | None] = list(lines)
     stats = LoweringStats()
     needs_llvm_assume = False
+    is_gpu_module = "@llvm.nvvm." in ir_text or "@llvm.amdgcn." in ir_text
     has_llvm_assume_decl = any("@llvm.assume(" in ln and ln.startswith("declare ") for ln in lines)
+    needed_cttz_types: set[str] = set()
+    fresh_id = 0
+
+    def _fresh_ssa(prefix: str) -> str:
+        nonlocal fresh_id
+        while True:
+            cand = f"%_mv_{prefix}_{fresh_id}"
+            fresh_id += 1
+            if cand not in ir_text:
+                return cand
+
+    # Pre-scan existing attribute groups and metadata IDs so all new IDs are collision-free.
+    attr_groups: dict[int, str] = {}
+    for ln in lines:
+        m_attr = _ATTR_GROUP_RE.match(ln)
+        if m_attr:
+            attr_groups[int(m_attr.group(1))] = m_attr.group(2)
+    next_attr_id = [max(attr_groups, default=-1) + 1]
+    cloned_no_memcpy_groups: dict[int | None, int] = {}
+    new_attr_lines: list[str] = []
+
+    next_md_id = (
+        max((int(m.group(1)) for ln in lines if (m := _MD_DEF_RE.match(ln))), default=-1) + 1
+    )
+    new_md_lines: list[str] = []
+    scope_list_cache: dict[tuple[int, ...], int] = {}
+    scope_seq = 0
+
+    def _alloc_md_id() -> int:
+        nonlocal next_md_id
+        mid = next_md_id
+        next_md_id += 1
+        return mid
+
+    def _get_or_create_scope_list(scope_ids: tuple[int, ...]) -> int:
+        cached = scope_list_cache.get(scope_ids)
+        if cached is not None:
+            return cached
+        lid = _alloc_md_id()
+        elems = ", ".join(f"!{sid}" for sid in scope_ids)
+        new_md_lines.append(f"!{lid} = !{{{elems}}}")
+        scope_list_cache[scope_ids] = lid
+        return lid
 
     cur_fn_facts: ProvenFunctionFacts | None = None
     in_define = False
+    fn_param_name_to_idx: dict[str, int] = {}
+    fn_icmp_zero: dict[str, tuple[str, str]] = {}
+    fn_select_nonzero: dict[str, str] = {}
+    fn_alias_scopes: dict[int, list[int]] = {}
+    fn_noalias_scopes: dict[int, list[int]] = {}
+    fn_scope_attached: set[int] = set()
+    fn_line_to_scope_idx: dict[int, set[int]] = {}
 
     for idx, line in enumerate(lines):
         ir_line = idx + 1  # 1-indexed line number matching `parse_llvm_ir`
@@ -346,6 +545,15 @@ def lower_llvm_ir(ir_text: str, facts: ProvenModuleFacts) -> LowerIRResult:
                 m_def = _DEFINE_RE.match(line)
                 if m_def:
                     in_define = True
+                    fn_param_name_to_idx = {}
+                    fn_icmp_zero = {}
+                    fn_select_nonzero = {}
+                    raw_params = m_def.group(3).strip()
+                    if raw_params:
+                        for p_idx, p_str in enumerate(_split_top_level(raw_params)):
+                            p_ssa = _extract_arg_ssa(p_str)
+                            if p_ssa is not None:
+                                fn_param_name_to_idx[p_ssa] = p_idx
                     linkage_name = _extract_callee_name(m_def.group(2))
                     fn_facts = facts.functions.get(linkage_name)
                     # Guard against cross-file line collisions by checking define_line if recorded.
@@ -354,7 +562,42 @@ def lower_llvm_ir(ir_text: str, facts: ProvenModuleFacts) -> LowerIRResult:
                     ):
                         cur_fn_facts = fn_facts
                         stats.functions_lowered += 1
-                        out_lines[idx] = _rewrite_define_header(line, fn_facts, stats)
+                        rewritten_def = _rewrite_define_header(line, fn_facts, stats)
+                        rewritten_def = _attach_no_builtin_memcpy(
+                            rewritten_def,
+                            attr_groups=attr_groups,
+                            cloned_groups=cloned_no_memcpy_groups,
+                            new_attr_lines=new_attr_lines,
+                            next_attr_id=next_attr_id,
+                        )
+                        out_lines[idx] = rewritten_def
+
+                        fn_alias_scopes = {}
+                        fn_noalias_scopes = {}
+                        fn_scope_attached = set()
+                        fn_line_to_scope_idx = {}
+                        for sc_idx, sc in enumerate(fn_facts.disjoint_slice_scopes):
+                            d_id = _alloc_md_id()
+                            s0_id = _alloc_md_id()
+                            s1_id = _alloc_md_id()
+                            new_md_lines.append(
+                                f'!{d_id} = distinct !{{!{d_id}, !"mover.disjoint.{scope_seq}"}}'
+                            )
+                            new_md_lines.append(
+                                f'!{s0_id} = distinct !{{!{s0_id}, !{d_id}, !"lhs"}}'
+                            )
+                            new_md_lines.append(
+                                f'!{s1_id} = distinct !{{!{s1_id}, !{d_id}, !"rhs"}}'
+                            )
+                            scope_seq += 1
+                            for ln_no in sc.lhs_LoadStoreLines:
+                                fn_alias_scopes.setdefault(ln_no, []).append(s0_id)
+                                fn_noalias_scopes.setdefault(ln_no, []).append(s1_id)
+                                fn_line_to_scope_idx.setdefault(ln_no, set()).add(sc_idx)
+                            for ln_no in sc.rhs_LoadStoreLines:
+                                fn_alias_scopes.setdefault(ln_no, []).append(s1_id)
+                                fn_noalias_scopes.setdefault(ln_no, []).append(s0_id)
+                                fn_line_to_scope_idx.setdefault(ln_no, set()).add(sc_idx)
                     else:
                         cur_fn_facts = None
             elif _MOVER_DECL_RE.match(line):
@@ -363,14 +606,25 @@ def lower_llvm_ir(ir_text: str, facts: ProvenModuleFacts) -> LowerIRResult:
 
         # Inside a `define ... { ... }` body:
         if line.startswith("}"):
+            if cur_fn_facts is not None and fn_scope_attached:
+                stats.alias_scopes_added += len(fn_scope_attached)
             in_define = False
             cur_fn_facts = None
+            fn_alias_scopes = {}
+            fn_noalias_scopes = {}
+            fn_scope_attached = set()
+            fn_line_to_scope_idx = {}
             continue
 
         # 1) Strip / lower `__mover_*` marker calls.
         if "@__mover_" in line:
             repl, used_assume = _rewrite_mover_marker_call(
-                line, ir_line=ir_line, fn_facts=cur_fn_facts, stats=stats
+                line,
+                ir_line=ir_line,
+                fn_facts=cur_fn_facts,
+                stats=stats,
+                param_name_to_idx=fn_param_name_to_idx,
+                is_gpu_module=is_gpu_module,
             )
             out_lines[idx] = repl
             if used_assume:
@@ -380,6 +634,25 @@ def lower_llvm_ir(ir_text: str, facts: ProvenModuleFacts) -> LowerIRResult:
         if cur_fn_facts is None:
             continue
 
+        m_icmp = _ICMP_ZERO_RE.match(line)
+        if m_icmp is not None:
+            icmp_dest, icmp_pred, icmp_a, icmp_b = m_icmp.groups()
+            if icmp_a == "0" and icmp_b.startswith("%"):
+                fn_icmp_zero[icmp_dest] = (icmp_pred, icmp_b)
+            elif icmp_b == "0" and icmp_a.startswith("%"):
+                fn_icmp_zero[icmp_dest] = (icmp_pred, icmp_a)
+
+        m_sel = _SELECT_NONZERO_RE.match(line)
+        if m_sel is not None:
+            sel_dest, sel_cond, sel_true, sel_false = m_sel.groups()
+            cmp_info = fn_icmp_zero.get(sel_cond)
+            if cmp_info is not None:
+                cmp_pred, cmp_d = cmp_info
+                if (cmp_pred == "eq" and sel_true == "1" and sel_false == cmp_d) or (
+                    cmp_pred == "ne" and sel_false == "1" and sel_true == cmp_d
+                ):
+                    fn_select_nonzero[sel_dest] = cmp_d
+
         # 2) Gap 2: Upgrade proven `load`/`store` alignments directly on instructions.
         if ir_line in cur_fn_facts.mem_align_upgrades:
             new_align = cur_fn_facts.mem_align_upgrades[ir_line]
@@ -387,7 +660,26 @@ def lower_llvm_ir(ir_text: str, facts: ProvenModuleFacts) -> LowerIRResult:
             if count == 1:
                 out_lines[idx] = rewritten
                 stats.mem_aligns_upgraded += 1
-            continue
+
+        # 2b) Attach `!alias.scope` / `!noalias` metadata for proven disjoint slice scopes.
+        if ir_line in fn_alias_scopes or ir_line in fn_noalias_scopes:
+            cur_line = out_lines[idx]
+            if (
+                cur_line is not None
+                and _MEM_OP_RE.search(cur_line)
+                and "!alias.scope" not in cur_line
+                and "!noalias" not in cur_line
+            ):
+                suffix_parts: list[str] = []
+                if ir_line in fn_alias_scopes:
+                    as_list_id = _get_or_create_scope_list(tuple(fn_alias_scopes[ir_line]))
+                    suffix_parts.append(f", !alias.scope !{as_list_id}")
+                if ir_line in fn_noalias_scopes:
+                    na_list_id = _get_or_create_scope_list(tuple(fn_noalias_scopes[ir_line]))
+                    suffix_parts.append(f", !noalias !{na_list_id}")
+                if suffix_parts:
+                    out_lines[idx] = f"{cur_line.rstrip()}{''.join(suffix_parts)}"
+                    fn_scope_attached.update(fn_line_to_scope_idx.get(ir_line, ()))
 
         # 3) Gap 3: Directly fold proven constant branches (`br i1 %c` -> `br i1 true/false`).
         if ir_line in cur_fn_facts.branch_folds:
@@ -396,18 +688,132 @@ def lower_llvm_ir(ir_text: str, facts: ProvenModuleFacts) -> LowerIRResult:
             if m_br:
                 out_lines[idx] = f"{m_br.group(1)}{const_lit}{m_br.group(3)}"
                 stats.branches_folded += 1
+                continue
+
+        # 4) F7: Direct per-instruction `sdiv`/`srem` rewrites (0 `@llvm.assume` calls).
+        if ir_line in cur_fn_facts.div_rem_rewrites:
+            fact = cur_fn_facts.div_rem_rewrites[ir_line]
+            m_div = _DIV_REM_RE.match(line)
+            if m_div is not None and m_div.group(3) == fact.op and fact.nonneg_operands:
+                indent, lhs_assign, op, orig_exact, int_ty, lhs_op, rhs_op, trailing_meta = (
+                    m_div.groups()
+                )
+                exact_kw = " exact" if (op == "sdiv" and (orig_exact or fact.exact_div)) else ""
+                if op == "sdiv":
+                    if fact.const_pow2_shift is not None:
+                        out_lines[idx] = (
+                            f"{indent}{lhs_assign}lshr{exact_kw} "
+                            f"{int_ty} {lhs_op}, {fact.const_pow2_shift}{trailing_meta}"
+                        )
+                    elif fact.dynamic_pow2_divisor:
+                        needed_cttz_types.add(int_ty)
+                        sh = _fresh_ssa("cttz")
+                        out_lines[idx] = (
+                            f"{indent}{sh} = call {int_ty} @llvm.cttz.{int_ty}"
+                            f"({int_ty} {rhs_op}, i1 true){trailing_meta}\n"
+                            f"{indent}{lhs_assign}lshr{exact_kw} "
+                            f"{int_ty} {lhs_op}, {sh}{trailing_meta}"
+                        )
+                    else:
+                        out_lines[idx] = (
+                            f"{indent}{lhs_assign}udiv{exact_kw} "
+                            f"{int_ty} {lhs_op}, {rhs_op}{trailing_meta}"
+                        )
+
+                    # Mojo lowers `y % d` (`Int.__mod__`) as
+                    # `q = sdiv y, d_safe; p = mul q, d; r = sub y, p`. When `y >= 0` and `d`
+                    # is proven pow2, lower `r = sub y, p` directly to `and y, d-1` so LLVM
+                    # eliminates the redundant multiply/shift and emits bitwise `and`.
+                    if (
+                        fact.const_pow2_shift is not None or fact.dynamic_pow2_divisor
+                    ) and idx + 2 < len(lines):
+                        q_ssa = lhs_assign.split("=", 1)[0].strip()
+                        m_mul = _MUL_RE.match(lines[idx + 1])
+                        m_sub = _SUB_RE.match(lines[idx + 2])
+                        if m_mul is not None and m_sub is not None:
+                            mul_dest, mul_ty, mul_a, mul_b = m_mul.groups()
+                            sub_indent, sub_assign, sub_ty, sub_a, sub_b, sub_meta = m_sub.groups()
+                            allowed_d = {rhs_op}
+                            if fact.select_divisor_nonzero and rhs_op in fn_select_nonzero:
+                                allowed_d.add(fn_select_nonzero[rhs_op])
+                            mul_matches = mul_ty == int_ty and (
+                                (mul_a == q_ssa and mul_b in allowed_d)
+                                or (mul_b == q_ssa and mul_a in allowed_d)
+                            )
+                            if (
+                                mul_matches
+                                and sub_ty == int_ty
+                                and sub_a == lhs_op
+                                and sub_b == mul_dest
+                            ):
+                                if fact.const_pow2_shift is not None:
+                                    mask = (1 << fact.const_pow2_shift) - 1
+                                    out_lines[idx + 2] = (
+                                        f"{sub_indent}{sub_assign}and {int_ty} {lhs_op}, "
+                                        f"{mask}{sub_meta}"
+                                    )
+                                else:
+                                    mask_var = _fresh_ssa("mask")
+                                    mask_line = (
+                                        f"{sub_indent}{mask_var} = add {int_ty} "
+                                        f"{rhs_op}, -1{sub_meta}"
+                                    )
+                                    out_lines[idx + 2] = (
+                                        f"{mask_line}\n"
+                                        f"{sub_indent}{sub_assign}and {int_ty} {lhs_op}, "
+                                        f"{mask_var}{sub_meta}"
+                                    )
+                else:
+                    if fact.const_pow2_shift is not None:
+                        mask = (1 << fact.const_pow2_shift) - 1
+                        out_lines[idx] = (
+                            f"{indent}{lhs_assign}and {int_ty} {lhs_op}, {mask}{trailing_meta}"
+                        )
+                    elif fact.dynamic_pow2_divisor:
+                        mask_var = _fresh_ssa("mask")
+                        out_lines[idx] = (
+                            f"{indent}{mask_var} = add {int_ty} {rhs_op}, -1{trailing_meta}\n"
+                            f"{indent}{lhs_assign}and {int_ty} {lhs_op}, {mask_var}{trailing_meta}"
+                        )
+                    else:
+                        out_lines[idx] = (
+                            f"{indent}{lhs_assign}urem {int_ty} {lhs_op}, {rhs_op}{trailing_meta}"
+                        )
+                stats.div_rem_rewrites_applied += 1
 
     final_lines = [ln for ln in out_lines if ln is not None]
 
-    # Insert `declare void @llvm.assume(i1 noundef)` if we emitted any assume call.
+    # Insert intrinsic declarations (`@llvm.assume`, `@llvm.cttz.iN`) before attributes/metadata.
+    decl_inserts: list[str] = []
     if needs_llvm_assume and not has_llvm_assume_decl:
+        decl_inserts.append("declare void @llvm.assume(i1 noundef)")
+    for ty in sorted(needed_cttz_types):
+        if not any(f"@llvm.cttz.{ty}(" in ln and ln.startswith("declare ") for ln in lines):
+            decl_inserts.append(f"declare {ty} @llvm.cttz.{ty}({ty}, i1 immarg)")
+
+    if decl_inserts:
         insert_at = len(final_lines)
         for i, ln in enumerate(final_lines):
             if ln.startswith(("attributes #", "!llvm.", "!0 =")):
                 insert_at = i
                 break
-        final_lines.insert(insert_at, "declare void @llvm.assume(i1 noundef)")
-        final_lines.insert(insert_at + 1, "")
+        for offset, decl in enumerate(decl_inserts):
+            final_lines.insert(insert_at + offset, decl)
+        final_lines.insert(insert_at + len(decl_inserts), "")
+
+    # Insert cloned `attributes #... = { ... "no-builtin-memcpy" }` before metadata lines.
+    if new_attr_lines:
+        attr_insert_at = len(final_lines)
+        for i, ln in enumerate(final_lines):
+            if ln.startswith(("!llvm.", "!0 =")) or _MD_DEF_RE.match(ln):
+                attr_insert_at = i
+                break
+        for offset, attr_ln in enumerate(new_attr_lines):
+            final_lines.insert(attr_insert_at + offset, attr_ln)
+
+    # Append newly allocated `!alias.scope` / `!noalias` metadata nodes at module end.
+    if new_md_lines:
+        final_lines.extend(new_md_lines)
 
     lowered_text = "\n".join(final_lines) + "\n"
     lowered_text = downgrade_llvm_ir_for_opt20(lowered_text)
@@ -425,8 +831,19 @@ def find_llvm_tool(tool: str) -> Path:
         found = shutil.which(candidate)
         if found:
             return Path(found)
-    raise FileNotFoundError(
+    raise IRLoweringError(
         f"Could not locate LLVM `{tool}-20` (or `{tool}`) in PATH; install `llvm-20`."
+    )
+
+
+def find_clang_binary() -> Path:
+    """Locate a C compiler driver (`clang`, `clang-20`, or `cc`) for linking."""
+    for candidate in ("clang", "clang-20", "cc"):
+        found = shutil.which(candidate)
+        if found:
+            return Path(found)
+    raise IRLoweringError(
+        "Could not locate `clang` (or `clang-20` / `cc`) in PATH for native linking."
     )
 
 
@@ -483,3 +900,66 @@ def compile_llvm_ir_to_asm(
         err = proc.stderr.strip() or proc.stdout.strip() or "llc codegen failed"
         raise IRLoweringError(f"LLVM llc codegen failed:\n{err}")
     return proc.stdout
+
+
+def compile_llvm_ir_to_object(
+    ir_text: str,
+    output: Path,
+    *,
+    opt_level: int = 3,
+) -> Path:
+    """Run `llc-20 -filetype=obj -relocation-model=pic` on optimized LLVM IR."""
+    llc_bin = find_llvm_tool("llc")
+    cmd = [
+        str(llc_bin),
+        f"-O{opt_level}",
+        "-filetype=obj",
+        "-relocation-model=pic",
+        "-o",
+        str(output),
+    ]
+    proc = subprocess.run(
+        cmd,
+        input=ir_text,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        output.unlink(missing_ok=True)
+        err = proc.stderr.strip() or proc.stdout.strip() or "llc object emission failed"
+        raise IRLoweringError(f"LLVM llc object emission failed:\n{err}")
+    return output
+
+
+def link_object_with_mojo_rt(
+    obj_path: Path,
+    output: Path,
+    *,
+    lib_dir: Path,
+    shared: bool = False,
+) -> Path:
+    """Link a PIC object file against Modular's `libKGENCompilerRTShared` runtime."""
+    clang_bin = find_clang_binary()
+    cmd = [str(clang_bin)]
+    if shared:
+        cmd.append("-shared")
+    cmd.extend(
+        [
+            str(obj_path),
+            f"-L{lib_dir}",
+            f"-Wl,-rpath,{lib_dir}",
+            "-lKGENCompilerRTShared",
+            "-lm",
+            "-lpthread",
+            "-ldl",
+            "-o",
+            str(output),
+        ]
+    )
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        output.unlink(missing_ok=True)
+        err = proc.stderr.strip() or proc.stdout.strip() or "native link failed"
+        raise IRLoweringError(f"Native link against Mojo runtime failed:\n{err}")
+    return output
