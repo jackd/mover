@@ -148,3 +148,21 @@ Measured via `uv run python benchmarks/max_kernels/run_max_gpu_benchmarks.py --p
      [colab] No active sessions found on server.
      ```
    - Temporary `tmp/colab_home` and bundle directories were deleted immediately afterward.
+
+### 5.5 Targeted Apples-to-Apples Control (`alignment=16` Already Hardcoded in `Off`)
+
+Because MAX's production GPU dispatchers already hardcode `alignment=16` by hand (claiming `align_of[SIMD[dtype, width]]()` without a formal proof), we ran a second targeted single-session batched benchmark on **NVIDIA Tesla T4 (`sm_75`, CUDA 13.0 `ptxas`)** where every `Off` baseline already had `alignment=16` (`b8 = 0`), isolating `mover lower`'s *residual* impact beyond alignment:
+
+| Kernel (`alignment=16` in `Off`) | `ptxas` Regs (`Off / Lower / Disable`) | `Off [align16]` (μs) | `Lower` (μs) | `Lower Disable` (μs) | Speedup (`Lower` vs `Off`) | Max Abs Diff |
+| :--- | :---: | ---: | ---: | ---: | :---: | :---: |
+| `max_quant_matmul_int4_gpu` (`256×1024×1024`) | `38 / 36 / 36` | 4,082.89 | **4,004.19** | 4,047.46 | **1.020x** (+2.0%) | `0.0` |
+| `max_moe_routing_gpu` (`2048×2×4096`) | `21 / 42 / 24` | 454.94 | **452.98** | 453.51 | **1.004x** (+0.4%) | `0.0` |
+| `max_rope_gpu` (`4096×4096`) | `22 / 30 / 24` | 839.31 | **836.30** | 836.68 | **1.004x** (+0.4%) | `0.0` |
+| `max_gather_gpu` (`4096×4096`) | `20 / 46 / 14` | 562.40 | **561.00** | 561.56 | **1.002x** (+0.2%) | `0.0` |
+| `max_rms_norm_gpu_block` (`4096×4096`) | `34 / 47 / 31` | **682.92** | 698.34 | 695.96 | **0.978x** (-2.2%) | `0.0` |
+| `max_softmax_gpu_block` (`4096×4096`) | `35 / 60 / 32` | **749.47** | 845.65 | 844.11 | **0.886x** (-11.4%) | `0.0` |
+| `max_flash_attention_causal_gpu` (`16×512×64`) | **`166` / `76` / `76`** | **567.28** | 1,673.19 | 1,760.77 | **0.339x** (-66%) | `6.0e-8` |
+
+**Critical findings from the `alignment=16` control:**
+1. **Alignment dominates the headline `Off -> Lower` numbers:** Once `alignment=16` is already hardcoded in `Off`, the residual speedup from div/rem + bounds folding on these 7 kernels is **`+0.2%` to `+2.0%`** (`quant_int4`, `moe`, `rope`, `gather`), while `--loop-unroll disable` still cuts `gather` registers below `Off` (`20 -> 14`). The primary alignment win against hand-tuned serving code is **provable soundness from clean `alignment=1` generic code**, not outperforming hand-hardcoded `alignment=16`.
+2. **LLVM 22 → LLVM 20 downgrade regression on complex GPU kernels:** Stock `Off` runs on Mojo 1.3.0's bundled **LLVM 22** backend, which SROA-promoted `flash_attn`'s 64-float `q_reg`/`o_reg` stack arrays into **`166` hardware registers** (`567 μs`). Phase 2A's standalone Ubuntu **LLVM 20** (`opt-20`/`llc-20`) failed to SROA-promote them and kept them in local memory (`76` registers, `1,673 μs`, **0.34x**), and also regressed `softmax` by `-11.4%`. Upgrading `mover lower` to target **LLVM 22** (matching Mojo's compiler version, eliminating the LLVM 22→20 shim) or moving the pass in-tree (Phase 2B) is therefore essential before using `mover lower` on complex GPU kernels.
