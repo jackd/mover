@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+import struct
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
@@ -32,6 +33,10 @@ from mover.vir import (
     ContractInst,
     DivergentMarkInst,
     ExtractValueInst,
+    FCmpInst,
+    FPBinOpInst,
+    FPContractInst,
+    FPUnaryInst,
     GepInst,
     ICmpInst,
     InsertValueInst,
@@ -589,6 +594,18 @@ def parse_llvm_type(
     m = re.fullmatch(r"i(\d+)", s)
     if m:
         return VIRType(kind="int", bits=int(m.group(1)))
+    if s in ("half", "bfloat"):
+        return VIRType(kind="float", bits=16, raw=s)
+    if s == "float":
+        return VIRType(kind="float", bits=32, raw="float")
+    if s == "double":
+        return VIRType(kind="float", bits=64, raw="double")
+    m_fvec = re.fullmatch(r"<\s*(\d+)\s*x\s*(half|bfloat|float|double)\s*>", s)
+    if m_fvec:
+        lanes = int(m_fvec.group(1))
+        elem = m_fvec.group(2)
+        ebits = 16 if elem in ("half", "bfloat") else (32 if elem == "float" else 64)
+        return VIRType(kind="float", bits=ebits, raw=elem, vec_lanes=lanes)
     if s.startswith("%"):
         norm_t = normalize_local_ssa_name(s)
         if type_defs and norm_t in type_defs and norm_t not in _seen:
@@ -744,12 +761,53 @@ def _parse_call_head(
     return ret_ty, rest
 
 
+_FLOAT_DEC_LIT_RE = re.compile(r"^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$")
+_FLOAT_SPLAT_RE = re.compile(r"^splat\s*\(\s*(?:half|bfloat|float|double)\s+(.+?)\s*\)$")
+
+
+def _parse_float_literal(s: str) -> float | None:
+    """Parse an LLVM floating-point constant literal (decimal, hex, or splat)."""
+    t = s.strip()
+    if not t:
+        return None
+    if t == "zeroinitializer":
+        return 0.0
+    m_splat = _FLOAT_SPLAT_RE.match(t)
+    if m_splat is not None:
+        return _parse_float_literal(m_splat.group(1))
+    m_hex64 = re.fullmatch(r"0x([0-9A-Fa-f]{16})", t)
+    if m_hex64 is not None:
+        return float(struct.unpack(">d", struct.pack(">Q", int(m_hex64.group(1), 16)))[0])
+    m_f0x = re.fullmatch(r"f0x([0-9A-Fa-f]{8})", t)
+    if m_f0x is not None:
+        return float(struct.unpack(">f", struct.pack(">I", int(m_f0x.group(1), 16)))[0])
+    m_h0x = re.fullmatch(r"0xH([0-9A-Fa-f]{4})", t)
+    if m_h0x is not None:
+        return float(struct.unpack(">e", struct.pack(">H", int(m_h0x.group(1), 16)))[0])
+    m_r0x = re.fullmatch(r"0xR([0-9A-Fa-f]{4})", t)
+    if m_r0x is not None:
+        return float(struct.unpack(">f", struct.pack(">I", int(m_r0x.group(1), 16) << 16))[0])
+    if _FLOAT_DEC_LIT_RE.fullmatch(t):
+        try:
+            return float(t)
+        except ValueError:
+            return None
+    return None
+
+
 def parse_operand(val_str: str, ty: VIRType) -> Operand:
     s = _strip_param_attrs(val_str).strip()
     if s == "true":
         return Operand(const_int=1, ty=I1_TYPE)
     if s == "false":
         return Operand(const_int=0, ty=I1_TYPE)
+    if ty.kind == "float":
+        if s == "zeroinitializer":
+            return Operand(const_float=0.0, ty=ty)
+        if not s.startswith("%"):
+            fv = _parse_float_literal(s)
+            if fv is not None:
+                return Operand(const_float=fv, ty=ty)
     if s == "null" or s == "zeroinitializer":
         return Operand(const_int=0, ty=ty)
     if re.fullmatch(r"-?\d+", s):
@@ -945,7 +1003,38 @@ _INTRINSIC_PREFIXES = {
     "llvm.umax.": "umax",
     "llvm.umin.": "umin",
     "llvm.abs.": "abs",
+    "llvm.sqrt.": "fp_sqrt",
+    "llvm.maxnum.": "fp_maxnum",
+    "llvm.minnum.": "fp_minnum",
+    "llvm.maximum.": "fp_maximum",
+    "llvm.minimum.": "fp_minimum",
+    "llvm.fabs.": "fp_fabs",
+    "llvm.vector.reduce.fmax.": "fp_reduce_fmax",
+    "llvm.vector.reduce.fmin.": "fp_reduce_fmin",
+    "llvm.nvvm.rsqrt.approx.ftz.": "fp_rsqrt_ftz",
+    "llvm.nvvm.rsqrt.": "fp_rsqrt",
+    "llvm.is.fpclass.": "fp_is_fpclass",
 }
+
+_FP_SIMD_SUFFIX_RE = re.compile(r"(?<=.)__(?:(?!__)[a-z0-9_])+_\d+$")
+
+_FMF_TOKEN_RE = re.compile(
+    r"^(fast|nnan|ninf|nsz|arcp|contract|afn|reassoc)(?=$|[\s,(\[{<\"%@!#])\s*"
+)
+
+
+def _extract_leading_fmf(text: str) -> tuple[tuple[str, ...], str]:
+    """Peel leading LLVM fast-math flags from `text`, returning `(flags, rest)`."""
+    flags: list[str] = []
+    cur = text.lstrip()
+    while True:
+        m = _FMF_TOKEN_RE.match(cur)
+        if m is None:
+            break
+        flags.append(m.group(1))
+        cur = cur[m.end() :]
+    return tuple(flags), cur
+
 
 _LABEL_RE = re.compile(r'^\s*(?:"([^"]*)"|([A-Za-z0-9_.$-]+)):(.*)$', re.DOTALL)
 _PHI_PRED_RE = re.compile(r'^%(?:"([^"]*)"|([A-Za-z0-9_.$-]+))$')
@@ -3025,7 +3114,9 @@ def _parse_instruction(
         m_br = _BR_RE.fullmatch(cleaned)
         if m_br is not None:
             return None, BrTerm(
-                target=_normalize_block_label(m_br.group(1), m_br.group(2)), loc=loc
+                target=_normalize_block_label(m_br.group(1), m_br.group(2)),
+                loc=loc,
+                ir_line=ir_line,
             )
 
         m_cbr = _CBR_RE.fullmatch(cleaned)
@@ -3101,6 +3192,48 @@ def _parse_instruction(
                 None,
             )
 
+    # --- Floating-point binary ops (fadd, fsub, fmul, fdiv, frem) ---
+    if dest is not None and m_op and m_op.group(1) in _FP_BINOP_OPS:
+        op = m_op.group(1)
+        fmf, rest = _extract_leading_fmf(m_op.group(2))
+        ty, rest = _consume_llvm_type(rest, type_defs=type_defs)
+        parts = _split_top_level(rest)
+        if len(parts) == 2 and ty.kind == "float":
+            env_types[dest] = ty
+            return (
+                FPBinOpInst(
+                    dest=dest,
+                    op=op,
+                    ty=ty,
+                    lhs=parse_operand(parts[0], ty),
+                    rhs=parse_operand(parts[1], ty),
+                    fast_math_flags=fmf,
+                    loc=loc,
+                    ir_line=ir_line,
+                ),
+                None,
+            )
+
+    # --- Floating-point unary op (fneg) ---
+    if dest is not None and m_op and m_op.group(1) == "fneg":
+        fmf, rest = _extract_leading_fmf(m_op.group(2))
+        ty, rest = _consume_llvm_type(rest, type_defs=type_defs)
+        val_str = rest.strip()
+        if val_str and ty.kind == "float":
+            env_types[dest] = ty
+            return (
+                FPUnaryInst(
+                    dest=dest,
+                    op="fneg",
+                    ty=ty,
+                    val=parse_operand(val_str, ty),
+                    fast_math_flags=fmf,
+                    loc=loc,
+                    ir_line=ir_line,
+                ),
+                None,
+            )
+
     # --- ICmp ---
     m_icmp = re.match(r"^icmp\s+(?:samesign\s+)?([a-z]+)(?=$|[\s,(\[{<\"%@!#])\s*(.+)$", rhs)
     if dest is not None and m_icmp is not None:
@@ -3120,6 +3253,31 @@ def _parse_instruction(
                 ),
                 None,
             )
+
+    # --- FCmp ---
+    m_fcmp = re.match(r"^fcmp(?=$|[\s,(\[{<\"%@!#])\s*(.+)$", rhs)
+    if dest is not None and m_fcmp is not None:
+        fmf, fcmp_rest = _extract_leading_fmf(m_fcmp.group(1))
+        m_pred = re.match(r"^([a-z]+)(?=$|[\s,(\[{<\"%@!#])\s*(.+)$", fcmp_rest)
+        if m_pred is not None:
+            pred = m_pred.group(1)
+            ty, rest = _consume_llvm_type(m_pred.group(2), type_defs=type_defs)
+            parts = _split_top_level(rest)
+            if len(parts) == 2 and ty.kind == "float":
+                env_types[dest] = I1_TYPE
+                return (
+                    FCmpInst(
+                        dest=dest,
+                        pred=pred,
+                        ty=ty,
+                        lhs=parse_operand(parts[0], ty),
+                        rhs=parse_operand(parts[1], ty),
+                        fast_math_flags=fmf,
+                        loc=loc,
+                        ir_line=ir_line,
+                    ),
+                    None,
+                )
 
     # --- Select ---
     m_sel = re.match(r"^select(?=$|[\s,(\[{<\"%@!#])\s*(.+)$", rhs)
@@ -3143,12 +3301,13 @@ def _parse_instruction(
                     true_val=parse_operand(t_rest, t_ty),
                     false_val=parse_operand(f_rest, f_ty),
                     loc=loc,
+                    ir_line=ir_line,
                 ),
                 None,
             )
 
-    # --- Casts (zext / sext / trunc / ptrtoint / inttoptr / addrspacecast / bitcast) ---
-    if dest is not None and m_op and m_op.group(1) in _CAST_OPS:
+    # --- Casts (int/ptr/float casts: zext/sext/trunc/.../sitofp/uitofp/fpext/fptrunc) ---
+    if dest is not None and m_op and m_op.group(1) in (_CAST_OPS | _FP_CAST_OPS):
         op = m_op.group(1)
         rest = re.sub(r"^(?:(?:nneg|nuw|nsw)(?=$|[\s,(\[{<\"%@!#])\s*)+", "", m_op.group(2))
         src_ty, after_src = _consume_llvm_type(rest, type_defs=type_defs)
@@ -3485,10 +3644,87 @@ def _parse_instruction(
                         None,
                     )
 
-                # 2) Recognized LLVM scalar intrinsics
+                # 1c) Mover floating-point contract markers (isfinite / positive / nonneg)
+                if len(args) == 1:
+                    fp_direct_map: dict[
+                        str,
+                        tuple[
+                            Literal[
+                                "requires_isfinite",
+                                "prove_isfinite",
+                                "requires_positive",
+                                "prove_positive",
+                                "requires_nonneg",
+                                "prove_nonneg",
+                            ],
+                            bool,
+                        ],
+                    ] = {
+                        "__mover_requires_isfinite": ("requires_isfinite", False),
+                        "__mover_requires_isfinite_ptr": ("requires_isfinite", True),
+                        "__mover_prove_isfinite": ("prove_isfinite", False),
+                        "__mover_prove_isfinite_ptr": ("prove_isfinite", True),
+                        "__mover_requires_positive": ("requires_positive", False),
+                        "__mover_requires_positive_ptr": ("requires_positive", True),
+                        "__mover_prove_positive": ("prove_positive", False),
+                        "__mover_prove_positive_ptr": ("prove_positive", True),
+                        "__mover_requires_nonneg": ("requires_nonneg", False),
+                        "__mover_requires_nonneg_ptr": ("requires_nonneg", True),
+                        "__mover_prove_nonneg": ("prove_nonneg", False),
+                        "__mover_prove_nonneg_ptr": ("prove_nonneg", True),
+                    }
+                    # Strip optional PTX-safe `__<dtype>_<width>` mangling suffix emitted by
+                    # `mojo/mover/contracts.mojo` to avoid LLVM signature conflicts when a
+                    # single module uses float contracts on multiple SIMD types.
+                    fp_callee = _FP_SIMD_SUFFIX_RE.sub("", callee) if "::" not in callee else callee
+                    if fp_callee in fp_direct_map:
+                        fp_kind, is_ptr = fp_direct_map[fp_callee]
+                        return (
+                            FPContractInst(
+                                kind=fp_kind,
+                                val=args[0],
+                                is_ptr_elems=is_ptr,
+                                loc=loc,
+                                ir_line=ir_line,
+                            ),
+                            None,
+                        )
+                    fp_axiom_specs: tuple[
+                        tuple[
+                            str,
+                            Literal["axiom_isfinite", "axiom_positive", "axiom_nonneg"],
+                            bool,
+                        ],
+                        ...,
+                    ] = (
+                        ("__mover_axiom_isfinite_ptr", "axiom_isfinite", True),
+                        ("__mover_axiom_isfinite", "axiom_isfinite", False),
+                        ("__mover_axiom_positive_ptr", "axiom_positive", True),
+                        ("__mover_axiom_positive", "axiom_positive", False),
+                        ("__mover_axiom_nonneg_ptr", "axiom_nonneg", True),
+                        ("__mover_axiom_nonneg", "axiom_nonneg", False),
+                    )
+                    for fp_prefix, fp_ax_kind, fp_is_ptr in fp_axiom_specs:
+                        fp_reason = _extract_axiom_reason(fp_callee, fp_prefix)
+                        if fp_reason is not None:
+                            return (
+                                FPContractInst(
+                                    kind=fp_ax_kind,
+                                    val=args[0],
+                                    is_ptr_elems=fp_is_ptr,
+                                    reason=fp_reason,
+                                    loc=loc,
+                                    ir_line=ir_line,
+                                ),
+                                None,
+                            )
+
+                # 2) Recognized LLVM scalar/FP intrinsics
                 if dest is not None:
                     for prefix, intr_name in _INTRINSIC_PREFIXES.items():
                         if callee.startswith(prefix):
+                            if intr_name == "fp_rsqrt" and ".ftz." in callee:
+                                intr_name = "fp_rsqrt_ftz"
                             env_types[dest] = ret_ty
                             return (
                                 IntrinsicInst(
@@ -3497,6 +3733,7 @@ def _parse_instruction(
                                     ty=ret_ty,
                                     args=tuple(args),
                                     loc=loc,
+                                    ir_line=ir_line,
                                 ),
                                 None,
                             )
@@ -4290,7 +4527,37 @@ def parse_llvm_ir(ir_text: str, target_source: str | None = None) -> VIRModule:
             src_file = _unescape_llvm_quoted(m_sf.group(1))
             break
 
-    module = VIRModule(source_file=src_file)
+    shared_globals_set: set[str] = set()
+    external_shared_globals_set: set[str] = set()
+    global_aligns: dict[str, int] = {}
+    for line in lines:
+        if "addrspace" not in line or "@" not in line:
+            continue
+        clean_g = _strip_llvm_comment(line)
+        m_g = re.match(r'^\s*(@(?:"[^"]*"|[A-Za-z0-9_.$-]+))\s*=\s*(.+)$', clean_g)
+        if m_g is None:
+            continue
+        g_name, g_rhs = m_g.group(1), m_g.group(2)
+        if re.search(
+            r"\baddrspace\s*\(\s*3\s*\)\s+(?:unnamed_addr\s+|local_unnamed_addr\s+)?(?:constant|global)\b",
+            g_rhs,
+        ):
+            shared_globals_set.add(g_name)
+            g_prefix = g_rhs.split("addrspace", 1)[0]
+            if re.search(r"\bexternal\b", g_prefix):
+                external_shared_globals_set.add(g_name)
+            m_al = re.search(r",\s*align\s+(\d+)\b", g_rhs)
+            if m_al is not None:
+                al_val = int(m_al.group(1))
+                if al_val >= 2 and (al_val & (al_val - 1)) == 0:
+                    global_aligns[g_name] = al_val
+
+    module = VIRModule(
+        source_file=src_file,
+        global_aligns=global_aligns,
+        shared_globals=frozenset(shared_globals_set),
+        external_shared_globals=frozenset(external_shared_globals_set),
+    )
 
     i = 0
     n = len(lines)

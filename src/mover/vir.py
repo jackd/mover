@@ -56,12 +56,13 @@ ProofObligation = ObligationResult
 
 @dataclass(frozen=True)
 class VIRType:
-    """Simplified value type relevant to scalar/index verification."""
+    """Simplified value type relevant to scalar/index/float verification."""
 
-    kind: Literal["int", "ptr", "struct", "void", "other"]
-    bits: int = 64  # Only meaningful when kind == "int" (e.g. 1, 8, 16, 32, 64)
+    kind: Literal["int", "float", "ptr", "struct", "void", "other"]
+    bits: int = 64  # Bit width for int (1..64) or float (16, 32, 64)
     fields: tuple[VIRType, ...] = ()  # Only meaningful when kind == "struct"
     raw: str = ""
+    vec_lanes: int = 1  # > 1 for SIMD vector types (e.g. `<4 x float>`)
 
 
 I1_TYPE = VIRType(kind="int", bits=1)
@@ -73,19 +74,22 @@ OTHER_TYPE = VIRType(kind="other", bits=0)
 
 @dataclass(frozen=True)
 class Operand:
-    """Either an SSA value name (e.g. '%2') or an integer/bool constant."""
+    """Either an SSA value name (e.g. '%2') or an integer/bool/float constant."""
 
     var: str | None = None
     const_int: int | None = None
+    const_float: float | None = None
     ty: VIRType = I64_TYPE
 
     @property
     def is_const(self) -> bool:
-        return self.const_int is not None
+        return self.const_int is not None or self.const_float is not None
 
     def __str__(self) -> str:
         if self.const_int is not None:
             return str(self.const_int)
+        if self.const_float is not None:
+            return str(self.const_float)
         return self.var or "<undef>"
 
 
@@ -126,6 +130,7 @@ class SelectInst:
     true_val: Operand
     false_val: Operand
     loc: SourceLoc | None = None
+    ir_line: int = 0
 
 
 @dataclass(frozen=True)
@@ -161,10 +166,74 @@ class InsertValueInst:
 @dataclass(frozen=True)
 class IntrinsicInst:
     dest: str
-    name: str  # smax, smin, umax, umin, abs
+    name: str  # smax, smin, umax, umin, abs, fp_sqrt, fp_maxnum, ...
     ty: VIRType
     args: tuple[Operand, ...]
     loc: SourceLoc | None = None
+    ir_line: int = 0
+
+
+@dataclass(frozen=True)
+class FPBinOpInst:
+    """Floating-point binary instruction (`fadd`, `fsub`, `fmul`, `fdiv`, `frem`)."""
+
+    dest: str
+    op: str
+    ty: VIRType
+    lhs: Operand
+    rhs: Operand
+    fast_math_flags: tuple[str, ...] = ()
+    loc: SourceLoc | None = None
+    ir_line: int = 0
+
+
+@dataclass(frozen=True)
+class FPUnaryInst:
+    """Floating-point unary instruction (`fneg`)."""
+
+    dest: str
+    op: str
+    ty: VIRType
+    val: Operand
+    fast_math_flags: tuple[str, ...] = ()
+    loc: SourceLoc | None = None
+    ir_line: int = 0
+
+
+@dataclass(frozen=True)
+class FCmpInst:
+    """Floating-point comparison instruction (`fcmp <pred> <ty> <lhs>, <rhs>`)."""
+
+    dest: str
+    pred: str
+    ty: VIRType
+    lhs: Operand
+    rhs: Operand
+    fast_math_flags: tuple[str, ...] = ()
+    loc: SourceLoc | None = None
+    ir_line: int = 0
+
+
+@dataclass(frozen=True)
+class FPContractInst:
+    """A `mover` floating-point contract marker (`isfinite`, `positive`, `nonneg`)."""
+
+    kind: Literal[
+        "requires_isfinite",
+        "prove_isfinite",
+        "axiom_isfinite",
+        "requires_positive",
+        "prove_positive",
+        "axiom_positive",
+        "requires_nonneg",
+        "prove_nonneg",
+        "axiom_nonneg",
+    ]
+    val: Operand
+    is_ptr_elems: bool = False
+    reason: str = ""
+    loc: SourceLoc | None = None
+    ir_line: int = 0
 
 
 @dataclass(frozen=True)
@@ -259,6 +328,10 @@ Instruction = (
     | InsertValueInst
     | GepInst
     | IntrinsicInst
+    | FPBinOpInst
+    | FPUnaryInst
+    | FCmpInst
+    | FPContractInst
     | DivergentMarkInst
     | ContractInst
     | PtrContractInst
@@ -271,6 +344,7 @@ Instruction = (
 class BrTerm:
     target: str
     loc: SourceLoc | None = None
+    ir_line: int = 0
 
 
 @dataclass(frozen=True)
@@ -329,3 +403,6 @@ class VIRFunction:
 class VIRModule:
     source_file: str
     functions: dict[str, VIRFunction] = field(default_factory=dict)
+    global_aligns: dict[str, int] = field(default_factory=dict)
+    shared_globals: frozenset[str] = frozenset()
+    external_shared_globals: frozenset[str] = frozenset()

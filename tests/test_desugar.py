@@ -768,3 +768,54 @@ def test_pure_tab_indented_functions_compile_and_verify_in_mojo(tmp_path: Path) 
     rep_bad = verify_file(bad_file, desugar_comments=True, cache_dir=tmp_path / "cache_tab_bad")
     assert not rep_bad.ok
     assert rep_bad.failed_count == 1
+
+
+def test_desugar_float_directives_and_validation() -> None:
+    """F13 float directives (`isfinite`/`positive`/`nonneg`) desugar cleanly and fail closed."""
+    src = (
+        "# @requires_isfinite(x)\n"
+        "# @requires_positive(eps)\n"
+        "# @requires_nonneg(s)\n"
+        "def f(x: Float32, eps: Float32, s: Float32) -> Float32:\n"
+        "    # @prove_isfinite(x)\n"
+        "    # @prove_positive(eps)\n"
+        "    # @prove_nonneg(s)\n"
+        '    # @axiom_isfinite["host finite"](x)\n'
+        '    # @axiom_positive["host positive"](eps)\n'
+        '    # @axiom_nonneg["host nonneg"](s)\n'
+        "    return x + eps + s\n"
+    )
+    res = desugar_mojo_source(src, source_name="fp_dirs.mojo")
+    assert res.directive_count == 9
+    header = res.source.splitlines()[0]
+    for sym in (
+        "requires_isfinite",
+        "prove_isfinite",
+        "axiom_isfinite",
+        "requires_positive",
+        "prove_positive",
+        "axiom_positive",
+        "requires_nonneg",
+        "prove_nonneg",
+        "axiom_nonneg",
+    ):
+        assert sym in header
+    assert "    requires_isfinite(x)" in res.source
+    assert "    requires_positive(eps)" in res.source
+    assert "    requires_nonneg(s)" in res.source
+    assert "    prove_isfinite(x)" in res.source
+    assert '    axiom_isfinite["host finite"](x)' in res.source
+    assert '    axiom_positive["host positive"](eps)' in res.source
+    assert '    axiom_nonneg["host nonneg"](s)' in res.source
+
+    # Fail closed on missing axiom reason or wrong arity.
+    with pytest.raises(ValueError, match="axiom_isfinite"):
+        desugar_mojo_source(
+            "def g(x: Float32):\n    # @axiom_isfinite(x)\n    pass\n",
+            source_name="bad_fp_ax.mojo",
+        )
+    with pytest.raises(ValueError, match="requires_isfinite"):
+        desugar_mojo_source(
+            "def g(x: Float32):\n    # @requires_isfinite[16](x)\n    pass\n",
+            source_name="bad_fp_req.mojo",
+        )

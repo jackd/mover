@@ -20,9 +20,14 @@ import pytest
 
 from mover.cli import main as cli_main
 from mover.ir_lower import (
+    IRLoweringError,
+    compile_llvm_ir_to_asm,
     downgrade_llvm_ir_for_opt20,
     lower_llvm_ir,
     optimize_llvm_ir,
+    validate_host_mcpu,
+    validate_loop_unroll,
+    validate_mcpu,
     verify_llvm_ir_syntax,
 )
 from mover.llvm_parser import parse_llvm_ir
@@ -34,8 +39,10 @@ from mover.prover import (
     ProvenModuleFacts,
     verify_module,
 )
+from mover.vir import BrTerm
 
 FIXTURES = Path(__file__).parent / "fixtures"
+MAX_KERNELS = Path(__file__).resolve().parents[1] / "benchmarks" / "max_kernels"
 HAS_MAX = importlib.util.find_spec("max") is not None
 HAS_LLVM20 = shutil.which("opt-20") is not None and shutil.which("llc-20") is not None
 HAS_CLANG = any(shutil.which(c) is not None for c in ("clang", "clang-20", "cc"))
@@ -479,3 +486,301 @@ declare void @llvm.nvvm.barrier.cta.sync.aligned.all(i32)
     assert "declare void @llvm.nvvm.barrier.sync(i32)" in downgraded
     if HAS_LLVM20:
         verify_llvm_ir_syntax(downgraded)
+
+
+def test_mcpu_override_strips_host_target_attrs_and_isolates_gpu() -> None:
+    """Explicit host `--mcpu` override strips pinned target attrs; GPU modules are never touched."""
+    host_ir = (
+        'target triple = "x86_64-unknown-linux-gnu"\n\n'
+        "define dso_local i64 @add_one(i64 %x) #0 {\n"
+        "  %r = add i64 %x, 1\n"
+        "  ret i64 %r\n"
+        "}\n\n"
+        'attributes #0 = { nounwind "target-cpu"="skylake-avx512" '
+        '"target-features"="+avx512f,+avx2" "tune-cpu"="skylake-avx512" }\n'
+    )
+    host_facts = ProvenModuleFacts(
+        functions={"add_one": ProvenFunctionFacts(linkage_name="add_one", display_name="add_one")}
+    )
+
+    # Default mcpu="native" keeps existing host target attributes intact.
+    res_native = lower_llvm_ir(host_ir, host_facts, mcpu="native")
+    assert '"target-cpu"="skylake-avx512"' in res_native.ir_text
+    assert '"target-features"="+avx512f,+avx2"' in res_native.ir_text
+
+    # Explicit mcpu="generic" rewrites target-cpu and strips target-features/tune-cpu.
+    res_generic = lower_llvm_ir(host_ir, host_facts, mcpu="generic")
+    assert '"target-cpu"="generic"' in res_generic.ir_text
+    assert '"target-cpu"="skylake-avx512"' not in res_generic.ir_text
+    assert '"target-features"' not in res_generic.ir_text
+    assert '"tune-cpu"' not in res_generic.ir_text
+    assert "nounwind" in res_generic.ir_text
+    assert '"no-builtin-memcpy"' in res_generic.ir_text
+
+    if HAS_LLVM20:
+        verify_llvm_ir_syntax(res_generic.ir_text)
+        opt_ir = optimize_llvm_ir(res_generic.ir_text, opt_level=3, mcpu="generic")
+        asm_text = compile_llvm_ir_to_asm(opt_ir, opt_level=3, mcpu="generic")
+        assert "add_one" in asm_text
+
+    # GPU NVPTX module MUST preserve its sm_80 target attributes and ignore host mcpu.
+    gpu_ir = (
+        'target triple = "nvptx64-nvidia-cuda"\n\n'
+        "define ptx_kernel void @gpu_noop(ptr %p) #0 {\n"
+        "entry:\n"
+        "  %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()\n"
+        "  ret void\n"
+        "}\n\n"
+        "declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()\n"
+        'attributes #0 = { convergent norecurse "target-cpu"="sm_80" '
+        '"target-features"="+ptx81,+sm_80" "tune-cpu"="sm_80" }\n'
+    )
+    gpu_facts = ProvenModuleFacts(
+        functions={
+            "gpu_noop": ProvenFunctionFacts(linkage_name="gpu_noop", display_name="gpu_noop")
+        }
+    )
+    res_gpu = lower_llvm_ir(gpu_ir, gpu_facts, mcpu="generic")
+    assert '"target-cpu"="sm_80"' in res_gpu.ir_text
+    assert '"target-features"="+ptx81,+sm_80"' in res_gpu.ir_text
+    if HAS_LLVM20:
+        verify_llvm_ir_syntax(res_gpu.ir_text)
+        opt_gpu = optimize_llvm_ir(res_gpu.ir_text, opt_level=3, mcpu="native")
+        ptx = compile_llvm_ir_to_asm(
+            opt_gpu, opt_level=3, target_accelerator="sm_80", mcpu="native"
+        )
+        assert ".visible .entry gpu_noop" in ptx
+
+
+def test_mcpu_validation_rejects_invalid_values() -> None:
+    """Invalid `--mcpu` values fail closed (syntax errors, flag injection, unrecognized CPU)."""
+    for bad in ("", "   ", "-mcpu=evil", "bad cpu", "help", "HELP"):
+        with pytest.raises(ValueError):
+            validate_mcpu(bad)
+
+    if HAS_LLVM20:
+        with pytest.raises(ValueError, match="Unrecognized host CPU"):
+            validate_host_mcpu("not_a_real_cpu_xyz")
+        ir = 'target triple = "x86_64-unknown-linux-gnu"\ndefine i32 @f() { ret i32 0 }\n'
+        with pytest.raises(IRLoweringError):
+            optimize_llvm_ir(ir, opt_level=3, mcpu="not_a_real_cpu_xyz")
+        with pytest.raises(IRLoweringError):
+            compile_llvm_ir_to_asm(ir, opt_level=3, mcpu="not_a_real_cpu_xyz")
+
+
+def test_br_term_ir_line_and_loop_backedge_facts() -> None:
+    """`BrTerm.ir_line` is populated by parser and exported in `loop_backedge_lines`."""
+    ir = """\
+source_filename = "loop_test.mojo"
+
+define dso_local i64 @sum_loop(i64 %n) !dbg !4 {
+entry:
+  br label %header
+header:
+  %i = phi i64 [ 0, %entry ], [ %next, %latch ]
+  %cond = icmp slt i64 %i, %n
+  br i1 %cond, label %latch, label %exit
+latch:
+  %next = add nsw i64 %i, 1
+  br label %header
+exit:
+  ret i64 %i
+}
+
+!llvm.dbg.cu = !{!0}
+!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1)
+!1 = !DIFile(filename: "loop_test.mojo", directory: "/tmp")
+!4 = distinct !DISubprogram(name: "sum_loop", file: !1, line: 1)
+"""
+    mod = parse_llvm_ir(ir, target_source="/tmp/loop_test.mojo")
+    fn = mod.functions["sum_loop"]
+    latch_blk = fn.block_map()["latch"]
+    assert isinstance(latch_blk.terminator, BrTerm)
+    assert latch_blk.terminator.ir_line == 12
+
+    report = verify_module(mod, collect_facts=True)
+    assert report.proven_facts is not None
+    fn_facts = report.proven_facts.functions["sum_loop"]
+    assert 12 in fn_facts.loop_backedge_lines
+
+
+def test_loop_unroll_metadata_disable_count_and_duplicate_guard() -> None:
+    """`!llvm.loop.unroll.{disable,count}` emission, comment preservation, and duplicate guard."""
+    for bad in ("", "0", "-1", "abc", "1.5", "+2", " 2 "):
+        with pytest.raises(ValueError, match="Invalid --loop-unroll"):
+            validate_loop_unroll(bad)
+
+    ir = """\
+source_filename = "unroll_unit.mojo"
+
+define dso_local i64 @loop_two(i64 %n) {
+entry:
+  br label %hdr1
+hdr1:
+  %i = phi i64 [ 0, %entry ], [ %ni, %hdr1 ]
+  %ni = add i64 %i, 1
+  %c1 = icmp slt i64 %ni, %n
+  br i1 %c1, label %hdr1, label %hdr2 ; backedge comment
+hdr2:
+  %j = phi i64 [ 0, %hdr1 ], [ %nj, %hdr2 ]
+  %nj = add i64 %j, 1
+  %c2 = icmp slt i64 %nj, %n
+  br i1 %c2, label %hdr2, label %exit, !llvm.loop !9
+exit:
+  ret i64 %nj
+}
+
+!9 = distinct !{!9, !10}
+!10 = !{!"llvm.loop.unroll.disable"}
+"""
+    facts = ProvenModuleFacts(
+        functions={
+            "loop_two": ProvenFunctionFacts(
+                linkage_name="loop_two",
+                display_name="loop_two",
+                loop_backedge_lines={10, 15},
+            )
+        }
+    )
+
+    # auto -> no metadata emitted
+    res_auto = lower_llvm_ir(ir, facts, loop_unroll="auto")
+    assert res_auto.stats.loop_unroll_hints_added == 0
+
+    # disable -> emitted on line 10 (keeping trailing comment), skipped on line 15 (guard)
+    res_dis = lower_llvm_ir(ir, facts, loop_unroll="disable")
+    assert res_dis.stats.loop_unroll_hints_added == 1
+    assert ", !llvm.loop !11 ; backedge comment" in res_dis.ir_text
+    assert "!11 = distinct !{!11, !12}" in res_dis.ir_text
+    assert '!12 = !{!"llvm.loop.unroll.disable"}' in res_dis.ir_text
+    # Line 15 kept its single !llvm.loop !9 without duplication.
+    assert "label %exit, !llvm.loop !9\n" in res_dis.ir_text
+    if HAS_LLVM20:
+        verify_llvm_ir_syntax(res_dis.ir_text)
+
+    # count -> emitted with i32 4
+    res_cnt = lower_llvm_ir(ir, facts, loop_unroll="4")
+    assert res_cnt.stats.loop_unroll_hints_added == 1
+    assert '!12 = !{!"llvm.loop.unroll.count", i32 4}' in res_cnt.ir_text
+    if HAS_LLVM20:
+        verify_llvm_ir_syntax(res_cnt.ir_text)
+
+
+@pytest.mark.skipif(not (HAS_MAX and HAS_LLVM20), reason="requires max and llvm-20")
+@pytest.mark.parametrize("kernel_name", ["max_gpu_softmax.mojo", "max_gpu_rmsnorm.mojo"])
+def test_e2e_gpu_loop_unroll_sm80_ptx(
+    tmp_path: Path,
+    kernel_name: str,
+) -> None:
+    """Offline `sm_80` PTX lowering with `--loop-unroll disable|2` on real MAX GPU kernels."""
+    cache = tmp_path / "cache"
+    for unroll_mode in ("disable", "2"):
+        out_ptx = tmp_path / f"{Path(kernel_name).stem}_{unroll_mode}.ptx"
+        rep = lower_verified(
+            MAX_KERNELS / kernel_name,
+            out_ptx,
+            emit="asm",
+            desugar_comments=True,
+            target_accelerator="sm_80",
+            loop_unroll=unroll_mode,
+            cache_dir=cache,
+        )
+        assert rep.verification.ok
+        assert rep.stats.loop_unroll_hints_added >= 1
+        assert out_ptx.exists()
+        ptx_text = out_ptx.read_text(encoding="utf-8")
+        assert ".visible .entry" in ptx_text
+
+
+def test_lower_fp_fast_math_flags_preserves_existing_and_strips_markers() -> None:
+    """F13 lowering attaches `nnan`/`ninf` per-line, preserves `contract`, skips `fast`,
+    strips `__mover_*_{isfinite,positive,nonneg}` with 0 `@llvm.assume`, and passes opt-20.
+    """
+    ir = """\
+define float @fp_fmf_lower(float %x, float %y) {
+entry:
+  call void @__mover_requires_isfinite(float %x)
+  call void @__mover_axiom_positive_hex_706f73(float %y)
+  %a = fadd contract float %x, %y
+  %b = fneg float %x
+  %c = fcmp ogt float %x, %y
+  %s = select i1 %c, float %b, float %y
+  %m = call float @llvm.maxnum.f32(float %x, float %y)
+  %already_fast = fadd fast float %x, %y
+  %already_nnan = fmul nnan contract float %x, %y
+  ret float %m
+}
+
+declare void @__mover_requires_isfinite(float)
+declare void @__mover_axiom_positive_hex_706f73(float)
+declare float @llvm.maxnum.f32(float, float)
+"""
+    facts = ProvenModuleFacts(
+        functions={
+            "fp_fmf_lower": ProvenFunctionFacts(
+                linkage_name="fp_fmf_lower",
+                display_name="fp_fmf_lower",
+                ir_define_line=1,
+                fp_fast_math_flags={
+                    5: ("nnan",),
+                    6: ("nnan", "ninf"),
+                    7: ("nnan", "ninf"),
+                    8: ("nnan", "ninf"),
+                    9: ("nnan", "ninf"),
+                    10: ("nnan",),
+                    11: ("nnan",),
+                },
+            )
+        }
+    )
+    res = lower_llvm_ir(ir, facts)
+    assert "@__mover_" not in res.ir_text
+    assert "@llvm.assume" not in res.ir_text
+    assert "%a = fadd nnan contract float %x, %y" in res.ir_text
+    assert "%b = fneg nnan ninf float %x" in res.ir_text
+    assert "%c = fcmp nnan ninf ogt float %x, %y" in res.ir_text
+    assert "%s = select nnan ninf i1 %c, float %b, float %y" in res.ir_text
+    assert "%m = call nnan ninf float @llvm.maxnum.f32(float %x, float %y)" in res.ir_text
+    # `fast` already present -> untouched; `nnan` already present -> no duplicate.
+    assert "%already_fast = fadd fast float %x, %y" in res.ir_text
+    assert "%already_nnan = fmul nnan contract float %x, %y" in res.ir_text
+    assert res.stats.fp_fast_math_added == 5
+    if HAS_LLVM20:
+        verify_llvm_ir_syntax(res.ir_text)
+
+
+def test_lower_strips_mangled_simd_fp_markers() -> None:
+    """Mangled `__<dtype>_<width>` float markers and declares are stripped with 0 `@llvm.assume`."""
+    ir = """\
+define float @mixed_fp_markers(float %x, double %y, <4 x float> %v) {
+entry:
+  call void @__mover_requires_isfinite__float32_1(float %x)
+  call void @__mover_requires_positive__float64_1(double %y)
+  call void @__mover_axiom_isfinite_hex_6f6b__float32_4(<4 x float> %v)
+  %n = fneg float %x
+  call void @__mover_prove_isfinite__float32_1(float %n)
+  ret float %n
+}
+
+declare void @__mover_requires_isfinite__float32_1(float)
+declare void @__mover_requires_positive__float64_1(double)
+declare void @__mover_axiom_isfinite_hex_6f6b__float32_4(<4 x float>)
+declare void @__mover_prove_isfinite__float32_1(float)
+"""
+    facts = ProvenModuleFacts(
+        functions={
+            "mixed_fp_markers": ProvenFunctionFacts(
+                linkage_name="mixed_fp_markers",
+                display_name="mixed_fp_markers",
+                ir_define_line=1,
+                fp_fast_math_flags={6: ("nnan", "ninf")},
+            )
+        }
+    )
+    res = lower_llvm_ir(ir, facts)
+    assert "@__mover_" not in res.ir_text
+    assert "@llvm.assume" not in res.ir_text
+    assert "%n = fneg nnan ninf float %x" in res.ir_text
+    assert res.stats.fp_fast_math_added == 1
+    if HAS_LLVM20:
+        verify_llvm_ir_syntax(res.ir_text)

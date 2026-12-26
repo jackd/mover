@@ -49,6 +49,15 @@ _MOVER_DIRECTIVES = frozenset(
         "axiom_disjoint",
         "requires_disjoint_slices",
         "prove_disjoint_slices",
+        "requires_isfinite",
+        "prove_isfinite",
+        "axiom_isfinite",
+        "requires_positive",
+        "prove_positive",
+        "axiom_positive",
+        "requires_nonneg",
+        "prove_nonneg",
+        "axiom_nonneg",
     }
 )
 
@@ -59,12 +68,18 @@ _SIG_LEVEL_DIRECTIVES = frozenset(
         "requires_nonnull",
         "requires_disjoint",
         "requires_disjoint_slices",
+        "requires_isfinite",
+        "requires_positive",
+        "requires_nonneg",
         "ensures",
         "gpu_launch_bounds",
         "axiom",
         "axiom_aligned",
         "axiom_nonnull",
         "axiom_disjoint",
+        "axiom_isfinite",
+        "axiom_positive",
+        "axiom_nonneg",
     }
 )
 
@@ -95,11 +110,13 @@ _KNOWN_MOJO_DECORATORS = frozenset(
 
 # Single physical line so `res.source.splitlines()[0]` exposes all imported symbols.
 _MOVER_IMPORT_LINE = (
-    "from mover import axiom, axiom_aligned, axiom_disjoint, axiom_nonnull, "
-    "ensures, ensuring, gpu_launch_bounds, invariant, mark_divergent, "
-    "prove, prove_aligned, prove_disjoint, prove_disjoint_slices, prove_nonnull, "
-    "requires, requires_aligned, requires_disjoint, requires_disjoint_slices, "
-    "requires_nonnull"
+    "from mover import axiom, axiom_aligned, axiom_disjoint, axiom_isfinite, "
+    "axiom_nonneg, axiom_nonnull, axiom_positive, ensures, ensuring, "
+    "gpu_launch_bounds, invariant, mark_divergent, prove, prove_aligned, "
+    "prove_disjoint, prove_disjoint_slices, prove_isfinite, prove_nonneg, "
+    "prove_nonnull, prove_positive, requires, requires_aligned, "
+    "requires_disjoint, requires_disjoint_slices, requires_isfinite, "
+    "requires_nonneg, requires_nonnull, requires_positive"
 )
 
 
@@ -581,6 +598,12 @@ def _rewrite_directive_strict(
         "mark_divergent",
         "requires_nonnull",
         "prove_nonnull",
+        "requires_isfinite",
+        "prove_isfinite",
+        "requires_positive",
+        "prove_positive",
+        "requires_nonneg",
+        "prove_nonneg",
     ):
         if s.startswith("["):
             raise _err(
@@ -692,7 +715,13 @@ def _rewrite_directive_strict(
         )
         return f"axiom_aligned[{align_expr}, {reason_lit}]({ptr_expr})", None
 
-    if kind in ("axiom_nonnull", "axiom_disjoint"):
+    if kind in (
+        "axiom_nonnull",
+        "axiom_disjoint",
+        "axiom_isfinite",
+        "axiom_positive",
+        "axiom_nonneg",
+    ):
         b_inner, p_inner = _parse_bracket_and_paren_call(
             s, source_name=source_name, lineno=lineno, directive=kind
         )
@@ -707,7 +736,7 @@ def _rewrite_directive_strict(
             b_args[0], source_name=source_name, lineno=lineno, directive=kind
         )
         p_args = _split_top_level_commas(p_inner)
-        expected_arity = 1 if kind == "axiom_nonnull" else 2
+        expected_arity = 2 if kind == "axiom_disjoint" else 1
         if len(p_args) != expected_arity:
             raise _err(
                 source_name,

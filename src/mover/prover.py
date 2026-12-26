@@ -39,6 +39,13 @@ from mover.divergence import (
     analyze_divergent_assumes,
     find_divergent_contract_lines,
 )
+from mover.fp_analysis import (
+    FPRequiresSummary,
+    analyze_function_fp,
+    extract_fn_fp_requires,
+    is_exact_fp_state_condition,
+    summarize_fn_write_params,
+)
 from mover.lints import analyze_pure_fn_assumes, is_pure_value_function
 from mover.llvm_parser import (
     _CONSUME_PTR_RE,
@@ -73,6 +80,10 @@ from mover.vir import (
     ContractInst,
     DivergentMarkInst,
     ExtractValueInst,
+    FCmpInst,
+    FPBinOpInst,
+    FPContractInst,
+    FPUnaryInst,
     GepInst,
     ICmpInst,
     InsertValueInst,
@@ -190,6 +201,10 @@ class ProvenFunctionFacts:
     disjoint_slice_scopes: tuple[DisjointSliceScopeFact, ...] = ()
     # 1-indexed IR lines of warp-divergent contract markers (suppress `@llvm.assume`)
     divergent_ir_lines: set[int] = field(default_factory=set)
+    # 1-indexed IR lines of natural-loop backedge terminators (`BrTerm` / `CondBrTerm`)
+    loop_backedge_lines: set[int] = field(default_factory=set)
+    # 1-indexed IR line of an FP op -> proven fast-math flags (`("nnan",)` / `("nnan", "ninf")`)
+    fp_fast_math_flags: dict[int, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass
@@ -765,6 +780,7 @@ class _SymbolicEnv:
     struct_cond_undef_fields: dict[tuple[str, tuple[int, ...]], _CondUndefExpr] = field(
         default_factory=dict
     )
+    smem_window_base: z3.BitVecRef | None = None
 
     def copy(self) -> _SymbolicEnv:
         return _SymbolicEnv(
@@ -784,6 +800,7 @@ class _SymbolicEnv:
             undef_vars=set(self.undef_vars),
             cond_undef_vars=dict(self.cond_undef_vars),
             struct_cond_undef_fields=dict(self.struct_cond_undef_fields),
+            smem_window_base=self.smem_window_base,
         )
 
 
@@ -816,6 +833,7 @@ class _FunctionSummary:
     )
     contract_dep_params: set[int] = field(default_factory=set)
     contract_dep_agg_leaves: set[tuple[int, tuple[int, ...]]] = field(default_factory=set)
+    fp_requires: list[FPRequiresSummary] = field(default_factory=list)
     has_internal_undef_contract: bool = False
 
 
@@ -947,7 +965,7 @@ def _is_undef_var(v: str | None) -> bool:
 
 
 def _is_undef_operand(op: Operand) -> bool:
-    return op.const_int is None and _is_undef_var(op.var)
+    return op.const_int is None and op.const_float is None and _is_undef_var(op.var)
 
 
 def _is_may_undef_operand(op: Operand, env: _SymbolicEnv) -> bool:
@@ -1777,13 +1795,45 @@ def _eval_pure_inst(
             s_off = _get_ptr_offset(inst.val, env, fresh)
             s_root = env.ptr_root_addrs.get(src_key, src_addr)
             _clear_undef_dest(inst.dest, env)
-            env.ptr_bases[inst.dest] = s_base
-            env.ptr_offsets[inst.dest] = s_off
+            generic_spaces = ("", "ptr", "ptr addrspace(0)")
             if inst.src_ty.raw in _FLAT64_PTR_SPACES and inst.dst_ty.raw in _FLAT64_PTR_SPACES:
+                env.ptr_bases[inst.dest] = s_base
+                env.ptr_offsets[inst.dest] = s_off
                 env.values[inst.dest] = src_addr
                 env.ptr_root_addrs[inst.dest] = s_root
-            else:
+            elif inst.src_ty.raw == "ptr addrspace(3)" and inst.dst_ty.raw in generic_spaces:
+                win = (
+                    env.smem_window_base
+                    if env.smem_window_base is not None
+                    else fresh.bv(64, tag="smem_win")
+                )
+                env.ptr_bases[inst.dest] = s_base
+                env.ptr_offsets[inst.dest] = s_off
+                env.values[inst.dest] = win + src_addr
+                env.ptr_root_addrs[inst.dest] = win + s_root
+            elif inst.src_ty.raw in generic_spaces and inst.dst_ty.raw == "ptr addrspace(3)":
+                win = (
+                    env.smem_window_base
+                    if env.smem_window_base is not None
+                    else fresh.bv(64, tag="smem_win")
+                )
+                env.ptr_bases[inst.dest] = s_base
+                env.ptr_offsets[inst.dest] = s_off
+                env.values[inst.dest] = src_addr - win
+                env.ptr_root_addrs[inst.dest] = s_root - win
+            elif (
+                inst.src_ty.raw == "ptr addrspace(3)" and inst.dst_ty.raw == "ptr addrspace(1)"
+            ) or (inst.src_ty.raw == "ptr addrspace(1)" and inst.dst_ty.raw == "ptr addrspace(3)"):
+                # Disjoint hardware address spaces: never equate addresses, bases, or offsets.
                 env.values[inst.dest] = fresh.for_type(inst.dst_ty, tag="cast")
+                env.ptr_bases[inst.dest] = fresh.bv(64, tag="cast_base")
+                env.ptr_offsets[inst.dest] = fresh.bv(64, tag="cast_off")
+                env.ptr_root_addrs.pop(inst.dest, None)
+            else:
+                env.ptr_bases[inst.dest] = s_base
+                env.ptr_offsets[inst.dest] = s_off
+                env.values[inst.dest] = fresh.for_type(inst.dst_ty, tag="cast")
+                env.ptr_root_addrs.pop(inst.dest, None)
         else:
             _clear_undef_dest(inst.dest, env)
             if _is_tracked_agg_type(inst.dst_ty):
@@ -2152,6 +2202,16 @@ def _eval_pure_inst(
         else:
             _clear_undef_dest(inst.dest, env)
             env.values[inst.dest] = fresh.for_type(inst.ty, tag="intr")
+        return
+
+    if isinstance(inst, (FPBinOpInst, FPUnaryInst)):
+        _clear_undef_dest(inst.dest, env)
+        env.values[inst.dest] = fresh.for_type(inst.ty, tag="fp")
+        return
+
+    if isinstance(inst, FCmpInst):
+        _clear_undef_dest(inst.dest, env)
+        env.values[inst.dest] = fresh.for_type(I1_TYPE, tag="fcmp")
         return
 
     if isinstance(inst, UnknownInst) and inst.dest is not None:
@@ -3632,9 +3692,12 @@ def _minimize_bv_counterexample(
 
 
 def _inst_dest_type(inst: Instruction) -> tuple[str, VIRType] | None:
-    if isinstance(inst, (PhiInst, BinOpInst, SelectInst, ExtractValueInst, IntrinsicInst)):
+    if isinstance(
+        inst,
+        (PhiInst, BinOpInst, FPBinOpInst, FPUnaryInst, SelectInst, ExtractValueInst, IntrinsicInst),
+    ):
         return inst.dest, inst.ty
-    if isinstance(inst, ICmpInst):
+    if isinstance(inst, (ICmpInst, FCmpInst)):
         return inst.dest, I1_TYPE
     if isinstance(inst, CastInst):
         return inst.dest, inst.dst_ty
@@ -3653,11 +3716,11 @@ def _inst_operand_vars(inst: Instruction) -> list[str]:
     ops: list[Operand] = []
     if isinstance(inst, PhiInst):
         ops.extend(op for op, _ in inst.incoming)
-    elif isinstance(inst, (BinOpInst, ICmpInst)):
+    elif isinstance(inst, (BinOpInst, ICmpInst, FPBinOpInst, FCmpInst)):
         ops.extend((inst.lhs, inst.rhs))
     elif isinstance(inst, SelectInst):
         ops.extend((inst.cond, inst.true_val, inst.false_val))
-    elif isinstance(inst, CastInst):
+    elif isinstance(inst, (CastInst, FPUnaryInst, FPContractInst)):
         ops.append(inst.val)
     elif isinstance(inst, ExtractValueInst):
         ops.append(inst.agg)
@@ -3984,12 +4047,13 @@ class ModuleVerifier:
         # Pass 3: Flag any function with `requires` that had zero verified internal callers.
         for fn in user_fns:
             summary = self._summaries[fn.name]
-            if summary.requires_formulas and fn.name not in self._called_functions:
+            total_reqs = len(summary.requires_formulas) + len(summary.fp_requires)
+            if total_reqs > 0 and fn.name not in self._called_functions:
                 self.report.entrypoint_preconditions.append(
                     EntrypointPrecondition(
                         function=_user_fn_display_name(fn.display_name),
                         loc=self._norm_loc(fn.loc),
-                        requires_count=len(summary.requires_formulas),
+                        requires_count=total_reqs,
                     )
                 )
 
@@ -4103,6 +4167,21 @@ class ModuleVerifier:
 
     def _extract_fn_signature_facts(self, fn: VIRFunction) -> ProvenFunctionFacts:
         """Derive sound parameter/return LLVM attributes from `fn`'s entry contracts."""
+        loop_backedge_lines: set[int] = set()
+        bmap = fn.block_map()
+        for header, loop in _find_natural_loops(fn).items():
+            for pred_lbl in loop.backedge_preds:
+                pred_blk = bmap.get(pred_lbl)
+                if pred_blk is None or pred_blk.terminator is None:
+                    continue
+                term = pred_blk.terminator
+                if (isinstance(term, BrTerm) and term.target == header and term.ir_line > 0) or (
+                    isinstance(term, CondBrTerm)
+                    and (term.true_target == header or term.false_target == header)
+                    and term.ir_line > 0
+                ):
+                    loop_backedge_lines.add(term.ir_line)
+
         facts = ProvenFunctionFacts(
             linkage_name=fn.name,
             display_name=fn.display_name,
@@ -4110,6 +4189,7 @@ class ModuleVerifier:
             ir_end_line=fn.ir_end_line,
             is_pure_value_fn=_is_pure_value_fn_ws_safe(fn),
             divergent_ir_lines=find_divergent_contract_lines(fn),
+            loop_backedge_lines=loop_backedge_lines,
         )
         summary = self._summaries.get(fn.name)
         if summary is None or _has_unparsed_reachable_terminator(fn):
@@ -4973,6 +5053,95 @@ class ModuleVerifier:
                     unsigned_names.add(name)
         return fallback, unsigned_names
 
+    def _fn_uses_addrspace3(self, fn: VIRFunction) -> tuple[bool, list[str]]:
+        """Detect whether `fn` uses `ptr addrspace(3)` and return referenced shared globals."""
+        uses_as3 = any(p.ty.kind == "ptr" and p.ty.raw == "ptr addrspace(3)" for p in fn.params)
+        shared_set = self.module.shared_globals
+        used_globals: list[str] = []
+        seen_globals: set[str] = set()
+
+        def _check_op(op: Operand | None, force_as3: bool = False) -> None:
+            nonlocal uses_as3
+            if op is None:
+                return
+            is_as3 = force_as3 or op.ty.raw == "ptr addrspace(3)"
+            if is_as3:
+                uses_as3 = True
+            if op.var and op.var.startswith("@") and (is_as3 or op.var in shared_set):
+                uses_as3 = True
+                if op.var not in seen_globals:
+                    seen_globals.add(op.var)
+                    used_globals.append(op.var)
+
+        for blk in fn.blocks:
+            for inst in blk.instructions:
+                if isinstance(inst, GepInst):
+                    _check_op(inst.base)
+                elif isinstance(inst, CastInst):
+                    if (
+                        inst.src_ty.raw == "ptr addrspace(3)"
+                        or inst.dst_ty.raw == "ptr addrspace(3)"
+                    ):
+                        uses_as3 = True
+                    _check_op(inst.val, force_as3=(inst.src_ty.raw == "ptr addrspace(3)"))
+                elif isinstance(inst, PtrContractInst):
+                    _check_op(inst.ptr_a)
+                    _check_op(inst.ptr_b)
+                elif isinstance(inst, CallInst):
+                    for arg in inst.args:
+                        _check_op(arg)
+                elif isinstance(inst, UnknownInst) and "addrspace(3)" in inst.raw:
+                    uses_as3 = True
+                    as3_g_re = r'ptr\s+addrspace\(3\)\s+(@(?:"[^"]*"|[A-Za-z0-9_.$-]+))'
+                    for m_g in re.finditer(as3_g_re, inst.raw):
+                        g_name = m_g.group(1)
+                        if g_name not in seen_globals:
+                            seen_globals.add(g_name)
+                            used_globals.append(g_name)
+        return uses_as3, used_globals
+
+    def _initial_addrspace_constraints(
+        self, fn: VIRFunction, env: _SymbolicEnv, used_shared_globals: list[str]
+    ) -> list[z3.BoolRef]:
+        """Build entry constraints for `ptr addrspace(3)` window alignment and disjointness."""
+        pcs: list[z3.BoolRef] = []
+        if env.smem_window_base is not None:
+            # PTX `cvta.shared.u64` maps shared memory into a 4096-byte page-aligned generic window.
+            pcs.append((env.smem_window_base & z3.BitVecVal(4095, 64)) == z3.BitVecVal(0, 64))
+
+        as3_params: list[str] = []
+        as1_params: list[str] = []
+        for p in fn.params:
+            if p.ty.kind != "ptr":
+                continue
+            p_key = normalize_local_ssa_name(p.name)
+            if p.ty.raw == "ptr addrspace(3)":
+                as3_params.append(p_key)
+            elif p.ty.raw == "ptr addrspace(1)":
+                as1_params.append(p_key)
+
+        for p3 in as3_params:
+            for p1 in as1_params:
+                pcs.append(env.ptr_bases[p3] != env.ptr_bases[p1])
+
+        for i_g, g_name in enumerate(used_shared_globals):
+            g_align = self.module.global_aligns.get(g_name, 0)
+            if g_align >= 2 and g_name in env.values:
+                pcs.append(
+                    (_as_bv(env.values[g_name], 64) & z3.BitVecVal(g_align - 1, 64))
+                    == z3.BitVecVal(0, 64)
+                )
+            for p1 in as1_params:
+                pcs.append(env.ptr_bases[g_name] != env.ptr_bases[p1])
+            for g_other in used_shared_globals[i_g + 1 :]:
+                if (
+                    g_name not in self.module.external_shared_globals
+                    and g_other not in self.module.external_shared_globals
+                ):
+                    pcs.append(env.ptr_bases[g_name] != env.ptr_bases[g_other])
+
+        return pcs
+
     def _make_initial_env(
         self, fn: VIRFunction, tag_prefix: str = "arg"
     ) -> tuple[_SymbolicEnv, list[Z3Val]]:
@@ -4998,6 +5167,16 @@ class ModuleVerifier:
                 ptr_offsets[p_key] = self.fresh.bv(64, tag=f"{tag_prefix}_off{idx}")
                 ptr_root_addrs[p_key] = _as_bv(sym, 64)
                 named_inputs[f"addr({friendly})"] = sym
+
+        uses_as3, used_shared_globals = self._fn_uses_addrspace3(fn)
+        smem_window_base = self.fresh.bv(64, tag=f"{tag_prefix}_smem_win") if uses_as3 else None
+        for g_idx, g_name in enumerate(used_shared_globals):
+            g_addr = self.fresh.bv(64, tag=f"{tag_prefix}_smem_g{g_idx}")
+            values[g_name] = g_addr
+            ptr_bases[g_name] = self.fresh.bv(64, tag=f"{tag_prefix}_smem_gbase{g_idx}")
+            ptr_offsets[g_name] = z3.BitVecVal(0, 64)
+            ptr_root_addrs[g_name] = g_addr
+
         return (
             _SymbolicEnv(
                 values=values,
@@ -5009,6 +5188,7 @@ class ModuleVerifier:
                 struct_ptr_bases={},
                 param_display_names=param_display_names,
                 unsigned_inputs=unsigned_inputs,
+                smem_window_base=smem_window_base,
             ),
             param_syms,
         )
@@ -5048,6 +5228,42 @@ class ModuleVerifier:
                 visits=req_visits,
                 depth=0,
             )
+        fp_requires = extract_fn_fp_requires(fn)
+        fp_def_map: dict[str, Instruction] = {}
+        for blk in fn.blocks:
+            for inst in blk.instructions:
+                inst_dest = getattr(inst, "dest", None)
+                if isinstance(inst_dest, str) and inst_dest:
+                    fp_def_map[inst_dest] = inst
+        fp_param_names = {normalize_local_ssa_name(p.name) for p in fn.params}
+        fp_covered_locs = {r.loc for r in fp_requires if r.label == "requires(fp_cmp)"}
+        if fn.blocks and fp_covered_locs:
+            # Only pop `req_by_loc[loc]` when EVERY `requires` contract at `loc` is
+            # logically equivalent to its extracted `FPState`s (preventing a stronger
+            # `requires` sharing `loc=None` from being dropped).
+            non_exact_locs: set[SourceLoc | None] = set()
+            exact_insts: list[ContractInst] = []
+            for blk in fn.blocks:
+                for inst in blk.instructions:
+                    if (
+                        isinstance(inst, PtrContractInst)
+                        and _ptr_contract_role(inst.kind) == "requires"
+                    ):
+                        non_exact_locs.add(inst.loc)
+                    elif isinstance(inst, ContractInst) and inst.kind == "requires":
+                        if (
+                            blk is fn.blocks[0]
+                            and inst.loc in fp_covered_locs
+                            and is_exact_fp_state_condition(inst.cond, fp_def_map, fp_param_names)
+                        ):
+                            exact_insts.append(inst)
+                        else:
+                            non_exact_locs.add(inst.loc)
+            for inst in exact_insts:
+                if inst.loc not in non_exact_locs:
+                    req_by_loc.pop(inst.loc, None)
+                    collected_req_ids.add(id(inst))
+
         all_req_insts: list[ContractInst | PtrContractInst] = [
             inst
             for blk in fn.blocks
@@ -5181,6 +5397,7 @@ class ModuleVerifier:
             may_return_undef=may_return_undef_box[0],
             has_unreachable=has_unreachable,
             struct_return_summaries=struct_return_summaries,
+            fp_requires=fp_requires,
         )
 
     def _get_any_summary(self, callee_name: str) -> _FunctionSummary | None:
@@ -6320,6 +6537,12 @@ class ModuleVerifier:
             and inst.kind.endswith("_aligned")
             and inst.align > 0
         ]
+        _, used_shared_globals = self._fn_uses_addrspace3(fn)
+        smem_aligns = [
+            self.module.global_aligns[g]
+            for g in used_shared_globals
+            if self.module.global_aligns.get(g, 0) >= 8
+        ]
         has_ptrtoint = any(
             isinstance(inst, CastInst) and inst.op == "ptrtoint"
             for blk in fn.blocks
@@ -6330,13 +6553,14 @@ class ModuleVerifier:
             for blk in fn.blocks
             for inst in blk.instructions
         )
+        all_aligns = [*align_contracts, *(smem_aligns if self._fn_has_any_contracts else [])]
         self._fn_has_align_contracts = collect_body and (
-            bool(align_contracts) or (has_ptrtoint and self._fn_has_any_contracts)
+            bool(all_aligns) or (has_ptrtoint and self._fn_has_any_contracts)
         )
         self._fn_max_contract_align = (
-            max([*align_contracts, 64])
+            max([*all_aligns, 64])
             if (has_ptrtoint and self._fn_has_any_contracts)
-            else (max(align_contracts) if align_contracts else 16)
+            else (max(all_aligns) if all_aligns else 16)
         )
         self._fn_has_div_rem = collect_body and any(
             isinstance(inst, BinOpInst) and inst.op in ("sdiv", "srem") and inst.ir_line > 0
@@ -6388,6 +6612,7 @@ class ModuleVerifier:
             bmap = fn.block_map()
             fn_ipdom = _compute_ipdom(fn)
             env, _ = self._make_initial_env(fn, tag_prefix="arg")
+            init_pc = self._initial_addrspace_constraints(fn, env, used_shared_globals)
             path_counter = [0]
             self._exec_block(
                 fn=fn,
@@ -6399,7 +6624,7 @@ class ModuleVerifier:
                 block_label=fn.blocks[0].label,
                 prev_label=None,
                 env=env,
-                pc=[],
+                pc=init_pc,
                 active_loops=set(),
                 path_counter=path_counter,
             )
@@ -6607,8 +6832,101 @@ class ModuleVerifier:
                     ),
                 )
 
-        fn_ok = all(ob.status == "PROVEN" for ob in self.report.obligations[obs_start:])
+        # Run sound IEEE-754 abstract-interpretation pass for F13 float contracts & FMF.
         fn_sum = self._summaries.get(fn.name)
+        fp_disjoint_pairs: set[tuple[str, str]] = set()
+        if fn_facts is not None and fn_facts.param_noalias:
+            noalias_list = sorted(fn_facts.param_noalias)
+            for idx_a in range(len(noalias_list)):
+                for idx_b in range(idx_a + 1, len(noalias_list)):
+                    pa = fn.params[noalias_list[idx_a]].name
+                    pb = fn.params[noalias_list[idx_b]].name
+                    fp_disjoint_pairs.add((pa, pb))
+                    fp_disjoint_pairs.add((pb, pa))
+
+        callee_fp_reqs: dict[str, list[FPRequiresSummary]] = {
+            cname: csum.fp_requires for cname, csum in self._summaries.items() if csum.fp_requires
+        }
+
+        param_name_to_idx_fp = {p.name: i for i, p in enumerate(fn.params)}
+
+        def _query_int_sign_for_fp(op: Operand, is_unsigned: bool) -> tuple[bool, bool, bool]:
+            if op.var is None:
+                return False, is_unsigned, False
+            p_idx = param_name_to_idx_fp.get(op.var)
+            if p_idx is None:
+                return False, is_unsigned, False
+            if fn_facts is not None and p_idx in fn_facts.param_ranges:
+                bits_r, lo_inc, hi_exc = fn_facts.param_ranges[p_idx]
+                smin = -(1 << (bits_r - 1))
+                smax = (1 << (bits_r - 1)) - 1
+                hi_inc = smax if hi_exc == smin else (hi_exc - 1)
+                if lo_inc <= hi_inc:
+                    is_pos = lo_inc > 0
+                    is_nonneg = is_unsigned or lo_inc >= 0
+                    fits_half = (
+                        (lo_inc >= 0 and hi_inc <= 65504)
+                        if is_unsigned
+                        else (lo_inc >= -65504 and hi_inc <= 65504)
+                    )
+                    return is_pos, is_nonneg, fits_half
+            if fn_sum is not None and p_idx < len(fn_sum.summary_param_syms):
+                sym = fn_sum.summary_param_syms[p_idx]
+                assumps = [
+                    *(f for f, _ in fn_sum.requires_formulas),
+                    *fn_sum.entry_axiom_formulas,
+                ]
+                if assumps and isinstance(sym, z3.BitVecRef):
+                    bits = sym.size()
+                    zero = z3.BitVecVal(0, bits)
+                    if is_unsigned:
+                        is_pos = self._check_entails(assumps, z3.UGT(sym, zero))
+                        is_nonneg = True
+                        fits_half = (
+                            self._check_entails(assumps, z3.ULE(sym, z3.BitVecVal(65504, bits)))
+                            if bits > 16
+                            else False
+                        )
+                    else:
+                        is_pos = self._check_entails(assumps, sym > zero)
+                        is_nonneg = is_pos or self._check_entails(assumps, sym >= zero)
+                        fits_half = (
+                            self._check_entails(
+                                assumps,
+                                z3.And(
+                                    sym >= z3.BitVecVal(-65504, bits),
+                                    sym <= z3.BitVecVal(65504, bits),
+                                ),
+                            )
+                            if bits > 16
+                            else False
+                        )
+                    return is_pos, is_nonneg, fits_half
+            return False, is_unsigned, False
+
+        fp_fn_disp = _user_fn_display_name(fn.display_name)
+        callee_written_params: dict[str, set[int] | None] = {
+            cname: summarize_fn_write_params(cfn)
+            for cname, cfn in self.module.functions.items()
+            if cfn.blocks
+        }
+        fp_res = analyze_function_fp(
+            fn,
+            fn_display_name=fp_fn_disp,
+            disjoint_ptr_pairs=fp_disjoint_pairs,
+            callee_fp_requires=callee_fp_reqs,
+            callee_written_params=callee_written_params,
+            query_int_sign=_query_int_sign_for_fp,
+            norm_loc=self._norm_loc,
+        )
+        for fp_ob in fp_res.obligations:
+            self.report.obligations.append(fp_ob)
+        for ax_reason, ax_loc, _ax_detail in fp_res.axioms:
+            self.report.axioms.append(
+                AxiomRecord(function=fp_fn_disp, loc=ax_loc, reason=ax_reason)
+            )
+
+        fn_ok = all(ob.status == "PROVEN" for ob in self.report.obligations[obs_start:])
         if fn_sum is not None:
             fn_sum.ensures_verified = fn_ok and not self._fn_facts_truncated
         if (
@@ -6661,6 +6979,7 @@ class ModuleVerifier:
                         )
                     )
             fn_facts.disjoint_slice_scopes = tuple(scopes)
+            fn_facts.fp_fast_math_flags = dict(fp_res.fp_fast_math_flags)
             self.report.proven_facts.functions[fn.name] = fn_facts
 
     def _has_any_tainted_call_arg(

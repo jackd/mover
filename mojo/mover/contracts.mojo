@@ -420,3 +420,262 @@ def prove_disjoint_slices[
             len(s1) == 0 or len(s2) == 0 or a1 <= b0 or b1 <= a0,
             "mover.prove_disjoint_slices violated",
         )
+
+
+# ---------------------------------------------------------------------------
+# Floating-Point Value & Buffer Contracts (lowered to per-instruction `nnan`/`ninf`)
+# ---------------------------------------------------------------------------
+
+
+def _fp_simd_suffix[dtype: DType, width: Int]() -> String:
+    """PTX-safe mangled suffix `__<dtype>_<width>` to avoid external_call signature collisions."""
+    return "__" + String(dtype) + "_" + String(width)
+
+
+@always_inline
+def requires_isfinite(x: SIMD):
+    """Precondition: floating-point value/vector `x` is finite (not NaN, not +/-Inf)."""
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = "__mover_requires_isfinite" + _fp_simd_suffix[x.dtype, x.length]()
+        external_call[sym, NoneType](x)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert((x - x).eq(0).reduce_and(), "mover.requires_isfinite violated")
+
+
+@always_inline
+def requires_isfinite[T: AnyType, origin: Origin](p: Pointer[T, origin]):
+    """Precondition: floating-point elements loaded through `p` are finite."""
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_requires_isfinite_ptr", NoneType](p)
+
+
+@always_inline
+def requires_isfinite[T: AnyType, origin: Origin](s: Span[T, origin]):
+    """Precondition: floating-point elements in Span `s` are finite."""
+    requires_isfinite(s.unsafe_ptr())
+
+
+@always_inline
+def prove_isfinite(x: SIMD):
+    """Obligation: prove floating-point value/vector `x` is finite."""
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = "__mover_prove_isfinite" + _fp_simd_suffix[x.dtype, x.length]()
+        external_call[sym, NoneType](x)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert((x - x).eq(0).reduce_and(), "mover.prove_isfinite violated")
+
+
+@always_inline
+def prove_isfinite[T: AnyType, origin: Origin](p: Pointer[T, origin]):
+    """Obligation: prove floating-point elements loaded through `p` are finite."""
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_prove_isfinite_ptr", NoneType](p)
+
+
+@always_inline
+def prove_isfinite[T: AnyType, origin: Origin](s: Span[T, origin]):
+    """Obligation: prove floating-point elements in Span `s` are finite."""
+    prove_isfinite(s.unsafe_ptr())
+
+
+@always_inline
+def axiom_isfinite[reason: StringLiteral](x: SIMD):
+    """Audited trust-boundary axiom: floating-point value/vector `x` is finite."""
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = (
+            _ptx_safe_axiom_symbol("__mover_axiom_isfinite_hex_", String(reason))
+            + _fp_simd_suffix[x.dtype, x.length]()
+        )
+        external_call[sym, NoneType](x)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert((x - x).eq(0).reduce_and(), "mover.axiom_isfinite violated")
+
+
+@always_inline
+def axiom_isfinite[
+    reason: StringLiteral, T: AnyType, origin: Origin
+](p: Pointer[T, origin]):
+    """Audited trust-boundary axiom: floating-point elements loaded through `p` are finite."""
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = _ptx_safe_axiom_symbol(
+            "__mover_axiom_isfinite_ptr_hex_", String(reason)
+        )
+        external_call[sym, NoneType](p)
+
+
+@always_inline
+def axiom_isfinite[
+    reason: StringLiteral, T: AnyType, origin: Origin
+](s: Span[T, origin]):
+    """Audited trust-boundary axiom: floating-point elements in Span `s` are finite."""
+    axiom_isfinite[reason](s.unsafe_ptr())
+
+
+@always_inline
+def requires_positive(x: SIMD):
+    """Precondition: floating-point value/vector `x` is finite and strictly > 0.0."""
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = "__mover_requires_positive" + _fp_simd_suffix[x.dtype, x.length]()
+        external_call[sym, NoneType](x)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(
+            ((x - x).eq(0) & x.gt(0)).reduce_and(), "mover.requires_positive violated"
+        )
+
+
+@always_inline
+def requires_positive[T: AnyType, origin: Origin](p: Pointer[T, origin]):
+    """Precondition: floating-point elements loaded through `p` are finite and > 0.0."""
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_requires_positive_ptr", NoneType](p)
+
+
+@always_inline
+def requires_positive[T: AnyType, origin: Origin](s: Span[T, origin]):
+    """Precondition: floating-point elements in Span `s` are finite and > 0.0."""
+    requires_positive(s.unsafe_ptr())
+
+
+@always_inline
+def prove_positive(x: SIMD):
+    """Obligation: prove floating-point value/vector `x` is finite and strictly > 0.0."""
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = "__mover_prove_positive" + _fp_simd_suffix[x.dtype, x.length]()
+        external_call[sym, NoneType](x)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(
+            ((x - x).eq(0) & x.gt(0)).reduce_and(), "mover.prove_positive violated"
+        )
+
+
+@always_inline
+def prove_positive[T: AnyType, origin: Origin](p: Pointer[T, origin]):
+    """Obligation: prove floating-point elements loaded through `p` are finite and > 0.0."""
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_prove_positive_ptr", NoneType](p)
+
+
+@always_inline
+def prove_positive[T: AnyType, origin: Origin](s: Span[T, origin]):
+    """Obligation: prove floating-point elements in Span `s` are finite and > 0.0."""
+    prove_positive(s.unsafe_ptr())
+
+
+@always_inline
+def axiom_positive[reason: StringLiteral](x: SIMD):
+    """Audited trust-boundary axiom: floating-point value/vector `x` is finite and > 0.0."""
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = (
+            _ptx_safe_axiom_symbol("__mover_axiom_positive_hex_", String(reason))
+            + _fp_simd_suffix[x.dtype, x.length]()
+        )
+        external_call[sym, NoneType](x)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(
+            ((x - x).eq(0) & x.gt(0)).reduce_and(), "mover.axiom_positive violated"
+        )
+
+
+@always_inline
+def axiom_positive[
+    reason: StringLiteral, T: AnyType, origin: Origin
+](p: Pointer[T, origin]):
+    """Audited trust-boundary axiom: floating-point elements through `p` are finite and > 0.0."""
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = _ptx_safe_axiom_symbol(
+            "__mover_axiom_positive_ptr_hex_", String(reason)
+        )
+        external_call[sym, NoneType](p)
+
+
+@always_inline
+def axiom_positive[
+    reason: StringLiteral, T: AnyType, origin: Origin
+](s: Span[T, origin]):
+    """Audited trust-boundary axiom: floating-point elements in Span `s` are finite and > 0.0."""
+    axiom_positive[reason](s.unsafe_ptr())
+
+
+@always_inline
+def requires_nonneg(x: SIMD):
+    """Precondition: floating-point value/vector `x` is finite and >= 0.0."""
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = "__mover_requires_nonneg" + _fp_simd_suffix[x.dtype, x.length]()
+        external_call[sym, NoneType](x)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(
+            ((x - x).eq(0) & x.ge(0)).reduce_and(), "mover.requires_nonneg violated"
+        )
+
+
+@always_inline
+def requires_nonneg[T: AnyType, origin: Origin](p: Pointer[T, origin]):
+    """Precondition: floating-point elements loaded through `p` are finite and >= 0.0."""
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_requires_nonneg_ptr", NoneType](p)
+
+
+@always_inline
+def requires_nonneg[T: AnyType, origin: Origin](s: Span[T, origin]):
+    """Precondition: floating-point elements in Span `s` are finite and >= 0.0."""
+    requires_nonneg(s.unsafe_ptr())
+
+
+@always_inline
+def prove_nonneg(x: SIMD):
+    """Obligation: prove floating-point value/vector `x` is finite and >= 0.0."""
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = "__mover_prove_nonneg" + _fp_simd_suffix[x.dtype, x.length]()
+        external_call[sym, NoneType](x)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(
+            ((x - x).eq(0) & x.ge(0)).reduce_and(), "mover.prove_nonneg violated"
+        )
+
+
+@always_inline
+def prove_nonneg[T: AnyType, origin: Origin](p: Pointer[T, origin]):
+    """Obligation: prove floating-point elements loaded through `p` are finite and >= 0.0."""
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_prove_nonneg_ptr", NoneType](p)
+
+
+@always_inline
+def prove_nonneg[T: AnyType, origin: Origin](s: Span[T, origin]):
+    """Obligation: prove floating-point elements in Span `s` are finite and >= 0.0."""
+    prove_nonneg(s.unsafe_ptr())
+
+
+@always_inline
+def axiom_nonneg[reason: StringLiteral](x: SIMD):
+    """Audited trust-boundary axiom: floating-point value/vector `x` is finite and >= 0.0."""
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = (
+            _ptx_safe_axiom_symbol("__mover_axiom_nonneg_hex_", String(reason))
+            + _fp_simd_suffix[x.dtype, x.length]()
+        )
+        external_call[sym, NoneType](x)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(
+            ((x - x).eq(0) & x.ge(0)).reduce_and(), "mover.axiom_nonneg violated"
+        )
+
+
+@always_inline
+def axiom_nonneg[
+    reason: StringLiteral, T: AnyType, origin: Origin
+](p: Pointer[T, origin]):
+    """Audited trust-boundary axiom: floating-point elements through `p` are finite and >= 0.0."""
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = _ptx_safe_axiom_symbol(
+            "__mover_axiom_nonneg_ptr_hex_", String(reason)
+        )
+        external_call[sym, NoneType](p)
+
+
+@always_inline
+def axiom_nonneg[
+    reason: StringLiteral, T: AnyType, origin: Origin
+](s: Span[T, origin]):
+    """Audited trust-boundary axiom: floating-point elements in Span `s` are finite and >= 0.0."""
+    axiom_nonneg[reason](s.unsafe_ptr())

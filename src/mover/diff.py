@@ -8,7 +8,12 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from mover.ir_lower import LoweringStats
+from mover.ir_lower import (
+    LoweringStats,
+    validate_host_mcpu,
+    validate_loop_unroll,
+    validate_mcpu,
+)
 from mover.pipeline import (
     MojoCompileError,
     _prepare_source,
@@ -370,8 +375,16 @@ def diff_verified(
     include_lower: bool = False,
     forbid_axioms: bool = False,
     deny_warnings: bool = False,
+    mcpu: str | None = "native",
+    loop_unroll: str = "auto",
 ) -> CodegenDiffReport:
     """Verify `source` and compare `-O{opt_level}` assembly (`off` vs `assume` [vs `lower`])."""
+    validate_loop_unroll(loop_unroll)
+    if target_accelerator is None:
+        validate_host_mcpu(mcpu)
+    else:
+        validate_mcpu(mcpu)
+
     out_dir = cache_dir if cache_dir is not None else Path.cwd() / ".mover-cache"
     digest = hashlib.sha256(str(source.resolve()).encode()).hexdigest()[:12]
 
@@ -395,6 +408,8 @@ def diff_verified(
             forbid_axioms=forbid_axioms,
             deny_warnings=deny_warnings,
             target_accelerator=target_accelerator,
+            mcpu=mcpu,
+            loop_unroll=loop_unroll,
         )
         report = lower_report.verification
         if not report.passes_policy(forbid_axioms=forbid_axioms, deny_warnings=deny_warnings):

@@ -26,6 +26,7 @@ before running `opt-20 -O<N>` and `llc-20`.
 
 from __future__ import annotations
 
+import functools
 import re
 import shutil
 import struct
@@ -59,6 +60,8 @@ class LoweringStats:
     div_rem_rewrites_applied: int = 0
     noalias_params_added: int = 0
     alias_scopes_added: int = 0
+    loop_unroll_hints_added: int = 0
+    fp_fast_math_added: int = 0
 
     def merge(self, other: LoweringStats) -> None:
         self.functions_lowered += other.functions_lowered
@@ -75,6 +78,8 @@ class LoweringStats:
         self.div_rem_rewrites_applied += other.div_rem_rewrites_applied
         self.noalias_params_added += other.noalias_params_added
         self.alias_scopes_added += other.alias_scopes_added
+        self.loop_unroll_hints_added += other.loop_unroll_hints_added
+        self.fp_fast_math_added += other.fp_fast_math_added
 
 
 @dataclass
@@ -140,6 +145,12 @@ def downgrade_llvm_ir_for_opt20(ir_text: str) -> str:
     # `@llvm.nvvm.barrier.cta.sync.aligned.all(i32)`; rewrite back for LLVM 20
     # so `llc-20` emits native `bar.sync` rather than an unresolved `.extern .func`.
     out = out.replace("@llvm.nvvm.barrier.cta.sync.aligned.all", "@llvm.nvvm.barrier.sync")
+    # LLVM 22 prints canonical quiet NaN literals as `+qnan`/`-qnan` (e.g. from
+    # `Float32(Float8_e4m3fn)` conversions); LLVM 20 expects hex double encoding.
+    out = out.replace("float +qnan", "float 0x7FF8000000000000")
+    out = out.replace("float -qnan", "float 0xFFF8000000000000")
+    out = out.replace("double +qnan", "double 0x7FF8000000000000")
+    out = out.replace("double -qnan", "double 0xFFF8000000000000")
     return out
 
 
@@ -154,6 +165,10 @@ _MOVER_CALL_RE = re.compile(
 _MOVER_DECL_RE = re.compile(r'^\s*declare\s+void\s+@(?:"__mover_[^"]*"|__mover_[^\s(]+)\s*\(')
 _ALIGN_TOKEN_RE = re.compile(r"(,\s*align\s+)\d+")
 _BR_COND_RE = re.compile(r"^(\s*br\s+i1\s+)([^\s,]+)(,\s*label\s+.*)$")
+_BR_ANY_RE = re.compile(r"^\s*br\s+(?:label\s+|i1\s+)")
+_MCPU_SYNTAX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+_LOOP_UNROLL_INT_RE = re.compile(r"^[0-9]+$")
+_TARGET_ATTR_RE = re.compile(r'\s*"(?:target-cpu|target-features|tune-cpu)"="[^"]*"')
 _DIV_REM_RE = re.compile(
     r"^(\s*)(%(?:\"[^\"]+\"|[A-Za-z0-9_.$-]+)\s*=\s*)(sdiv|srem)(\s+exact)?\s+"
     r"(i\d+)\s+([^,\s]+)\s*,\s*([^,\s]+)((?:\s*,\s*![^\n]*)?)\s*$"
@@ -181,6 +196,107 @@ _TAIL_ATTR_REF_RE = re.compile(r"#(\d+)\b")
 _MEM_OP_RE = re.compile(r"\b(?:load|store)\b")
 _PARAM_VAR_RE = re.compile(r"(\s+%[A-Za-z0-9_.$-]+\s*)$")
 _GPU_HW_AXIOM_HEX_PREFIX = "__mover_axiom_hex_4750552068617264776172652067756172616e74656573"
+
+
+def _is_gpu_ir(ir_text: str) -> bool:
+    return (
+        "@llvm.nvvm." in ir_text
+        or "@llvm.amdgcn." in ir_text
+        or 'target triple = "nvptx' in ir_text
+        or 'target triple = "amdgcn' in ir_text
+    )
+
+
+def validate_mcpu(mcpu: str | None) -> str | None:
+    """Validate `--mcpu` syntax (fail-closed against empty, whitespace, or flag injection)."""
+    if mcpu is None:
+        return None
+    if not isinstance(mcpu, str) or not _MCPU_SYNTAX_RE.fullmatch(mcpu) or mcpu.lower() == "help":
+        raise ValueError(
+            f"Invalid --mcpu value {mcpu!r}: "
+            "expected 'native', 'generic', or a valid LLVM CPU name."
+        )
+    return mcpu
+
+
+@functools.lru_cache(maxsize=4)
+def _supported_host_cpus(llc_path: str) -> frozenset[str] | None:
+    """Query `llc` for the recognized host target CPU names (cached per binary)."""
+    ver = subprocess.run([llc_path, "--version"], capture_output=True, text=True, check=False)
+    if ver.returncode != 0:
+        return None
+    m_triple = re.search(r"Default target:\s*(\S+)", ver.stdout + "\n" + ver.stderr)
+    if not m_triple:
+        return None
+    triple = m_triple.group(1)
+    hlp = subprocess.run(
+        [llc_path, f"-mtriple={triple}", "-mcpu=help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    cpus: set[str] = set()
+    for ln in (hlp.stdout + "\n" + hlp.stderr).splitlines():
+        m_cpu = re.match(r"^\s{2,}([A-Za-z0-9._+-]+)\s+-\s+Select\b", ln)
+        if m_cpu:
+            cpus.add(m_cpu.group(1))
+    if not cpus:
+        return None
+    cpus.update({"native", "generic"})
+    return frozenset(cpus)
+
+
+def validate_host_mcpu(mcpu: str | None) -> str | None:
+    """Validate `--mcpu` both syntactically and against local LLVM host target CPUs."""
+    checked = validate_mcpu(mcpu)
+    if checked is None or checked in ("native", "generic"):
+        return checked
+    try:
+        llc_path = str(find_llvm_tool("llc"))
+    except IRLoweringError:
+        return checked
+    supported = _supported_host_cpus(llc_path)
+    if supported is not None and checked not in supported:
+        raise ValueError(
+            f"Unrecognized host CPU for --mcpu={checked!r} (not supported by local LLVM target)."
+        )
+    return checked
+
+
+def validate_loop_unroll(loop_unroll: str) -> str | int:
+    """Validate `--loop-unroll` ('auto', 'disable', or base-10 positive integer >= 1)."""
+    if not isinstance(loop_unroll, str):
+        raise ValueError(
+            f"Invalid --loop-unroll value {loop_unroll!r}: "
+            "expected 'auto', 'disable', or a positive integer >= 1."
+        )
+    if loop_unroll in ("auto", "disable"):
+        return loop_unroll
+    if _LOOP_UNROLL_INT_RE.fullmatch(loop_unroll):
+        val = int(loop_unroll)
+        if val >= 1:
+            return val
+    raise ValueError(
+        f"Invalid --loop-unroll value {loop_unroll!r}: "
+        "expected 'auto', 'disable', or a positive integer >= 1."
+    )
+
+
+def _append_loop_md(line: str, loop_md_id: int) -> str:
+    """Append `, !llvm.loop !<id>` to a branch terminator before any trailing `;` comment."""
+    in_quotes = False
+    comment_idx = -1
+    for i, ch in enumerate(line):
+        if ch == '"':
+            in_quotes = not in_quotes
+        elif ch == ";" and not in_quotes:
+            comment_idx = i
+            break
+    if comment_idx >= 0:
+        code_part = line[:comment_idx].rstrip()
+        comment_part = line[comment_idx:]
+        return f"{code_part}, !llvm.loop !{loop_md_id} {comment_part}"
+    return f"{line.rstrip()}, !llvm.loop !{loop_md_id}"
 
 
 def _extract_arg_ssa(arg: str) -> str | None:
@@ -315,14 +431,28 @@ def _rewrite_mover_marker_call(
         return None, False
 
     # Non-assume markers (divergence tags, postconditions, loop invariants, slice hints,
-    # and GPU hardware coordinate axioms whose ranges already live on sreg intrinsics).
+    # float value/buffer contracts lowered via per-instruction FMF, and GPU hardware
+    # coordinate axioms whose ranges already live on sreg intrinsics).
     if callee in (
         "__mover_divergent",
         "__mover_ensures",
         "__mover_invariant",
         "__mover_requires_disjoint_slices",
         "__mover_prove_disjoint_slices",
-    ) or callee.startswith(_GPU_HW_AXIOM_HEX_PREFIX):
+    ) or callee.startswith(
+        (
+            _GPU_HW_AXIOM_HEX_PREFIX,
+            "__mover_requires_isfinite",
+            "__mover_prove_isfinite",
+            "__mover_axiom_isfinite",
+            "__mover_requires_positive",
+            "__mover_prove_positive",
+            "__mover_axiom_positive",
+            "__mover_requires_nonneg",
+            "__mover_prove_nonneg",
+            "__mover_axiom_nonneg",
+        )
+    ):
         return None, False
 
     args = [a.strip() for a in _split_top_level(raw_args)] if raw_args else []
@@ -421,6 +551,47 @@ def _rewrite_mover_marker_call(
     return None, False
 
 
+_FMF_TOKENS_PATTERN = r"(?:(?:nnan|ninf|nsz|arcp|contract|afn|reassoc|fast)\s+)*"
+_FP_OP_FMF_RE = re.compile(
+    rf"^(\s*(?:%(?:\"[^\"]*\"|[A-Za-z0-9_.$-]+)\s*=\s*)?(?:fadd|fsub|fmul|fdiv|frem|fneg|fcmp)\s+)"
+    rf"({_FMF_TOKENS_PATTERN})(.+)$"
+)
+_FP_SELECT_FMF_RE = re.compile(
+    rf"^(\s*(?:%(?:\"[^\"]*\"|[A-Za-z0-9_.$-]+)\s*=\s*)?select\s+)"
+    rf"({_FMF_TOKENS_PATTERN})"
+    rf"(i1\s+[^,]+,\s*(?:half|bfloat|float|double|<\s*\d+\s*x\s*(?:half|bfloat|float|double)\s*>)\s+.+)$"
+)
+_FP_CALL_FMF_RE = re.compile(
+    rf"^(\s*(?:%(?:\"[^\"]*\"|[A-Za-z0-9_.$-]+)\s*=\s*)?"
+    rf"(?:(?:tail|musttail|notail)\s+)?call\s+)"
+    rf"({_FMF_TOKENS_PATTERN})"
+    rf"((?:half|bfloat|float|double|<\s*\d+\s*x\s*(?:half|bfloat|float|double)\s*>)\s+@.+)$"
+)
+
+
+def _inject_fp_fast_math_flags(line: str, flags: tuple[str, ...]) -> tuple[str, bool]:
+    """Attach proven `nnan`/`ninf` fast-math flags to a single LLVM FP instruction line."""
+    wanted = [f for f in ("nnan", "ninf") if f in flags]
+    if not wanted:
+        return line, False
+
+    m = _FP_OP_FMF_RE.match(line) or _FP_SELECT_FMF_RE.match(line) or _FP_CALL_FMF_RE.match(line)
+    if m is None:
+        return line, False
+
+    prefix, existing_raw, rest = m.groups()
+    existing = existing_raw.split()
+    if "fast" in existing:
+        return line, False
+
+    missing = [f for f in wanted if f not in existing]
+    if not missing:
+        return line, False
+
+    combined = [*missing, *existing]
+    return f"{prefix}{' '.join(combined)} {rest}", True
+
+
 def _attach_no_builtin_memcpy(
     line: str,
     *,
@@ -479,13 +650,21 @@ def _attach_no_builtin_memcpy(
     return f"{head}{new_tail}"
 
 
-def lower_llvm_ir(ir_text: str, facts: ProvenModuleFacts) -> LowerIRResult:
+def lower_llvm_ir(
+    ir_text: str,
+    facts: ProvenModuleFacts,
+    *,
+    mcpu: str | None = "native",
+    loop_unroll: str = "auto",
+) -> LowerIRResult:
     """Apply verified Z3-proven facts to raw LLVM IR and translate syntax for LLVM 20."""
+    validate_mcpu(mcpu)
+    unroll_mode = validate_loop_unroll(loop_unroll)
     lines = ir_text.splitlines()
     out_lines: list[str | None] = list(lines)
     stats = LoweringStats()
     needs_llvm_assume = False
-    is_gpu_module = "@llvm.nvvm." in ir_text or "@llvm.amdgcn." in ir_text
+    is_gpu_module = _is_gpu_ir(ir_text)
     has_llvm_assume_decl = any("@llvm.assume(" in ln and ln.startswith("declare ") for ln in lines)
     needed_cttz_types: set[str] = set()
     fresh_id = 0
@@ -499,11 +678,27 @@ def lower_llvm_ir(ir_text: str, facts: ProvenModuleFacts) -> LowerIRResult:
                 return cand
 
     # Pre-scan existing attribute groups and metadata IDs so all new IDs are collision-free.
+    # When `--mcpu` is explicitly overridden on a host module (non-None, non-"native"), strip
+    # Mojo's pinned `"target-cpu"`, `"target-features"`, and `"tune-cpu"` attributes so the
+    # CLI `-mcpu=<X>` flag takes effect in `opt-20`/`llc-20`. Never touch GPU target attrs.
+    strip_target_attrs = (not is_gpu_module) and (mcpu is not None) and (mcpu != "native")
     attr_groups: dict[int, str] = {}
-    for ln in lines:
+    for ln_idx, ln in enumerate(lines):
         m_attr = _ATTR_GROUP_RE.match(ln)
         if m_attr:
-            attr_groups[int(m_attr.group(1))] = m_attr.group(2)
+            gid = int(m_attr.group(1))
+            body = m_attr.group(2)
+            if strip_target_attrs and _TARGET_ATTR_RE.search(body):
+                cleaned_body = " ".join(_TARGET_ATTR_RE.sub("", body).split())
+                rewritten_body = (
+                    f'{cleaned_body} "target-cpu"="{mcpu}"'
+                    if cleaned_body
+                    else f'"target-cpu"="{mcpu}"'
+                )
+                trailing = ln[m_attr.end() :]
+                out_lines[ln_idx] = f"attributes #{gid} = {{ {rewritten_body} }}{trailing}"
+                body = rewritten_body
+            attr_groups[gid] = body
     next_attr_id = [max(attr_groups, default=-1) + 1]
     cloned_no_memcpy_groups: dict[int | None, int] = {}
     new_attr_lines: list[str] = []
@@ -694,6 +889,22 @@ def lower_llvm_ir(ir_text: str, facts: ProvenModuleFacts) -> LowerIRResult:
                 stats.branches_folded += 1
                 continue
 
+        # 3b) F12: Attach `!llvm.loop.unroll.*` metadata to natural-loop backedges.
+        if unroll_mode != "auto" and ir_line in cur_fn_facts.loop_backedge_lines:
+            cur_line = out_lines[idx]
+            if cur_line is not None and _BR_ANY_RE.match(cur_line) and "!llvm.loop" not in cur_line:
+                loop_id = _alloc_md_id()
+                unroll_id = _alloc_md_id()
+                new_md_lines.append(f"!{loop_id} = distinct !{{!{loop_id}, !{unroll_id}}}")
+                if unroll_mode == "disable":
+                    new_md_lines.append(f'!{unroll_id} = !{{!"llvm.loop.unroll.disable"}}')
+                else:
+                    new_md_lines.append(
+                        f'!{unroll_id} = !{{!"llvm.loop.unroll.count", i32 {unroll_mode}}}'
+                    )
+                out_lines[idx] = _append_loop_md(cur_line, loop_id)
+                stats.loop_unroll_hints_added += 1
+
         # 4) F7: Direct per-instruction `sdiv`/`srem` rewrites (0 `@llvm.assume` calls).
         if ir_line in cur_fn_facts.div_rem_rewrites:
             fact = cur_fn_facts.div_rem_rewrites[ir_line]
@@ -785,6 +996,17 @@ def lower_llvm_ir(ir_text: str, facts: ProvenModuleFacts) -> LowerIRResult:
                         )
                 stats.div_rem_rewrites_applied += 1
 
+        # 5) F13: Attach proven per-instruction `nnan`/`ninf` fast-math flags.
+        if ir_line in cur_fn_facts.fp_fast_math_flags:
+            cur_line = out_lines[idx]
+            if cur_line is not None:
+                rewritten_fp, changed = _inject_fp_fast_math_flags(
+                    cur_line, cur_fn_facts.fp_fast_math_flags[ir_line]
+                )
+                if changed:
+                    out_lines[idx] = rewritten_fp
+                    stats.fp_fast_math_added += 1
+
     final_lines = [ln for ln in out_lines if ln is not None]
 
     # Insert intrinsic declarations (`@llvm.assume`, `@llvm.cttz.iN`) before attributes/metadata.
@@ -866,16 +1088,29 @@ def verify_llvm_ir_syntax(ir_text: str) -> None:
         raise IRLoweringError(f"LLVM IR verifier rejected lowered IR:\n{err}")
 
 
-def optimize_llvm_ir(ir_text: str, *, opt_level: int = 3) -> str:
+def optimize_llvm_ir(
+    ir_text: str,
+    *,
+    opt_level: int = 3,
+    mcpu: str | None = "native",
+) -> str:
     """Run `opt-20 -O<opt_level> -S` on structurally verified LLVM IR."""
+    validate_mcpu(mcpu)
     opt_bin = find_llvm_tool("opt")
+    cmd = [str(opt_bin), f"-O{opt_level}", "-S"]
+    if mcpu is not None and not _is_gpu_ir(ir_text):
+        cmd.append(f"-mcpu={mcpu}")
     proc = subprocess.run(
-        [str(opt_bin), f"-O{opt_level}", "-S"],
+        cmd,
         input=ir_text,
         capture_output=True,
         text=True,
         check=False,
     )
+    if "not a recognized processor" in proc.stderr.lower():
+        raise IRLoweringError(
+            f"LLVM opt -O{opt_level} rejected --mcpu={mcpu!r}:\n{proc.stderr.strip()}"
+        )
     if proc.returncode != 0:
         err = proc.stderr.strip() or proc.stdout.strip() or "opt optimization failed"
         raise IRLoweringError(f"LLVM opt -O{opt_level} failed:\n{err}")
@@ -887,12 +1122,17 @@ def compile_llvm_ir_to_asm(
     *,
     opt_level: int = 3,
     target_accelerator: str | None = None,
+    mcpu: str | None = "native",
 ) -> str:
     """Run `llc-20` on optimized LLVM IR to emit host assembly or NVPTX PTX."""
+    if not target_accelerator:
+        validate_mcpu(mcpu)
     llc_bin = find_llvm_tool("llc")
     cmd = [str(llc_bin), f"-O{opt_level}"]
     if target_accelerator:
         cmd.extend(["-march=nvptx64", f"-mcpu={target_accelerator}"])
+    elif mcpu is not None:
+        cmd.append(f"-mcpu={mcpu}")
     proc = subprocess.run(
         cmd,
         input=ir_text,
@@ -900,6 +1140,9 @@ def compile_llvm_ir_to_asm(
         text=True,
         check=False,
     )
+    if "not a recognized processor" in proc.stderr.lower():
+        eff = target_accelerator or mcpu
+        raise IRLoweringError(f"LLVM llc rejected target CPU {eff!r}:\n{proc.stderr.strip()}")
     if proc.returncode != 0:
         err = proc.stderr.strip() or proc.stdout.strip() or "llc codegen failed"
         raise IRLoweringError(f"LLVM llc codegen failed:\n{err}")
@@ -911,8 +1154,10 @@ def compile_llvm_ir_to_object(
     output: Path,
     *,
     opt_level: int = 3,
+    mcpu: str | None = "native",
 ) -> Path:
     """Run `llc-20 -filetype=obj -relocation-model=pic` on optimized LLVM IR."""
+    validate_mcpu(mcpu)
     llc_bin = find_llvm_tool("llc")
     cmd = [
         str(llc_bin),
@@ -922,6 +1167,8 @@ def compile_llvm_ir_to_object(
         "-o",
         str(output),
     ]
+    if mcpu is not None:
+        cmd.append(f"-mcpu={mcpu}")
     proc = subprocess.run(
         cmd,
         input=ir_text,
@@ -929,6 +1176,11 @@ def compile_llvm_ir_to_object(
         text=True,
         check=False,
     )
+    if "not a recognized processor" in proc.stderr.lower():
+        output.unlink(missing_ok=True)
+        raise IRLoweringError(
+            f"LLVM llc object emission rejected --mcpu={mcpu!r}:\n{proc.stderr.strip()}"
+        )
     if proc.returncode != 0:
         output.unlink(missing_ok=True)
         err = proc.stderr.strip() or proc.stdout.strip() or "llc object emission failed"
