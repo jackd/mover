@@ -191,6 +191,8 @@ def test_cli_lower_emit_obj_json_schema(tmp_path: Path, capsys: pytest.CaptureFi
         "div_rem_rewrites_applied",
         "noalias_params_added",
         "alias_scopes_added",
+        "loop_unroll_hints_added",
+        "fp_fast_math_added",
     }
     assert set(payload["stats"].keys()) == expected_stat_keys
 
@@ -251,3 +253,110 @@ def test_parse_ptx_functions_excludes_fp_div_from_integer_div_count() -> None:
 """
     metrics = parse_ptx_functions(ptx)["rms_kernel"]
     assert metrics.div_insns == 1
+
+
+@pytest.mark.parametrize(
+    "cli_args",
+    [
+        [
+            "lower",
+            str(FIXTURES / "valid_interproc.mojo"),
+            "-o",
+            "out_bad_mcpu.ll",
+            "--mcpu",
+            "not_a_real_cpu_xyz",
+            "--json",
+        ],
+        [
+            "lower",
+            str(FIXTURES / "valid_interproc.mojo"),
+            "-o",
+            "out_empty_mcpu.ll",
+            "--mcpu",
+            "",
+            "--json",
+        ],
+        [
+            "diff",
+            str(FIXTURES / "valid_interproc.mojo"),
+            "--lower",
+            "--mcpu",
+            "not_a_real_cpu_xyz",
+            "--json",
+        ],
+        [
+            "lower",
+            str(FIXTURES / "valid_interproc.mojo"),
+            "-o",
+            "out_bad_unroll0.ll",
+            "--loop-unroll",
+            "0",
+            "--json",
+        ],
+        [
+            "lower",
+            str(FIXTURES / "valid_interproc.mojo"),
+            "-o",
+            "out_bad_unroll_neg.ll",
+            "--loop-unroll",
+            "-1",
+            "--json",
+        ],
+        [
+            "lower",
+            str(FIXTURES / "valid_interproc.mojo"),
+            "-o",
+            "out_bad_unroll_abc.ll",
+            "--loop-unroll",
+            "abc",
+            "--json",
+        ],
+        [
+            "diff",
+            str(FIXTURES / "valid_interproc.mojo"),
+            "--lower",
+            "--loop-unroll",
+            "1.5",
+            "--json",
+        ],
+    ],
+)
+def test_cli_invalid_mcpu_and_loop_unroll_fail_closed_exit2(
+    cli_args: list[str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rc = cli_main(cli_args)
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["passed"] is False
+    assert isinstance(payload["error"], dict)
+    assert payload["error"]["message"]
+
+
+@pytest.mark.skipif(not HAS_LLVM20, reason="requires opt-20 and llc-20")
+def test_cli_lower_mcpu_generic_and_loop_unroll_summary(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    out_ll = tmp_path / "loop_generic.ll"
+    rc = cli_main(
+        [
+            "lower",
+            str(FIXTURES / "valid_loop_ensures.mojo"),
+            "-o",
+            str(out_ll),
+            "--emit",
+            "llvm",
+            "--mcpu",
+            "generic",
+            "--loop-unroll",
+            "disable",
+        ]
+    )
+    assert rc == 0
+    assert out_ll.exists()
+    out_text = capsys.readouterr().out
+    assert "Loop unroll hints:" in out_text
+    ir_text = out_ll.read_text(encoding="utf-8")
+    assert '"target-cpu"="skylake-avx512"' not in ir_text

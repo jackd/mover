@@ -16,9 +16,11 @@ from mover.pipeline import (
     MojoCompileError,
     build_verified,
     lower_verified,
+    suggest_file,
     verify_file,
 )
 from mover.prover import VerificationReport
+from mover.suggest import SuggestReport
 
 
 def _lowering_stats_to_dict(st: LoweringStats) -> dict[str, int]:
@@ -37,6 +39,8 @@ def _lowering_stats_to_dict(st: LoweringStats) -> dict[str, int]:
         "div_rem_rewrites_applied": st.div_rem_rewrites_applied,
         "noalias_params_added": st.noalias_params_added,
         "alias_scopes_added": st.alias_scopes_added,
+        "loop_unroll_hints_added": st.loop_unroll_hints_added,
+        "fp_fast_math_added": st.fp_fast_math_added,
     }
 
 
@@ -215,6 +219,19 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Include Phase 2A verified IR lowering in a 3-way Off -> Assume -> Lower diff.",
     )
+    p_diff.add_argument(
+        "--mcpu",
+        default="native",
+        help="Host target CPU for LLVM lowering/codegen (default: native; e.g. generic).",
+    )
+    p_diff.add_argument(
+        "--loop-unroll",
+        default="auto",
+        help=(
+            "LLVM loop unroll control for natural loops: auto, disable, or positive integer "
+            "(e.g. 2, 4)."
+        ),
+    )
     p_diff.add_argument("--json", dest="as_json", action="store_true")
 
     p_lower = sub.add_parser(
@@ -255,7 +272,47 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Target GPU/accelerator architecture for NVPTX lowering (e.g. sm_75, sm_80, sm_90).",
     )
+    p_lower.add_argument(
+        "--mcpu",
+        default="native",
+        help="Host target CPU for LLVM lowering/codegen (default: native; e.g. generic).",
+    )
+    p_lower.add_argument(
+        "--loop-unroll",
+        default="auto",
+        help=(
+            "LLVM loop unroll control for natural loops: auto, disable, or positive integer "
+            "(e.g. 2, 4)."
+        ),
+    )
     p_lower.add_argument("--json", dest="as_json", action="store_true")
+
+    p_suggest = sub.add_parser(
+        "suggest",
+        help="Read-only analysis proposing minimal contracts to unlock missed optimizations.",
+    )
+    p_suggest.add_argument("source", type=Path, help="Path to the .mojo source file.")
+    p_suggest.add_argument(
+        "-I", "--include", dest="includes", type=Path, action="append", default=[]
+    )
+    p_suggest.add_argument("--timeout-ms", type=int, default=5000)
+    p_suggest.add_argument(
+        "--comments",
+        action="store_true",
+        help="Desugar existing `# @...` comment contracts before scanning.",
+    )
+    p_suggest.add_argument(
+        "--target-accelerator",
+        default=None,
+        help="Target GPU/accelerator architecture (e.g. sm_80, sm_89, sm_90, gfx942).",
+    )
+    p_suggest.add_argument(
+        "--style",
+        choices=("comments", "mojo"),
+        default="comments",
+        help="Output contract syntax style: comments (# @...) or mojo (default: comments).",
+    )
+    p_suggest.add_argument("--json", dest="as_json", action="store_true")
 
     return parser
 
@@ -284,6 +341,8 @@ def main(argv: list[str] | None = None) -> int:
                 include_lower=args.lower,
                 forbid_axioms=args.forbid_axioms,
                 deny_warnings=args.deny_warnings,
+                mcpu=args.mcpu,
+                loop_unroll=args.loop_unroll,
             )
             passed = diff_report.verification.passes_policy(
                 forbid_axioms=args.forbid_axioms,
@@ -355,6 +414,8 @@ def main(argv: list[str] | None = None) -> int:
                 forbid_axioms=args.forbid_axioms,
                 deny_warnings=args.deny_warnings,
                 target_accelerator=args.target_accelerator,
+                mcpu=args.mcpu,
+                loop_unroll=args.loop_unroll,
             )
             passed = lower_report.verification.passes_policy(
                 forbid_axioms=args.forbid_axioms,
@@ -396,7 +457,9 @@ def main(argv: list[str] | None = None) -> int:
                         f"Div/rem rewrites: {st.div_rem_rewrites_applied} | "
                         f"Alias scopes: {st.alias_scopes_added}\n"
                         f"  Pure assumes stripped: {st.pure_fn_assumes_stripped} | "
-                        f"Divergent suppressed: {st.divergent_assumes_suppressed}\n"
+                        f"Divergent suppressed: {st.divergent_assumes_suppressed} | "
+                        f"Loop unroll hints: {st.loop_unroll_hints_added} | "
+                        f"FP fast-math flags: {st.fp_fast_math_added}\n"
                         f"  Outputs: {', '.join(str(p) for p in lower_report.output_paths)}"
                     )
                 else:
@@ -405,6 +468,19 @@ def main(argv: list[str] | None = None) -> int:
                         file=sys.stderr,
                     )
             return 0 if passed else 1
+        elif args.command == "suggest":
+            suggest_report: SuggestReport = suggest_file(
+                args.source,
+                include_dirs=args.includes,
+                timeout_ms=args.timeout_ms,
+                target_accelerator=args.target_accelerator,
+                desugar_comments=args.comments,
+            )
+            if args.as_json:
+                print(json.dumps(suggest_report.to_dict(), indent=2))
+            else:
+                print(suggest_report.format_text(style=args.style))
+            return 0
         else:
             report = build_verified(
                 args.source,

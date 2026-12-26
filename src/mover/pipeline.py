@@ -9,7 +9,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from mover.desugar import (
@@ -27,6 +28,9 @@ from mover.ir_lower import (
     link_object_with_mojo_rt,
     lower_llvm_ir,
     optimize_llvm_ir,
+    validate_host_mcpu,
+    validate_loop_unroll,
+    validate_mcpu,
     verify_llvm_ir_syntax,
 )
 from mover.llvm_parser import parse_llvm_ir
@@ -38,7 +42,12 @@ from mover.prover import (
     VerificationReport,
     verify_module,
 )
-from mover.vir import SourceLoc
+from mover.suggest import (
+    ContractSuggestion,
+    SuggestReport,
+    suggest_contracts_for_module,
+)
+from mover.vir import SourceLoc, VIRModule
 
 __all__ = [
     "IRLoweringError",
@@ -50,6 +59,7 @@ __all__ = [
     "find_modular_lib_dir",
     "find_mojo_binary",
     "lower_verified",
+    "suggest_file",
     "verify_file",
 ]
 
@@ -515,11 +525,19 @@ def lower_verified(
     forbid_axioms: bool = False,
     deny_warnings: bool = False,
     target_accelerator: str | None = None,
+    mcpu: str | None = "native",
+    loop_unroll: str = "auto",
 ) -> LowerReport:
     """Verify `source`, apply Phase 2A Z3-proven LLVM IR lowering, and run `opt-20`/`llc-20`.
 
     Refuses to lower or emit any output if verification or policy fails.
     """
+    validate_loop_unroll(loop_unroll)
+    if target_accelerator is None:
+        validate_host_mcpu(mcpu)
+    else:
+        validate_mcpu(mcpu)
+
     emit_mode = "object" if emit == "obj" else emit
     valid_emits = ("llvm", "asm", "object", "shared-lib", "exe")
     if emit_mode not in valid_emits:
@@ -590,31 +608,37 @@ def lower_verified(
     output.parent.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
 
-    def _lower_and_opt(raw_ir: str) -> str:
-        lowered = lower_llvm_ir(raw_ir, facts)
+    def _lower_and_opt(raw_ir: str, *, accel: str | None) -> str:
+        eff_mcpu = None if accel else mcpu
+        lowered = lower_llvm_ir(raw_ir, facts, mcpu=eff_mcpu, loop_unroll=loop_unroll)
         agg_stats.merge(lowered.stats)
         verify_llvm_ir_syntax(lowered.ir_text)
-        return optimize_llvm_ir(lowered.ir_text, opt_level=opt_level)
+        return optimize_llvm_ir(lowered.ir_text, opt_level=opt_level, mcpu=eff_mcpu)
 
     def _process_text(raw_ir: str, *, accel: str | None) -> str:
-        opt_ir = _lower_and_opt(raw_ir)
+        opt_ir = _lower_and_opt(raw_ir, accel=accel)
         if emit_mode == "asm":
-            return compile_llvm_ir_to_asm(opt_ir, opt_level=opt_level, target_accelerator=accel)
+            return compile_llvm_ir_to_asm(
+                opt_ir,
+                opt_level=opt_level,
+                target_accelerator=accel,
+                mcpu=None if accel else mcpu,
+            )
         return opt_ir
 
     if emit_mode == "object":
-        opt_ir = _lower_and_opt(host_ir)
-        compile_llvm_ir_to_object(opt_ir, output, opt_level=opt_level)
+        opt_ir = _lower_and_opt(host_ir, accel=None)
+        compile_llvm_ir_to_object(opt_ir, output, opt_level=opt_level, mcpu=mcpu)
         written.append(output)
     elif emit_mode in ("shared-lib", "exe"):
         try:
             lib_dir = find_modular_lib_dir()
         except FileNotFoundError as exc:
             raise IRLoweringError(str(exc)) from exc
-        opt_ir = _lower_and_opt(host_ir)
+        opt_ir = _lower_and_opt(host_ir, accel=None)
         with tempfile.TemporaryDirectory(dir=output.parent) as tmp_dir:
             obj_path = Path(tmp_dir) / f"{output.stem}.o"
-            compile_llvm_ir_to_object(opt_ir, obj_path, opt_level=opt_level)
+            compile_llvm_ir_to_object(opt_ir, obj_path, opt_level=opt_level, mcpu=mcpu)
             link_object_with_mojo_rt(
                 obj_path,
                 output,
@@ -649,3 +673,180 @@ def lower_verified(
         written.append(output)
 
     return LowerReport(verification=report, stats=agg_stats, output_paths=written)
+
+
+def _make_shadow_loc_remapper(
+    *,
+    orig_source: Path,
+    shadow_source: Path,
+    desugar: DesugarResult,
+) -> tuple[str, Callable[[SourceLoc | None], SourceLoc | None]]:
+    orig_resolved = orig_source.resolve()
+    orig_str = str(orig_resolved)
+    shadow_str = str(shadow_source.resolve())
+    try:
+        orig_lines = orig_resolved.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        orig_lines = []
+    shadow_lines = desugar.source.splitlines()
+
+    def remap(loc: SourceLoc | None) -> SourceLoc | None:
+        if loc is None:
+            return None
+        if loc.file == shadow_str or loc.file.endswith(shadow_source.name):
+            mapped_line = desugar.line_map.get(loc.line, loc.line)
+            mapped_col = loc.column
+            if (
+                loc.column > 0
+                and 1 <= mapped_line <= len(orig_lines)
+                and 1 <= loc.line <= len(shadow_lines)
+            ):
+                mapped_col = _remap_column(
+                    orig_lines[mapped_line - 1],
+                    shadow_lines[loc.line - 1],
+                    loc.column,
+                )
+            return SourceLoc(file=orig_str, line=mapped_line, column=mapped_col)
+        return loc
+
+    return orig_str, remap
+
+
+def _remap_vir_module_locs(
+    vir_module: VIRModule,
+    *,
+    orig_source: Path,
+    shadow_source: Path,
+    desugar: DesugarResult,
+) -> None:
+    """Remap `SourceLoc` entries on `vir_module` back to `orig_source` in place.
+
+    Ensures `extract_mojo_param_names(fn.loc)` and `read_source_line(loc)` read from the
+    live original `.mojo` file even if Mojo's internal compiler cache emits a `!DIFile`
+    referencing a deleted temporary directory from an earlier invocation.
+    """
+    orig_str, remap = _make_shadow_loc_remapper(
+        orig_source=orig_source,
+        shadow_source=shadow_source,
+        desugar=desugar,
+    )
+    vir_module.source_file = orig_str
+    for fn in vir_module.functions.values():
+        fn.loc = remap(fn.loc)
+        for blk in fn.blocks:
+            blk.instructions = [
+                replace(inst, loc=remap(inst.loc)) if inst.loc is not None else inst
+                for inst in blk.instructions
+            ]
+            if blk.terminator is not None and blk.terminator.loc is not None:
+                blk.terminator = replace(blk.terminator, loc=remap(blk.terminator.loc))
+
+
+def _remap_suggest_report_locs(
+    report: SuggestReport,
+    *,
+    orig_source: Path,
+    shadow_source: Path,
+    desugar: DesugarResult,
+) -> SuggestReport:
+    orig_str, remap = _make_shadow_loc_remapper(
+        orig_source=orig_source,
+        shadow_source=shadow_source,
+        desugar=desugar,
+    )
+
+    remapped_suggestions: list[ContractSuggestion] = []
+    for s in report.suggestions:
+        new_loc = remap(s.loc)
+        new_fn_loc = remap(s.fn_loc)
+        new_snippet = read_source_line(new_loc) if new_loc is not None else s.snippet
+        remapped_suggestions.append(
+            ContractSuggestion(
+                category=s.category,
+                function=s.function,
+                loc=new_loc,
+                fn_loc=new_fn_loc,
+                ir_line=s.ir_line,
+                snippet=new_snippet,
+                contract_comment=s.contract_comment,
+                contract_mojo=s.contract_mojo,
+                reason=s.reason,
+                expected_unlock=s.expected_unlock,
+                trust_note=s.trust_note,
+            )
+        )
+
+    return SuggestReport(
+        source_file=orig_str,
+        functions_scanned=list(report.functions_scanned),
+        suggestions=remapped_suggestions,
+        already_proven_summary=dict(report.already_proven_summary),
+    )
+
+
+def suggest_file(
+    source: Path,
+    *,
+    cache_dir: Path | None = None,
+    include_dirs: list[Path] | None = None,
+    mojo_bin: Path | None = None,
+    timeout_ms: int = 5000,
+    target_accelerator: str | None = None,
+    desugar_comments: bool = False,
+) -> SuggestReport:
+    """Read-only contract discovery on `source` (cleans up any temporary compilation artifacts)."""
+    src_abs = source.resolve()
+    if not src_abs.exists():
+        raise FileNotFoundError(f"Mojo source file not found: {src_abs}")
+
+    def _run_in_dir(work_dir: Path) -> SuggestReport:
+        compile_src, desugar_res = _prepare_source(
+            src_abs, desugar_comments=desugar_comments, cache_dir=work_dir
+        )
+        ll_path = emit_verify_llvm(
+            compile_src,
+            cache_dir=work_dir,
+            include_dirs=include_dirs,
+            mojo_bin=mojo_bin,
+            target_accelerator=target_accelerator,
+        )
+        target_src_str = str(compile_src.resolve())
+        ir_text = ll_path.read_text(encoding="utf-8")
+        vir_module = parse_llvm_ir(ir_text, target_source=target_src_str)
+        for sidecar in _sidecar_ll_paths(ll_path):
+            side_mod = parse_llvm_ir(
+                sidecar.read_text(encoding="utf-8"), target_source=target_src_str
+            )
+            for fn_name, fn_obj in side_mod.functions.items():
+                if fn_name not in vir_module.functions or fn_obj.is_user_defined:
+                    vir_module.functions[fn_name] = fn_obj
+
+        if desugar_res is not None:
+            _remap_vir_module_locs(
+                vir_module,
+                orig_source=src_abs,
+                shadow_source=compile_src,
+                desugar=desugar_res,
+            )
+
+        v_report = verify_module(vir_module, timeout_ms=timeout_ms, collect_facts=True)
+        s_report = suggest_contracts_for_module(
+            vir_module,
+            source_file=str(src_abs),
+            timeout_ms=timeout_ms,
+            report=v_report,
+        )
+        if desugar_res is not None:
+            return _remap_suggest_report_locs(
+                s_report,
+                orig_source=src_abs,
+                shadow_source=compile_src,
+                desugar=desugar_res,
+            )
+        return s_report
+
+    if cache_dir is not None:
+        return _run_in_dir(cache_dir)
+
+    with tempfile.TemporaryDirectory(prefix="mover_suggest_") as tmp_dir:
+        return _run_in_dir(Path(tmp_dir))
