@@ -504,3 +504,558 @@ def test_t5_smt_hybrid_unguarded_unsigned_div_shift_mask_unknown_reasons() -> No
         (x & z3.BitVecVal(6, 64)) >= z0,
     )
     assert (st4, rsn4) == ("UNKNOWN", "unsupported_int_op")
+
+
+# ---------------------------------------------------------------------------
+# Phase 4 Lowering, Float Analysis & Shared-Memory Prover Adversarial Tests
+# ---------------------------------------------------------------------------
+
+
+def test_t5_fp_conditional_disjoint_does_not_leak_across_branches() -> None:
+    """An `axiom_disjoint` in `then` must NOT prevent aliasing-store invalidation in `else`."""
+    ir = """\
+source_filename = "t5_fp_cond_disjoint.mojo"
+
+define float @cond_disjoint_fp(ptr %a, ptr %b, i1 %flag) {
+entry:
+  call void @__mover_requires_isfinite_ptr(ptr %a)
+  br i1 %flag, label %then, label %else
+
+then:
+  call void @__mover_axiom_disjoint_hex_74657374(ptr %a, ptr %b)
+  ret float 1.000000e+00
+
+else:
+  store float 0x7FF8000000000000, ptr %b, align 4
+  %v = load float, ptr %a, align 4
+  call void @__mover_prove_isfinite(float %v)
+  %r = fadd float %v, 1.000000e+00
+  ret float %r
+}
+
+declare void @__mover_requires_isfinite_ptr(ptr)
+declare void @__mover_axiom_disjoint_hex_74657374(ptr, ptr)
+declare void @__mover_prove_isfinite(float)
+"""
+    mod = parse_llvm_ir(ir)
+    report = verify_module(mod, collect_facts=True)
+    assert not report.ok
+    prvs = [o for o in report.obligations if "cond_disjoint_fp" in o.function and o.kind == "prove"]
+    assert len(prvs) == 1
+    assert prvs[0].status == "FAILED"
+    assert report.proven_facts is not None
+    assert report.proven_facts.functions == {}
+
+
+def test_t5_fp_mixed_width_store_type_punning_invalidates_ptr_env() -> None:
+    """Mixed-width FP store type-punning (`store double` into `float*`) invalidates `ptr_env`."""
+    # Case A: `store double` (finite) into possibly-aliasing `%b`, then `load float` from `%a`.
+    ir_store_then_load = """\
+source_filename = "t5_fp_type_pun_a.mojo"
+
+define float @pun_store_double_load_float(ptr %a, ptr %b) {
+entry:
+  call void @__mover_requires_isfinite_ptr(ptr %a)
+  store double 0x7FEFFFFFFFFFFFFF, ptr %b, align 8
+  %v = load float, ptr %a, align 4
+  call void @__mover_prove_isfinite(float %v)
+  %r = fadd float %v, 1.000000e+00
+  ret float %r
+}
+
+declare void @__mover_requires_isfinite_ptr(ptr)
+declare void @__mover_prove_isfinite(float)
+"""
+    rep_a = verify_module(parse_llvm_ir(ir_store_then_load), collect_facts=True)
+    assert not rep_a.ok
+    prvs_a = [o for o in rep_a.obligations if o.kind == "prove"]
+    assert len(prvs_a) == 1
+    assert prvs_a[0].status == "FAILED"
+    assert rep_a.proven_facts is not None
+    assert rep_a.proven_facts.functions == {}
+
+    # Case B: `load float` first, then `store double` into possibly-aliasing `%b`.
+    ir_load_then_store = """\
+source_filename = "t5_fp_type_pun_b.mojo"
+
+define float @pun_load_float_store_double(ptr %a, ptr %b) {
+entry:
+  call void @__mover_requires_isfinite_ptr(ptr %a)
+  %v0 = load float, ptr %a, align 4
+  store double 0x7FEFFFFFFFFFFFFF, ptr %b, align 8
+  %v1 = load float, ptr %a, align 4
+  call void @__mover_prove_isfinite(float %v1)
+  %r = fadd float %v0, %v1
+  ret float %r
+}
+
+declare void @__mover_requires_isfinite_ptr(ptr)
+declare void @__mover_prove_isfinite(float)
+"""
+    rep_b = verify_module(parse_llvm_ir(ir_load_then_store), collect_facts=True)
+    assert not rep_b.ok
+    prvs_b = [o for o in rep_b.obligations if o.kind == "prove"]
+    assert len(prvs_b) == 1
+    assert prvs_b[0].status == "FAILED"
+    assert rep_b.proven_facts is not None
+    assert rep_b.proven_facts.functions == {}
+
+
+def test_t5_addrspace3_external_dynamic_smem_globals_not_falsely_disjoint() -> None:
+    """Two `external addrspace(3) global` dynamic smem arrays alias offset 0 in NVPTX."""
+    ir_as1 = """\
+source_filename = "t5_dyn_smem_vs_as1.mojo"
+target triple = "nvptx64-nvidia-cuda"
+
+@dyn_smem_a = external addrspace(3) global [0 x float], align 16
+
+define void @dyn_smem_vs_global_as1(ptr addrspace(1) %g) {
+entry:
+  call void @__mover_prove_disjoint(ptr addrspace(3) @dyn_smem_a, ptr addrspace(1) %g)
+  ret void
+}
+
+declare void @__mover_prove_disjoint(ptr addrspace(3), ptr addrspace(1))
+"""
+    ir_same = """\
+source_filename = "t5_dyn_smem_alias.mojo"
+target triple = "nvptx64-nvidia-cuda"
+
+@dyn_smem_a = external addrspace(3) global [0 x float], align 16
+@dyn_smem_b = external addrspace(3) global [0 x float], align 16
+
+define void @dyn_smem_vs_dyn_smem() {
+entry:
+  call void @__mover_prove_disjoint(ptr addrspace(3) @dyn_smem_a, ptr addrspace(3) @dyn_smem_b)
+  ret void
+}
+
+declare void @__mover_prove_disjoint(ptr addrspace(3), ptr addrspace(3))
+"""
+    rep_same = verify_module(parse_llvm_ir(ir_same), collect_facts=True)
+    assert not rep_same.ok
+    assert len(rep_same.obligations) == 1
+    assert rep_same.obligations[0].status == "FAILED"
+
+    rep_as1 = verify_module(parse_llvm_ir(ir_as1), collect_facts=True)
+    assert rep_as1.ok
+    assert len(rep_as1.obligations) == 1
+    assert rep_as1.obligations[0].status == "PROVEN"
+
+
+def test_t5_addrspace3_two_params_not_disjoint_and_window_align_capped_at_4096() -> None:
+    """Two `ptr addrspace(3)` params may alias; generic cast alignment caps at 4096 bytes."""
+    ir = """\
+source_filename = "t5_as3_align_cap.mojo"
+target triple = "nvptx64-nvidia-cuda"
+
+@smem_8k = internal addrspace(3) global [2048 x float] undef, align 8192
+
+define void @as3_two_params(ptr addrspace(3) %s1, ptr addrspace(3) %s2) {
+entry:
+  call void @__mover_prove_disjoint(ptr addrspace(3) %s1, ptr addrspace(3) %s2)
+  ret void
+}
+
+define void @as3_window_align_cap() {
+entry:
+  %gen = addrspacecast ptr addrspace(3) @smem_8k to ptr
+  call void @__mover_prove_aligned(ptr %gen, i64 4096)
+  call void @__mover_prove_aligned(ptr %gen, i64 8192)
+  ret void
+}
+
+declare void @__mover_prove_disjoint(ptr addrspace(3), ptr addrspace(3))
+declare void @__mover_prove_aligned(ptr, i64)
+"""
+    report = verify_module(parse_llvm_ir(ir), collect_facts=True)
+    assert not report.ok
+    disj_obs = [o for o in report.obligations if "as3_two_params" in o.function]
+    assert len(disj_obs) == 1
+    assert disj_obs[0].status == "FAILED"
+    align_obs = [o for o in report.obligations if "as3_window_align_cap" in o.function]
+    assert len(align_obs) == 2
+    assert align_obs[0].status == "PROVEN"
+    assert align_obs[1].status == "FAILED"
+
+
+def test_t5_fp_loop_carried_phi_and_aliasing_store_invalidation() -> None:
+    """A backedge aliasing NaN store must invalidate `ptr_env` across loop iterations."""
+    ir = """\
+source_filename = "t5_loop_fp_phi.mojo"
+
+define float @loop_fp_invalidation(ptr %buf, i64 %n) {
+entry:
+  call void @__mover_requires_isfinite_ptr(ptr %buf)
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
+  %acc = phi float [ 0.000000e+00, %entry ], [ %acc.next, %loop ]
+  %gep = getelementptr inbounds float, ptr %buf, i64 %i
+  %v = load float, ptr %gep, align 4
+  %acc.next = fadd float %acc, %v
+  %bad = fdiv float 0.000000e+00, 0.000000e+00
+  store float %bad, ptr %gep, align 4
+  %i.next = add i64 %i, 1
+  %cond = icmp slt i64 %i.next, %n
+  br i1 %cond, label %loop, label %exit
+
+exit:
+  ret float %acc.next
+}
+
+declare void @__mover_requires_isfinite_ptr(ptr)
+"""
+    mod = parse_llvm_ir(ir)
+    report = verify_module(mod, collect_facts=True)
+    assert report.ok
+    assert report.proven_facts is not None
+    ff = report.proven_facts.functions["loop_fp_invalidation"]
+    assert ff.fp_fast_math_flags == {}
+    assert len(ff.loop_backedge_lines) == 1
+
+    res = lower_llvm_ir(ir, report.proven_facts, loop_unroll="disable")
+    assert res.stats.fp_fast_math_added == 0
+    assert res.stats.loop_unroll_hints_added == 1
+    assert "llvm.loop.unroll.disable" in res.ir_text
+    if HAS_LLVM20:
+        verify_llvm_ir_syntax(res.ir_text)
+
+
+def test_t5_fp_fsub_pos_no_nan_and_select_mixed_top_never_emit_fmf() -> None:
+    """`fsub(POS_NO_NAN, POS_NO_NAN)` (+Inf - +Inf = NaN) and `select(finite, TOP)` emit no FMF."""
+    ir = """\
+source_filename = "t5_fsub_select_fmf.mojo"
+
+define float @fsub_pos_inf_and_select_top(float %x, float %y, float %unk, i1 %cond) {
+entry:
+  %cx = fcmp ogt float %x, 0.000000e+00
+  call void @__mover_requires(i1 %cx)
+  %cy = fcmp ogt float %y, 0.000000e+00
+  call void @__mover_requires(i1 %cy)
+  %diff = fsub float %x, %y
+  %sel = select i1 %cond, float 1.000000e+00, float %unk
+  %out = fadd float %diff, %sel
+  ret float %out
+}
+
+declare void @__mover_requires(i1)
+"""
+    mod = parse_llvm_ir(ir)
+    report = verify_module(mod, collect_facts=True)
+    assert report.ok
+    assert report.proven_facts is not None
+    ff = report.proven_facts.functions["fsub_pos_inf_and_select_top"]
+    assert ff.fp_fast_math_flags == {}
+
+    res = lower_llvm_ir(ir, report.proven_facts)
+    assert res.stats.fp_fast_math_added == 0
+    assert "nnan" not in res.ir_text
+    assert "ninf" not in res.ir_text
+    if HAS_LLVM20:
+        verify_llvm_ir_syntax(res.ir_text)
+
+
+def test_t5_ir_lower_gpu_mcpu_isolation_with_loop_unroll_duplicate_guard() -> None:
+    """Host `--mcpu` must never overwrite GPU target attrs, and `!llvm.loop` is never duplicated."""
+    ir = """\
+source_filename = "t5_gpu_mcpu_unroll.mojo"
+target triple = "nvptx64-nvidia-cuda"
+
+define void @gpu_two_loops(i64 %n) #0 {
+entry:
+  br label %loop1
+
+loop1:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop1 ]
+  %i.next = add i64 %i, 1
+  %c1 = icmp slt i64 %i.next, %n
+  br i1 %c1, label %loop1, label %loop2, !llvm.loop !0
+
+loop2:
+  %j = phi i64 [ 0, %loop1 ], [ %j.next, %loop2 ]
+  %j.next = add i64 %j, 1
+  %c2 = icmp slt i64 %j.next, %n
+  br i1 %c2, label %loop2, label %exit
+
+exit:
+  ret void
+}
+
+attributes #0 = { "target-cpu"="sm_80" "target-features"="+ptx80,+sm_80" }
+!0 = distinct !{!0, !1}
+!1 = !{!"llvm.loop.unroll.count", i32 2}
+"""
+    mod = parse_llvm_ir(ir)
+    report = verify_module(mod, collect_facts=True)
+    assert report.ok
+    assert report.proven_facts is not None
+
+    res = lower_llvm_ir(ir, report.proven_facts, mcpu="x86-64-v3", loop_unroll="disable")
+    assert '"target-cpu"="sm_80"' in res.ir_text
+    assert '"target-features"="+ptx80,+sm_80"' in res.ir_text
+    assert "x86-64-v3" not in res.ir_text
+    assert res.stats.loop_unroll_hints_added == 1
+    assert "llvm.loop.unroll.disable" in res.ir_text
+    if HAS_LLVM20:
+        verify_llvm_ir_syntax(res.ir_text)
+
+
+# ---------------------------------------------------------------------------
+# Phase 4 Adversarial Tests: `mover suggest`, CLI Flags & MAX GPU Kernels
+# ---------------------------------------------------------------------------
+
+
+def test_t5_suggest_fp_existing_contracts_prove_vs_stronger_requires() -> None:
+    """`prove_isfinite` must NOT suppress `requires_isfinite`; `positive`/`nonneg` MUST."""
+    from mover.suggest import suggest_contracts_for_module
+
+    # Case A: failing `prove_isfinite(x)` is an obligation, NOT an existing precondition.
+    ir_prove = """\
+source_filename = "t5_suggest_fp_prove.mojo"
+declare void @__mover_prove_isfinite(float)
+
+define i1 @f_prove(float %x) {
+entry:
+  call void @__mover_prove_isfinite(float %x)
+  %c = fcmp ogt float %x, 0.0
+  ret i1 %c
+}
+"""
+    mod_a = parse_llvm_ir(ir_prove, target_source="t5_suggest_fp_prove.mojo")
+    rep_a = verify_module(mod_a, collect_facts=True)
+    assert not rep_a.ok
+    srep_a = suggest_contracts_for_module(
+        mod_a, source_file="t5_suggest_fp_prove.mojo", report=rep_a
+    )
+    contracts_a = {s.contract_mojo for s in srep_a.suggestions if s.category == "float_math"}
+    assert "requires_isfinite(x)" in contracts_a
+
+    # Case B: `requires_positive(eps)` and `requires_nonneg(bias)` strictly imply `isfinite`.
+    ir_stronger = """\
+source_filename = "t5_suggest_fp_stronger.mojo"
+declare void @__mover_requires_positive(float)
+declare void @__mover_requires_nonneg(float)
+
+define i1 @f_stronger(float %eps, float %bias, float %y) {
+entry:
+  call void @__mover_requires_positive(float %eps)
+  call void @__mover_requires_nonneg(float %bias)
+  %c1 = fcmp ogt float %eps, %y
+  %c2 = fcmp ogt float %bias, %y
+  %r = and i1 %c1, %c2
+  ret i1 %r
+}
+"""
+    mod_b = parse_llvm_ir(ir_stronger, target_source="t5_suggest_fp_stronger.mojo")
+    rep_b = verify_module(mod_b, collect_facts=True)
+    assert rep_b.ok
+    srep_b = suggest_contracts_for_module(
+        mod_b, source_file="t5_suggest_fp_stronger.mojo", report=rep_b
+    )
+    contracts_b = {s.contract_mojo for s in srep_b.suggestions if s.category == "float_math"}
+    assert "requires_isfinite(eps)" not in contracts_b
+    assert "requires_isfinite(bias)" not in contracts_b
+    assert "requires_isfinite(y)" in contracts_b
+
+
+def test_t5_suggest_aliasing_skips_noalias_other_param_and_ignores_prove_disjoint() -> None:
+    """Detector 4 skips `o_idx in param_noalias` and ignores `prove_disjoint`."""
+    from mover.prover import ProvenFunctionFacts, ProvenModuleFacts, VerificationReport
+    from mover.suggest import suggest_contracts_for_module
+    from mover.vir import (
+        PTR_TYPE,
+        VOID_TYPE,
+        BasicBlock,
+        Operand,
+        Param,
+        PtrContractInst,
+        RetTerm,
+        UnknownInst,
+        VIRFunction,
+        VIRModule,
+        VIRType,
+    )
+
+    f32_ty = VIRType(kind="float", bits=32, raw="float")
+    fn = VIRFunction(
+        name="@alias_asym",
+        display_name="alias_asym",
+        params=[
+            Param(name="%a", ty=PTR_TYPE),
+            Param(name="%b", ty=PTR_TYPE),
+            Param(name="%c", ty=PTR_TYPE),
+        ],
+        ret_ty=VOID_TYPE,
+        is_user_defined=True,
+        blocks=[
+            BasicBlock(
+                label="entry",
+                instructions=[
+                    # Failed `prove_disjoint(b, c)` must NOT suppress `requires_disjoint(b, c)`
+                    PtrContractInst(
+                        kind="prove_disjoint",
+                        ptr_a=Operand(var="%b", ty=PTR_TYPE),
+                        ptr_b=Operand(var="%c", ty=PTR_TYPE),
+                        ir_line=10,
+                    ),
+                    UnknownInst(
+                        dest="%v",
+                        ty=f32_ty,
+                        raw="  %v = load float, ptr %a, align 4",
+                        ir_line=11,
+                    ),
+                    UnknownInst(
+                        dest=None,
+                        ty=VOID_TYPE,
+                        raw="  store float %v, ptr %b, align 4",
+                        ir_line=12,
+                    ),
+                ],
+                terminator=RetTerm(),
+            )
+        ],
+    )
+    mod = VIRModule(source_file="t5_alias_asym.mojo", functions={"@alias_asym": fn})
+    proven = ProvenModuleFacts(
+        functions={
+            "@alias_asym": ProvenFunctionFacts(
+                linkage_name="@alias_asym",
+                display_name="alias_asym",
+                param_noalias=frozenset({0}),  # `a` is already proven noalias wrt `b` and `c`
+            )
+        }
+    )
+    rep = VerificationReport(source_file="t5_alias_asym.mojo", proven_facts=proven)
+    srep = suggest_contracts_for_module(mod, source_file="t5_alias_asym.mojo", report=rep)
+    alias_contracts = {s.contract_mojo for s in srep.suggestions if s.category == "aliasing"}
+    assert "requires_disjoint(b, a)" not in alias_contracts
+    assert "requires_disjoint(b, c)" in alias_contracts
+
+
+def test_t5_suggest_strict_read_only_and_zero_axioms_on_phase4_moe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`mover suggest` on stripped Phase 4 MoE emits zero axioms and zero side-effect files."""
+    import importlib.util
+    import os
+    import re
+
+    if importlib.util.find_spec("max") is None:
+        pytest.skip("Modular `max` package not installed")
+
+    moe_orig = (
+        Path(__file__).resolve().parents[1]
+        / "benchmarks"
+        / "max_kernels"
+        / "max_gpu_moe_routing.mojo"
+    )
+    stripped_dir = tmp_path / "src_dir"
+    stripped_dir.mkdir()
+    stripped = stripped_dir / "moe_stripped.mojo"
+    stripped_body = (
+        "\n".join(
+            ln
+            for ln in moe_orig.read_text(encoding="utf-8").splitlines()
+            if not re.match(r"^\s*#\s*@", ln)
+        )
+        + "\n"
+    )
+    stripped.write_text(stripped_body, encoding="utf-8")
+    before_stat = os.stat(stripped)
+
+    clean_cwd = tmp_path / "clean_cwd"
+    clean_cwd.mkdir()
+    monkeypatch.chdir(clean_cwd)
+
+    rc = cli_main(["suggest", str(stripped), "--target-accelerator", "sm_80", "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["functions_scanned"] >= 1
+    assert len(payload["suggestions"]) >= 4
+    for s in payload["suggestions"]:
+        assert "axiom" not in s["contract_mojo"].lower()
+        assert "axiom" not in s["contract_comment"].lower()
+        assert s["contract_mojo"].startswith("requires")
+
+    # Strict read-only checks: source untouched, zero files/caches created in src_dir or CWD.
+    assert os.stat(stripped).st_mtime_ns == before_stat.st_mtime_ns
+    assert stripped.read_text(encoding="utf-8") == stripped_body
+    assert list(stripped_dir.iterdir()) == [stripped]
+    assert list(clean_cwd.iterdir()) == []
+
+
+def test_t5_cli_lower_and_diff_fail_closed_on_invalid_mcpu_and_loop_unroll(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Invalid `--mcpu`/`--loop-unroll` fail closed with rc=2, ValueError JSON, and no output."""
+    src = tmp_path / "stub.mojo"
+    src.write_text("def main():\n    pass\n", encoding="utf-8")
+    out_ll = tmp_path / "should_not_exist.ll"
+
+    invalid_cases = [
+        ["lower", str(src), "-o", str(out_ll), "--mcpu=", "--json"],
+        ["lower", str(src), "-o", str(out_ll), "--mcpu=help", "--json"],
+        ["lower", str(src), "-o", str(out_ll), "--mcpu=-O3", "--json"],
+        ["lower", str(src), "-o", str(out_ll), "--mcpu=native;rm", "--json"],
+        ["lower", str(src), "-o", str(out_ll), "--mcpu=totally_fake_cpu_999", "--json"],
+        ["diff", str(src), "--lower", "--mcpu=totally_fake_cpu_999", "--json"],
+        ["lower", str(src), "-o", str(out_ll), "--loop-unroll=", "--json"],
+        ["lower", str(src), "-o", str(out_ll), "--loop-unroll=0", "--json"],
+        ["lower", str(src), "-o", str(out_ll), "--loop-unroll=-2", "--json"],
+        ["lower", str(src), "-o", str(out_ll), "--loop-unroll=1.5", "--json"],
+        ["lower", str(src), "-o", str(out_ll), "--loop-unroll=all", "--json"],
+        ["diff", str(src), "--loop-unroll=0", "--json"],
+    ]
+    for argv in invalid_cases:
+        rc = cli_main(argv)
+        payload = json.loads(capsys.readouterr().out)
+        assert rc == 2, f"Expected rc=2 for {argv}, got {rc}"
+        assert payload["ok"] is False
+        assert payload["passed"] is False
+        assert payload["error"]["type"] == "ValueError"
+        assert not out_ll.exists()
+
+
+def test_t5_phase4_max_gpu_kernels_sound_facts_and_forbid_axioms_gate(tmp_path: Path) -> None:
+    """Phase 4 MAX GPU kernels keep sound `noalias`/`fmf` and honor `--forbid-axioms`."""
+    import importlib.util
+
+    if importlib.util.find_spec("max") is None:
+        pytest.skip("Modular `max` package not installed")
+
+    max_dir = Path(__file__).resolve().parents[1] / "benchmarks" / "max_kernels"
+
+    # 1. Quantized MatMul: `out_ptr` is NOT declared disjoint from weight buffers
+    #    -> empty `param_noalias`, and no `requires_isfinite` -> empty `fp_fast_math_flags`.
+    q_rep = verify_file(
+        max_dir / "max_gpu_quant_matmul.mojo",
+        desugar_comments=True,
+        target_accelerator="sm_80",
+        collect_facts=True,
+        cache_dir=tmp_path / "cache_q",
+    )
+    assert q_rep.ok, q_rep.format_text()
+    assert q_rep.proven_facts is not None
+    for ff in q_rep.proven_facts.functions.values():
+        if ff.display_name in ("main", "__mojo_main_prototype"):
+            continue
+        assert ff.param_noalias == frozenset(), f"Unsound noalias on {ff.display_name}"
+        assert ff.fp_fast_math_flags == {}, f"Unsound FMF without isfinite on {ff.display_name}"
+
+    # 2. MoE Routing: contains router `# @axiom(...)` -> `--forbid-axioms` refuses to emit PTX.
+    moe_out = tmp_path / "moe_forbidden.ptx"
+    moe_low = lower_verified(
+        max_dir / "max_gpu_moe_routing.mojo",
+        moe_out,
+        emit="asm",
+        desugar_comments=True,
+        target_accelerator="sm_80",
+        forbid_axioms=True,
+        cache_dir=tmp_path / "cache_m",
+    )
+    assert moe_low.verification.ok
+    assert not moe_low.verification.passes_policy(forbid_axioms=True)
+    assert moe_low.output_paths == []
+    assert not moe_out.exists()

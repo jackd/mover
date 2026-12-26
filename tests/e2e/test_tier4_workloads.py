@@ -1,16 +1,18 @@
-"""Tier 4 Opaque-Box E2E Tests: Multi-Step Realistic Agent & Kernel-Author Workflows (`6` tests).
+"""Tier 4 Opaque-Box E2E Tests: Multi-Step Realistic Agent & Kernel-Author Workflows (`8` tests).
 
 Simulates complete end-to-end user and AI-agent lifecycles across diagnosis, repair,
 `--forbid-axioms` / `--deny-warnings` policy gates, 3-way `mover diff --lower`,
 native `.o` / `.so` (`ctypes.CDLL`) / `--emit exe` execution, offline `sm_80` GPU
 verification & PTX vectorization, zero-import `--comments` fork maintenance,
-upstream MAX `max_swiglu_fused` deployment, and `.agents/skills/mover-usage/SKILL.md`.
+upstream MAX `max_swiglu_fused` deployment, `.agents/skills/mover-usage/SKILL.md`,
+`mover suggest` discovery-to-lowering loops, and Phase 4 LLM GPU kernels.
 Zero modules from `mover` or `src/mover/*` are imported.
 """
 
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import math
 import re
 from pathlib import Path
@@ -758,3 +760,201 @@ def test_t4_w06_mover_usage_skill_cli_recipe_end_to_end_validation(
     proc = run_native_binary(exe_path)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "MOVER_EXE_OK 42"
+
+
+def test_t4_w07_agent_discover_annotate_verify_diff_lower_exe(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T4-W07: Full Phase 4 agent lifecycle: `mover suggest` (read-only) -> annotate with
+    `--comments` -> re-`suggest` drops count -> `verify` -> `diff --lower --mcpu native` ->
+    `lower --mcpu native --emit exe` parity against stock `mojo build -O3`.
+    """
+    raw_src = tmp_path / "w07_raw.mojo"
+    raw_src.write_text(
+        "from std.memory import Pointer\n\n"
+        "@no_inline\n"
+        "def w07_affine_kernel(\n"
+        "    a: Pointer[Float32, MutAnyOrigin],\n"
+        "    out_p: Pointer[Float32, MutAnyOrigin],\n"
+        "    n: Int,\n"
+        "    scale: Float32,\n"
+        ") -> Int:\n"
+        "    var acc = 0\n"
+        "    for i in range(n):\n"
+        "        var q = i // 4\n"
+        "        out_p.unsafe_store(i, a.unsafe_load(i) * scale + Float32(0.5))\n"
+        "        acc += q\n"
+        "    return acc\n\n"
+        "def main():\n"
+        "    var a = List[Float32](length=16, fill=Float32(2.0))\n"
+        "    var o = List[Float32](length=16, fill=Float32(0.0))\n"
+        "    var acc = w07_affine_kernel(a.unsafe_ptr(), o.unsafe_ptr(), 16, Float32(0.5))\n"
+        '    print("W07_OK", acc, Int(o[0] * Float32(2.0)))\n'
+        f"\n# cache_nonce: {tmp_path}_w07_raw\n"
+        f'comptime _MOVER_CACHE_NONCE = "{tmp_path}_w07_raw"\n',
+        encoding="utf-8",
+    )
+
+    # Step 1: Read-only discovery on unannotated kernel
+    sha_before = hashlib.sha256(raw_src.read_bytes()).hexdigest()
+    r_sug1 = run_mover("suggest", raw_src, "--json")
+    assert r_sug1.returncode == 0, f"{r_sug1.stdout}\n{r_sug1.stderr}"
+    assert hashlib.sha256(raw_src.read_bytes()).hexdigest() == sha_before
+    sug1 = r_sug1.json()["suggestions"]
+    assert len(sug1) >= 1, r_sug1.json()
+    for item in sug1:
+        assert "axiom" not in str(item.get("contract_comment", "")).lower(), item
+        assert "axiom" not in str(item.get("contract_mojo", "")).lower(), item
+
+    # Step 2: Apply discovered `--comments` contracts
+    ann_src = tmp_path / "w07_annotated.mojo"
+    ann_src.write_text(
+        "from std.memory import Pointer\n\n"
+        "@no_inline\n"
+        "def w07_affine_kernel(\n"
+        "    a: Pointer[Float32, MutAnyOrigin],\n"
+        "    out_p: Pointer[Float32, MutAnyOrigin],\n"
+        "    n: Int,\n"
+        "    scale: Float32,\n"
+        ") -> Int:\n"
+        "    # @requires(n >= 4 and n <= 1024 and n % 4 == 0)\n"
+        "    # @requires_aligned[16](a)\n"
+        "    # @requires_aligned[16](out_p)\n"
+        "    # @requires_disjoint(a, out_p)\n"
+        "    # @requires_isfinite(a)\n"
+        "    # @requires_positive(scale)\n"
+        "    var acc = 0\n"
+        "    for i in range(n):\n"
+        "        # @invariant(i >= 0 and i <= n)\n"
+        "        var q = i // 4\n"
+        "        out_p.unsafe_store(i, a.unsafe_load(i) * scale + Float32(0.5))\n"
+        "        acc += q\n"
+        "    return acc\n\n"
+        "def main():\n"
+        "    var a = List[Float32](length=16, fill=Float32(2.0))\n"
+        "    var o = List[Float32](length=16, fill=Float32(0.0))\n"
+        "    var pa = a.unsafe_ptr()\n"
+        "    var po = o.unsafe_ptr()\n"
+        '    # @axiom_aligned[16, "host aligned"](pa)\n'
+        '    # @axiom_aligned[16, "host aligned"](po)\n'
+        '    # @axiom_disjoint["distinct host buffers"](pa, po)\n'
+        '    # @axiom_isfinite["host finite"](pa)\n'
+        "    var acc = w07_affine_kernel(pa, po, 16, Float32(0.5))\n"
+        '    print("W07_OK", acc, Int(o[0] * Float32(2.0)))\n'
+        f"\n# cache_nonce: {tmp_path}_w07_ann\n"
+        f'comptime _MOVER_CACHE_NONCE = "{tmp_path}_w07_ann"\n',
+        encoding="utf-8",
+    )
+
+    # Step 3: Re-run suggest and confirm fewer remaining suggestions
+    r_sug2 = run_mover("suggest", ann_src, "--comments", "--json")
+    assert r_sug2.returncode == 0, f"{r_sug2.stdout}\n{r_sug2.stderr}"
+    sug2 = r_sug2.json()["suggestions"]
+    assert len(sug2) < len(sug1), (len(sug1), len(sug2))
+
+    # Step 4: Verify cleanly with `--deny-warnings`
+    r_ver = run_mover("verify", ann_src, "--comments", "--deny-warnings", "--json")
+    assert r_ver.returncode == 0, f"{r_ver.stdout}\n{r_ver.stderr}"
+    assert r_ver.json().get("ok") is True
+
+    # Step 5: 3-way `diff --lower --mcpu native`
+    r_dif = run_mover("diff", ann_src, "--comments", "--lower", "--mcpu", "native", "--json")
+    assert r_dif.returncode == 0, f"{r_dif.stdout}\n{r_dif.stderr}"
+    d_data = r_dif.json()
+    assert d_data.get("ok") is True
+    assert d_data.get("codegen_diff"), d_data
+    d_stats = get_lower_stats(d_data)
+    assert d_stats.get("fp_fast_math_added", 0) >= 1, d_stats
+
+    # Step 6: Lower to native exe with `--mcpu native` and verify bit-exact parity vs stock
+    lower_exe = tmp_path / "w07_lower_exe"
+    stock_exe = tmp_path / "w07_stock_exe"
+    r_low = run_mover(
+        "lower",
+        ann_src,
+        "--comments",
+        "--mcpu",
+        "native",
+        "--emit",
+        "exe",
+        "-o",
+        lower_exe,
+        "--json",
+    )
+    assert r_low.returncode == 0, f"{r_low.stdout}\n{r_low.stderr}"
+    assert r_low.json().get("ok") is True
+
+    s_build = run_mojo_build("-O3", ann_src, "-o", stock_exe)
+    assert s_build.returncode == 0, s_build.stderr
+
+    out_low = run_native_binary(lower_exe)
+    out_stk = run_native_binary(stock_exe)
+    assert out_low.returncode == 0, out_low.stderr
+    assert out_stk.returncode == 0, out_stk.stderr
+    assert out_low.stdout.startswith("W07_OK"), out_low.stdout
+    assert out_low.stdout == out_stk.stdout
+
+
+def test_t4_w08_phase4_gpu_llm_kernels_offline_sm80_pipeline(
+    cached_mover: CachedMoverFn,
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T4-W08: Offline `sm_80` verify, `--loop-unroll disable` PTX lower, and 3-way `diff
+    --lower` pipeline across Quantized MatMul, MoE Routing, and FlashAttention.
+    """
+    kernel_names = (
+        "max_gpu_quant_matmul.mojo",
+        "max_gpu_moe_routing.mojo",
+        "max_gpu_flash_attention.mojo",
+    )
+    for kname in kernel_names:
+        kfile = REPO_ROOT / "benchmarks" / "max_kernels" / kname
+        assert kfile.exists(), f"Missing Phase 4 GPU kernel {kfile}"
+
+        v_res = cached_mover(
+            "verify",
+            kfile,
+            "--comments",
+            "--target-accelerator",
+            "sm_80",
+            "--json",
+        )
+        assert v_res.returncode == 0, f"{kname} verify failed:\n{v_res.stdout}\n{v_res.stderr}"
+        v_data = v_res.json()
+        assert v_data.get("ok") is True
+        assert v_data["summary"]["failed"] == 0, v_data
+        assert v_data["summary"]["unknown"] == 0, v_data
+
+        l_res, out_base = cached_artifact(
+            "lower",
+            kfile,
+            emit="asm",
+            extra_args=(
+                "--comments",
+                "--target-accelerator",
+                "sm_80",
+                "--loop-unroll",
+                "disable",
+                "--json",
+            ),
+            suffix=f"_w08_{kfile.stem}.ptx",
+        )
+        assert l_res.returncode == 0, f"{kname} lower failed:\n{l_res.stdout}\n{l_res.stderr}"
+        assert l_res.json().get("ok") is True
+        ptx_text = find_ptx_artifact(out_base).read_text(encoding="utf-8")
+        assert ".entry" in ptx_text, f"Missing .entry in lowered PTX for {kname}"
+
+        d_res = cached_mover(
+            "diff",
+            kfile,
+            "--comments",
+            "--lower",
+            "--target-accelerator",
+            "sm_80",
+            "--json",
+        )
+        assert d_res.returncode == 0, f"{kname} diff failed:\n{d_res.stdout}\n{d_res.stderr}"
+        d_data = d_res.json()
+        assert d_data.get("ok") is True
+        assert d_data.get("codegen_diff"), d_data

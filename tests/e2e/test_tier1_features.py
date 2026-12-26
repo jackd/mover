@@ -1,7 +1,7 @@
-"""Tier 1 Opaque-Box E2E Tests: Happy-Path Equivalence Classes (`56` tests across `F1`-`F10`).
+"""Tier 1 Opaque-Box E2E Tests: Happy-Path Equivalence Classes (`74` tests across `F1`-`F16`).
 
 Every test invokes `mover` strictly as an opaque-box CLI user or downstream AI agent
-via subprocess commands (`verify`, `build`, `diff`, `lower`), inspecting exit codes,
+via subprocess commands (`verify`, `build`, `diff`, `lower`, `suggest`), inspecting exit codes,
 stdout/stderr, `--json` payloads, emitted `.ll` / `.s` / `.ptx` / `.o` / `.so` /
 native executable artifacts, `ctypes.CDLL` calls, `git` metadata, and documentation.
 Zero modules from `mover` or `src/mover/*` are imported.
@@ -1406,3 +1406,475 @@ def test_t1_f10_06_mover_usage_skill_adr0007_note08_and_progress_docs() -> None:
     readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert "--emit exe" in readme_text or "diff --lower" in readme_text
     assert "mover-usage" in progress_text or "08-" in progress_text
+
+
+# ===========================================================================
+# Feature F11: Host CPU `--mcpu` Lowering (3)
+# ===========================================================================
+
+
+def test_t1_f11_01_lower_mcpu_native_and_generic_asm(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F11-01: `mover lower --mcpu native` and `--mcpu generic` emit valid host assembly."""
+    src = FIXTURES_DIR / "t1_f7_lowering.mojo"
+    for mcpu in ("native", "generic"):
+        res, out_asm = cached_artifact(
+            "lower",
+            src,
+            emit="asm",
+            extra_args=("--mcpu", mcpu, "--json"),
+            suffix=f"_mcpu_{mcpu}.s",
+        )
+        assert res.returncode == 0, f"--mcpu {mcpu} failed:\n{res.stdout}\n{res.stderr}"
+        assert res.json().get("ok") is True
+        asm_text = out_asm.read_text(encoding="utf-8")
+        assert len(asm_text.strip()) > 100
+        body = extract_asm_fn(asm_text, "fn_dyn_pow2_div_rem")
+        assert not re.search(r"^\s*(?:idiv|div)[qlwb]?\b", body, re.MULTILINE), body
+
+
+def test_t1_f11_02_lower_mcpu_native_exe_parity(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F11-02: `mover lower --mcpu native --emit exe` matches `--mcpu generic` output."""
+    src = FIXTURES_DIR / "t1_f8_emit_targets.mojo"
+    r_nat, exe_nat = cached_artifact(
+        "lower",
+        src,
+        emit="exe",
+        extra_args=("--mcpu", "native", "--json"),
+        suffix="_mcpu_native_exe",
+    )
+    r_gen, exe_gen = cached_artifact(
+        "lower",
+        src,
+        emit="exe",
+        extra_args=("--mcpu", "generic", "--json"),
+        suffix="_mcpu_generic_exe",
+    )
+    assert r_nat.returncode == 0, f"{r_nat.stdout}\n{r_nat.stderr}"
+    assert r_gen.returncode == 0, f"{r_gen.stdout}\n{r_gen.stderr}"
+    assert r_nat.json().get("ok") is True
+    assert r_gen.json().get("ok") is True
+
+    out_nat = run_native_binary(exe_nat)
+    out_gen = run_native_binary(exe_gen)
+    assert out_nat.returncode == 0, out_nat.stderr
+    assert out_gen.returncode == 0, out_gen.stderr
+    assert out_nat.stdout.strip() == "MOVER_EXE_OK 42"
+    assert out_nat.stdout == out_gen.stdout
+
+
+def test_t1_f11_03_diff_lower_mcpu_flag(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F11-03: `mover diff --lower --mcpu {native,generic} --json` forwards `--mcpu` cleanly."""
+    src = FIXTURES_DIR / "t1_f7_lowering.mojo"
+    for mcpu in ("native", "generic"):
+        res = cached_mover("diff", src, "--lower", "--mcpu", mcpu, "--json")
+        assert res.returncode == 0, f"diff --mcpu {mcpu} failed:\n{res.stdout}\n{res.stderr}"
+        data = res.json()
+        assert data.get("ok") is True
+        assert data.get("codegen_diff"), data
+        stats = get_lower_stats(data)
+        assert isinstance(stats, dict)
+
+
+# ===========================================================================
+# Feature F12: GPU `!llvm.loop.unroll.*` Control (3)
+# ===========================================================================
+
+
+def test_t1_f12_01_lower_loop_unroll_disable_emits_metadata(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F12-01: `mover lower --loop-unroll disable --emit llvm` injects
+    `!llvm.loop.unroll.disable` and reports `loop_unroll_hints_added >= 1`.
+    """
+    res, out_ll = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f5_loops_ptrtoint.mojo",
+        emit="llvm",
+        extra_args=("-O", "0", "--loop-unroll", "disable", "--json"),
+        suffix="_unroll_disable.ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    stats = get_lower_stats(data)
+    assert isinstance(stats.get("loop_unroll_hints_added"), int), stats
+    assert stats["loop_unroll_hints_added"] >= 1, stats
+
+    ir_text = out_ll.read_text(encoding="utf-8")
+    assert "llvm.loop.unroll.disable" in ir_text
+
+
+def test_t1_f12_02_lower_loop_unroll_count_emits_metadata(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F12-02: `mover lower --loop-unroll 2 --emit llvm` injects `!llvm.loop.unroll.count`
+    with factor `2` and reports `loop_unroll_hints_added >= 1`.
+    """
+    res, out_ll = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f5_loops_ptrtoint.mojo",
+        emit="llvm",
+        extra_args=("-O", "0", "--loop-unroll", "2", "--json"),
+        suffix="_unroll_2.ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    stats = get_lower_stats(data)
+    assert isinstance(stats.get("loop_unroll_hints_added"), int), stats
+    assert stats["loop_unroll_hints_added"] >= 1, stats
+
+    ir_text = out_ll.read_text(encoding="utf-8")
+    assert "llvm.loop.unroll.count" in ir_text
+    assert re.search(r'"llvm\.loop\.unroll\.count",\s*i32\s+2\b', ir_text), ir_text
+
+
+def test_t1_f12_03_diff_lower_loop_unroll_gpu_sm80(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F12-03: `mover diff --lower --loop-unroll disable --target-accelerator sm_80 --json`
+    succeeds offline and reports `loop_unroll_hints_added >= 1`.
+    """
+    res = cached_mover(
+        "diff",
+        FIXTURES_DIR / "t1_f9_gpu_diff.mojo",
+        "--lower",
+        "--loop-unroll",
+        "disable",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    stats = get_lower_stats(data)
+    assert isinstance(stats.get("loop_unroll_hints_added"), int), stats
+    assert stats["loop_unroll_hints_added"] >= 1, stats
+    row = res.diff_row_for("gpu_vec4_and_div_kernel")
+    assert row["v4_mem_insns_lower"] > 0, row
+
+
+# ===========================================================================
+# Feature F13: Sound Float Preconditions & Per-Instruction `nnan`/`ninf` (3)
+# ===========================================================================
+
+
+def test_t1_f13_01_verify_float_preconditions_comments(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F13-01: `--comments` float preconditions (`requires_isfinite`, `requires_positive`,
+    `requires_nonneg`, `# @requires(eps > 0.0)`) verify cleanly.
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t1_f13_float_fast_math.mojo",
+        "--comments",
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    assert data["summary"]["failed"] == 0, data
+    assert data["summary"]["unknown"] == 0, data
+    assert data["summary"]["proven"] >= 5, data
+    checked = [str(fn) for fn in data.get("functions_checked", [])]
+    assert any("fn_fp_preconditions_basic" in fn for fn in checked), checked
+    assert any("fn_fp_natural_gt_zero_and_isfinite" in fn for fn in checked), checked
+
+
+def test_t1_f13_02_lower_float_fast_math_emits_nnan_and_stats(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F13-02: `mover lower --comments --emit llvm` injects `nnan` on proven-finite FP ops
+    and reports `fp_fast_math_added >= 1`.
+    """
+    res, out_ll = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f13_float_fast_math.mojo",
+        emit="llvm",
+        extra_args=("--comments", "--json"),
+        suffix="_f13_fp.ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    stats = get_lower_stats(data)
+    assert isinstance(stats.get("fp_fast_math_added"), int), stats
+    assert stats["fp_fast_math_added"] >= 1, stats
+
+    ir_text = out_ll.read_text(encoding="utf-8")
+    _, body = extract_llvm_fn(ir_text, "fn_fp_preconditions_basic")
+    assert re.search(r"\bnnan\b", body), body
+
+
+def test_t1_f13_03_lower_float_non_overflowing_emits_nnan_ninf(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F13-03: Non-overflowing FP ops (`fcmp`/`fneg`/`select`) on proven-finite inputs
+    receive both `nnan` and `ninf`.
+    """
+    res, out_ll = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f13_float_fast_math.mojo",
+        emit="llvm",
+        extra_args=("--comments", "--json"),
+        suffix="_f13_fp.ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    ir_text = out_ll.read_text(encoding="utf-8")
+    _, body = extract_llvm_fn(ir_text, "fn_fp_non_overflowing_ops")
+    assert re.search(r"\bnnan\b", body), body
+    assert re.search(r"\bninf\b", body), body
+
+
+# ===========================================================================
+# Feature F14: Contract Discovery Assistant (`mover suggest`) (3)
+# ===========================================================================
+
+ALLOWED_SUGGEST_CATEGORIES: frozenset[str] = frozenset(
+    {"alignment", "div_rem", "loop_bounds", "aliasing", "float_math"}
+)
+
+
+def test_t1_f14_01_suggest_json_schema_and_categories(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F14-01: `mover suggest --json` emits the required schema and valid categories."""
+    res = cached_mover(
+        "suggest",
+        FIXTURES_DIR / "t1_f14_suggest_unannotated.mojo",
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    for top_key in (
+        "source_file",
+        "functions_scanned",
+        "already_proven_summary",
+        "suggestions",
+    ):
+        assert top_key in data, f"Missing top-level key {top_key!r}: {sorted(data.keys())}"
+    assert isinstance(data["functions_scanned"], int) and data["functions_scanned"] >= 3, data
+    suggestions = data["suggestions"]
+    assert isinstance(suggestions, list) and len(suggestions) >= 1, data
+
+    required_item_keys = (
+        "category",
+        "function",
+        "ir_line",
+        "line",
+        "contract_comment",
+        "contract_mojo",
+        "reason",
+        "expected_unlock",
+        "trust_note",
+    )
+    for item in suggestions:
+        assert isinstance(item, dict), item
+        for key in required_item_keys:
+            assert key in item, f"Suggestion missing key {key!r}: {item}"
+        assert item["category"] in ALLOWED_SUGGEST_CATEGORIES, item
+        assert isinstance(item["contract_comment"], str) and item["contract_comment"].strip(), item
+        assert isinstance(item["contract_mojo"], str) and item["contract_mojo"].strip(), item
+
+
+def test_t1_f14_02_suggest_styles_comments_and_mojo(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F14-02: `mover suggest --style comments` and `--style mojo` format human output."""
+    src = FIXTURES_DIR / "t1_f14_suggest_unannotated.mojo"
+    r_com = cached_mover("suggest", src, "--style", "comments")
+    r_mojo = cached_mover("suggest", src, "--style", "mojo")
+    assert r_com.returncode == 0, f"{r_com.stdout}\n{r_com.stderr}"
+    assert r_mojo.returncode == 0, f"{r_mojo.stdout}\n{r_mojo.stderr}"
+    assert "# @" in r_com.stdout, r_com.stdout
+    assert "requires" in r_mojo.stdout, r_mojo.stdout
+    assert r_com.stdout != r_mojo.stdout
+
+
+def test_t1_f14_03_suggest_target_accelerator_sm80(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F14-03: `mover suggest --target-accelerator sm_80 --json` runs offline on GPU IR."""
+    res = cached_mover(
+        "suggest",
+        FIXTURES_DIR / "t1_f9_gpu_diff.mojo",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    for top_key in (
+        "source_file",
+        "functions_scanned",
+        "already_proven_summary",
+        "suggestions",
+    ):
+        assert top_key in data, data
+    assert data["functions_scanned"] >= 1, data
+    assert isinstance(data["suggestions"], list), data
+
+
+# ===========================================================================
+# Feature F15: Quantized MatMul (`int4`/`int8`/`fp8`) & MoE Routing Kernels (3)
+# ===========================================================================
+
+
+def test_t1_f15_01_max_gpu_quant_matmul_verify_sm80(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F15-01: `benchmarks/max_kernels/max_gpu_quant_matmul.mojo` verifies offline on `sm_80`."""
+    kfile = REPO_ROOT / "benchmarks" / "max_kernels" / "max_gpu_quant_matmul.mojo"
+    assert kfile.exists(), f"Missing Phase 4 kernel {kfile}"
+    res = cached_mover(
+        "verify",
+        kfile,
+        "--comments",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    assert data["summary"]["failed"] == 0, data
+    assert data["summary"]["unknown"] == 0, data
+    assert data["summary"]["proven"] >= 1, data
+
+
+def test_t1_f15_02_max_gpu_quant_matmul_lower_ptx_sm80(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F15-02: `max_gpu_quant_matmul.mojo` lowers to clean `sm_80` PTX with zero `div.s64`."""
+    kfile = REPO_ROOT / "benchmarks" / "max_kernels" / "max_gpu_quant_matmul.mojo"
+    assert kfile.exists(), f"Missing Phase 4 kernel {kfile}"
+    res, out_base = cached_artifact(
+        "lower",
+        kfile,
+        emit="asm",
+        extra_args=("--comments", "--target-accelerator", "sm_80", "--json"),
+        suffix="_quant_matmul.ptx",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    assert res.json().get("ok") is True
+    ptx_text = find_ptx_artifact(out_base).read_text(encoding="utf-8")
+    assert ".entry" in ptx_text
+    assert "div.s64" not in ptx_text and "rem.s64" not in ptx_text
+
+
+def test_t1_f15_03_max_gpu_moe_routing_verify_and_lower_sm80(
+    cached_mover: CachedMoverFn,
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F15-03: `benchmarks/max_kernels/max_gpu_moe_routing.mojo` verifies with audited
+    router axioms and lowers to `sm_80` PTX.
+    """
+    kfile = REPO_ROOT / "benchmarks" / "max_kernels" / "max_gpu_moe_routing.mojo"
+    assert kfile.exists(), f"Missing Phase 4 kernel {kfile}"
+    v_res = cached_mover(
+        "verify",
+        kfile,
+        "--comments",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert v_res.returncode == 0, f"{v_res.stdout}\n{v_res.stderr}"
+    v_data = v_res.json()
+    assert v_data.get("ok") is True
+    assert v_data["summary"]["failed"] == 0, v_data
+    assert v_data["summary"]["unknown"] == 0, v_data
+    assert v_data.get("axioms"), f"Expected audited router axiom in {kfile}: {v_data}"
+
+    l_res, out_base = cached_artifact(
+        "lower",
+        kfile,
+        emit="asm",
+        extra_args=("--comments", "--target-accelerator", "sm_80", "--json"),
+        suffix="_moe_routing.ptx",
+    )
+    assert l_res.returncode == 0, f"{l_res.stdout}\n{l_res.stderr}"
+    assert l_res.json().get("ok") is True
+    ptx_text = find_ptx_artifact(out_base).read_text(encoding="utf-8")
+    assert ".entry" in ptx_text
+
+
+# ===========================================================================
+# Feature F16: FlashAttention / Fused Attention + `addrspace(3)` smem (3)
+# ===========================================================================
+
+
+def test_t1_f16_01_max_gpu_flash_attention_verify_sm80(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F16-01: `benchmarks/max_kernels/max_gpu_flash_attention.mojo` verifies offline on
+    `sm_80`.
+    """
+    kfile = REPO_ROOT / "benchmarks" / "max_kernels" / "max_gpu_flash_attention.mojo"
+    assert kfile.exists(), f"Missing Phase 4 kernel {kfile}"
+    res = cached_mover(
+        "verify",
+        kfile,
+        "--comments",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    assert data["summary"]["failed"] == 0, data
+    assert data["summary"]["unknown"] == 0, data
+    assert data["summary"]["proven"] >= 1, data
+
+
+def test_t1_f16_02_max_gpu_flash_attention_lower_ptx_sm80(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F16-02: `max_gpu_flash_attention.mojo` lowers offline to `sm_80` PTX."""
+    kfile = REPO_ROOT / "benchmarks" / "max_kernels" / "max_gpu_flash_attention.mojo"
+    assert kfile.exists(), f"Missing Phase 4 kernel {kfile}"
+    res, out_base = cached_artifact(
+        "lower",
+        kfile,
+        emit="asm",
+        extra_args=("--comments", "--target-accelerator", "sm_80", "--json"),
+        suffix="_flash_attn.ptx",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    assert res.json().get("ok") is True
+    ptx_text = find_ptx_artifact(out_base).read_text(encoding="utf-8")
+    assert ".entry" in ptx_text
+
+
+def test_t1_f16_03_max_gpu_flash_attention_diff_lower_sm80(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F16-03: `mover diff --lower --comments --target-accelerator sm_80 --json` succeeds on
+    `max_gpu_flash_attention.mojo`.
+    """
+    kfile = REPO_ROOT / "benchmarks" / "max_kernels" / "max_gpu_flash_attention.mojo"
+    assert kfile.exists(), f"Missing Phase 4 kernel {kfile}"
+    res = cached_mover(
+        "diff",
+        kfile,
+        "--comments",
+        "--lower",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    assert data.get("codegen_diff"), data
+    stats = get_lower_stats(data)
+    assert isinstance(stats, dict)

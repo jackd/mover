@@ -23,10 +23,10 @@ REPO_ROOT: Path = Path(__file__).resolve().parents[2]
 REPO_TMP: Path = REPO_ROOT / "tmp"
 
 TIER_CONFIG: dict[str, tuple[list[str], int]] = {
-    "1": (["tests/e2e/test_tier1_features.py"], 50),
-    "2": (["tests/e2e/test_tier2_boundaries.py"], 50),
-    "3": (["tests/e2e/test_tier3_combinations.py"], 12),
-    "4": (["tests/e2e/test_tier4_workloads.py"], 6),
+    "1": (["tests/e2e/test_tier1_features.py"], 70),
+    "2": (["tests/e2e/test_tier2_boundaries.py"], 65),
+    "3": (["tests/e2e/test_tier3_combinations.py"], 16),
+    "4": (["tests/e2e/test_tier4_workloads.py"], 8),
     "all": (
         [
             "tests/e2e/test_tier1_features.py",
@@ -34,7 +34,7 @@ TIER_CONFIG: dict[str, tuple[list[str], int]] = {
             "tests/e2e/test_tier3_combinations.py",
             "tests/e2e/test_tier4_workloads.py",
         ],
-        115,
+        160,
     ),
 }
 

@@ -1,9 +1,10 @@
-"""Tier 3 Opaque-Box E2E Tests: Pairwise & 3-Way Cross-Feature Combinations (`14` tests).
+"""Tier 3 Opaque-Box E2E Tests: Pairwise & 3-Way Cross-Feature Combinations (`18` tests).
 
-Tests realistic multi-feature interactions (`F1`-`F10`) across symlinked toolchains,
+Tests realistic multi-feature interactions (`F1`-`F16`) across symlinked toolchains,
 `--comments` desugaring, `ptrtoint` + strided/nested loops, hybrid SMT, explainable
 counterexamples, per-instruction div/rem & aliasing lowering, native `.so`/`exe`
-emission, 3-way `mover diff --lower`, and upstream MAX kernels.
+emission, 3-way `mover diff --lower`, `--mcpu`, `--loop-unroll`, sound float fast-math,
+`mover suggest`, and upstream MAX CPU/GPU kernels.
 Zero modules from `mover` or `src/mover/*` are imported.
 """
 
@@ -609,3 +610,171 @@ def test_t3_c14_skill_recipe_cli_execution_on_zero_axiom_max_swiglu(
     ):
         assert key in data, f"Missing expected top-level key {key!r}"
     assert "forbid-axioms" in skill_text
+
+
+def test_t3_c15_suggest_then_annotate_drops_suggestions(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T3-C15 (`F2 x F13 x F14`): Adding `--comments` contracts proposed by `mover suggest`
+    strictly reduces remaining suggestions.
+    """
+    raw_src = tmp_path / "c15_raw.mojo"
+    raw_src.write_text(
+        "from std.memory import Pointer\n\n"
+        "@no_inline\n"
+        "def c15_scale_kernel(\n"
+        "    a: Pointer[Float32, MutAnyOrigin],\n"
+        "    out_p: Pointer[Float32, MutAnyOrigin],\n"
+        "    n: Int,\n"
+        "    scale: Float32,\n"
+        ") -> Int:\n"
+        "    for i in range(n):\n"
+        "        out_p.unsafe_store(i, a.unsafe_load(i) * scale + Float32(0.5))\n"
+        "    return n\n\n"
+        "def main():\n"
+        "    var a = List[Float32](length=16, fill=Float32(2.0))\n"
+        "    var o = List[Float32](length=16, fill=Float32(0.0))\n"
+        "    _ = c15_scale_kernel(a.unsafe_ptr(), o.unsafe_ptr(), 16, Float32(0.5))\n"
+        f'\n# cache_nonce: {tmp_path}_raw\ncomptime _MOVER_CACHE_NONCE = "{tmp_path}_raw"\n',
+        encoding="utf-8",
+    )
+
+    ann_src = tmp_path / "c15_annotated.mojo"
+    ann_src.write_text(
+        "from std.memory import Pointer\n\n"
+        "@no_inline\n"
+        "def c15_scale_kernel(\n"
+        "    a: Pointer[Float32, MutAnyOrigin],\n"
+        "    out_p: Pointer[Float32, MutAnyOrigin],\n"
+        "    n: Int,\n"
+        "    scale: Float32,\n"
+        ") -> Int:\n"
+        "    # @requires(n >= 4 and n <= 1024 and n % 4 == 0)\n"
+        "    # @requires_aligned[16](a)\n"
+        "    # @requires_aligned[16](out_p)\n"
+        "    # @requires_disjoint(a, out_p)\n"
+        "    # @requires_isfinite(a)\n"
+        "    # @requires_positive(scale)\n"
+        "    for i in range(n):\n"
+        "        # @invariant(i >= 0 and i <= n)\n"
+        "        out_p.unsafe_store(i, a.unsafe_load(i) * scale + Float32(0.5))\n"
+        "    return n\n\n"
+        "def main():\n"
+        "    var a = List[Float32](length=16, fill=Float32(2.0))\n"
+        "    var o = List[Float32](length=16, fill=Float32(0.0))\n"
+        "    var pa = a.unsafe_ptr()\n"
+        "    var po = o.unsafe_ptr()\n"
+        '    # @axiom_aligned[16, "host aligned"](pa)\n'
+        '    # @axiom_aligned[16, "host aligned"](po)\n'
+        '    # @axiom_disjoint["distinct host buffers"](pa, po)\n'
+        '    # @axiom_isfinite["host finite"](pa)\n'
+        "    _ = c15_scale_kernel(pa, po, 16, Float32(0.5))\n"
+        f'\n# cache_nonce: {tmp_path}_ann\ncomptime _MOVER_CACHE_NONCE = "{tmp_path}_ann"\n',
+        encoding="utf-8",
+    )
+
+    r_raw = run_mover("suggest", raw_src, "--json")
+    assert r_raw.returncode == 0, f"{r_raw.stdout}\n{r_raw.stderr}"
+    raw_suggestions = r_raw.json()["suggestions"]
+    assert len(raw_suggestions) >= 1, r_raw.json()
+
+    r_ann = run_mover("suggest", ann_src, "--comments", "--json")
+    assert r_ann.returncode == 0, f"{r_ann.stdout}\n{r_ann.stderr}"
+    ann_suggestions = r_ann.json()["suggestions"]
+    assert len(ann_suggestions) < len(raw_suggestions), (
+        f"Expected fewer suggestions after annotating: raw={len(raw_suggestions)}, "
+        f"annotated={len(ann_suggestions)}"
+    )
+
+
+def test_t3_c16_comments_float_fast_math_and_mcpu_lower(
+    cached_artifact: CachedArtifactFn,
+    tmp_path: Path,
+) -> None:
+    """T3-C16 (`F2 x F11 x F13`): `--comments` float fast-math lowered with `--mcpu native
+    --emit exe` matches stock `mojo build -O3` output.
+    """
+    src = FIXTURES_DIR / "t1_f13_float_fast_math.mojo"
+    res, lower_exe = cached_artifact(
+        "lower",
+        src,
+        emit="exe",
+        extra_args=("--comments", "--mcpu", "native", "--json"),
+        suffix="_c16_fp_native_exe",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    stats = get_lower_stats(data)
+    assert stats.get("fp_fast_math_added", 0) >= 1, stats
+
+    stock_exe = tmp_path / "c16_stock_exe"
+    build = run_mojo_build("-O3", src, "-o", stock_exe)
+    assert build.returncode == 0, build.stderr
+
+    out_low = run_native_binary(lower_exe)
+    out_stk = run_native_binary(stock_exe)
+    assert out_low.returncode == 0, out_low.stderr
+    assert out_stk.returncode == 0, out_stk.stderr
+    assert out_low.stdout.startswith("T1_F13_OK"), out_low.stdout
+    assert out_low.stdout == out_stk.stdout
+
+
+def test_t3_c17_gpu_unroll_disable_on_quant_matmul_sm80(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T3-C17 (`F2 x F12 x F15`): `max_gpu_quant_matmul.mojo` lowered with `--loop-unroll
+    disable --target-accelerator sm_80 --emit llvm` emits `!llvm.loop.unroll.disable`.
+    """
+    kfile = REPO_ROOT / "benchmarks" / "max_kernels" / "max_gpu_quant_matmul.mojo"
+    assert kfile.exists(), f"Missing Phase 4 kernel {kfile}"
+    res, out_ll = cached_artifact(
+        "lower",
+        kfile,
+        emit="llvm",
+        extra_args=(
+            "-O",
+            "0",
+            "--comments",
+            "--target-accelerator",
+            "sm_80",
+            "--loop-unroll",
+            "disable",
+            "--json",
+        ),
+        suffix="_c17_quant_unroll_disable.ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    stats = get_lower_stats(data)
+    assert stats.get("loop_unroll_hints_added", 0) >= 1, stats
+    assert "llvm.loop.unroll.disable" in out_ll.read_text(encoding="utf-8")
+
+
+def test_t3_c18_gpu_diff_lower_unroll_on_flash_attention_sm80(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T3-C18 (`F9 x F12 x F16`): `mover diff --lower --loop-unroll disable` on
+    `max_gpu_flash_attention.mojo` (`sm_80`) succeeds and reports unroll hints.
+    """
+    kfile = REPO_ROOT / "benchmarks" / "max_kernels" / "max_gpu_flash_attention.mojo"
+    assert kfile.exists(), f"Missing Phase 4 kernel {kfile}"
+    res = cached_mover(
+        "diff",
+        kfile,
+        "--comments",
+        "--lower",
+        "--loop-unroll",
+        "disable",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    assert data.get("codegen_diff"), data
+    stats = get_lower_stats(data)
+    assert stats.get("loop_unroll_hints_added", 0) >= 1, stats

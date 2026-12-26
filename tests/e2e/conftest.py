@@ -352,13 +352,22 @@ def run_native_binary(
 
 
 def get_lower_stats(payload: dict[str, Any]) -> dict[str, Any]:
-    """Assert `PROJECT.md:93` top-level `'stats'` key on `mover lower --json` and return it."""
-    assert "stats" in payload, (
-        f"Expected top-level 'stats' key in mover lower --json payload, "
+    """Return lowering stats dict from `mover lower --json` (`lowering_stats` or `stats`)
+    or `mover diff --lower --json` (`lower_stats`).
+    """
+    stats = (
+        payload.get("lowering_stats")
+        if isinstance(payload.get("lowering_stats"), dict)
+        else payload.get("stats")
+        if isinstance(payload.get("stats"), dict)
+        else payload.get("lower_stats")
+        if isinstance(payload.get("lower_stats"), dict)
+        else None
+    )
+    assert isinstance(stats, dict), (
+        f"Expected top-level 'lowering_stats', 'stats', or 'lower_stats' dict in payload, "
         f"got keys: {sorted(payload.keys())}"
     )
-    stats = payload["stats"]
-    assert isinstance(stats, dict), f"Expected 'stats' to be a dict, got {type(stats).__name__}"
     return stats
 
 

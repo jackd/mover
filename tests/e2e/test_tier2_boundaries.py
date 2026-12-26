@@ -1,14 +1,16 @@
-"""Tier 2 Opaque-Box E2E Tests: Boundary, Negative, Soundness & Error-Envelope Cases (`54` tests).
+"""Tier 2 Opaque-Box E2E Tests: Boundary, Negative, Soundness & Error-Envelope Cases (`70` tests).
 
 Validates fail-closed error handling (exit code `2` + valid `--json` error envelopes),
 unproven-hint refusal (exit code `1` + zero artifact creation), hybrid-SMT 64-bit
 wrapping/division traps, loop/pointer off-by-one soundness rejections, counterexample
-boundary tags & cone-of-influence filtering, conservative lowering controls, and
-upstream MAX mutation controls. Zero modules from `mover` or `src/mover/*` are imported.
+boundary tags & cone-of-influence filtering, conservative lowering controls, float
+`nnan`/`ninf` soundness traps, read-only `mover suggest` invariants, and upstream MAX
+mutation controls. Zero modules from `mover` or `src/mover/*` are imported.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
@@ -1139,3 +1141,380 @@ def test_t2_f10_06_mover_usage_skill_documents_soundness_guardrails_and_valid_li
         assert cand_rel_skill.exists() or cand_rel_root.exists(), (
             f"Broken relative markdown link {raw_target!r} in {skill_path}"
         )
+
+
+# ===========================================================================
+# Feature F11: Host CPU `--mcpu` Negative/Boundary Cases (2)
+# ===========================================================================
+
+
+def test_t2_f11_01_invalid_mcpu_fails_closed(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T2-F11-01: Invalid `--mcpu` on `mover lower` fails closed with `rc == 2` and creates no
+    output file.
+    """
+    out_asm = tmp_path / "bad_mcpu.s"
+    res = run_mover(
+        "lower",
+        FIXTURES_DIR / "t1_f7_lowering.mojo",
+        "--mcpu",
+        "definitely_invalid_cpu_target_999",
+        "--emit",
+        "asm",
+        "-o",
+        out_asm,
+        "--json",
+    )
+    assert res.returncode == 2, f"Expected rc=2, got {res.returncode}\n{res.stdout}\n{res.stderr}"
+    assert not out_asm.exists(), "Invalid --mcpu must not create an output artifact"
+    if res.stdout.strip():
+        assert_exit2_json_error(res)
+
+
+def test_t2_f11_02_diff_invalid_mcpu_fails_closed(
+    run_mover: RunMoverFn,
+) -> None:
+    """T2-F11-02: Invalid `--mcpu` on `mover diff --lower` fails closed with `rc == 2`."""
+    res = run_mover(
+        "diff",
+        FIXTURES_DIR / "t1_f7_lowering.mojo",
+        "--lower",
+        "--mcpu",
+        "definitely_invalid_cpu_target_999",
+        "--json",
+    )
+    assert res.returncode == 2, f"Expected rc=2, got {res.returncode}\n{res.stdout}\n{res.stderr}"
+    if res.stdout.strip():
+        assert_exit2_json_error(res)
+
+
+# ===========================================================================
+# Feature F12: GPU `!llvm.loop.unroll.*` Negative/Boundary Cases (3)
+# ===========================================================================
+
+
+def test_t2_f12_01_invalid_loop_unroll_zero_fails_closed(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T2-F12-01: `--loop-unroll 0` fails closed with `rc == 2` and emits no file."""
+    out_ll = tmp_path / "bad_unroll_0.ll"
+    res = run_mover(
+        "lower",
+        FIXTURES_DIR / "t1_f5_loops_ptrtoint.mojo",
+        "--loop-unroll",
+        "0",
+        "--emit",
+        "llvm",
+        "-o",
+        out_ll,
+        "--json",
+    )
+    assert res.returncode == 2, f"Expected rc=2, got {res.returncode}\n{res.stdout}\n{res.stderr}"
+    assert not out_ll.exists()
+
+
+def test_t2_f12_02_invalid_loop_unroll_string_fails_closed(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T2-F12-02: `--loop-unroll bogus` fails closed with `rc == 2` and emits no file."""
+    out_ll = tmp_path / "bad_unroll_bogus.ll"
+    res = run_mover(
+        "lower",
+        FIXTURES_DIR / "t1_f5_loops_ptrtoint.mojo",
+        "--loop-unroll",
+        "bogus",
+        "--emit",
+        "llvm",
+        "-o",
+        out_ll,
+        "--json",
+    )
+    assert res.returncode == 2, f"Expected rc=2, got {res.returncode}\n{res.stdout}\n{res.stderr}"
+    assert not out_ll.exists()
+
+
+def test_t2_f12_03_loop_unroll_auto_adds_zero_unroll_hints(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T2-F12-03: `--loop-unroll auto` adds zero `!llvm.loop.unroll.*` hints."""
+    res, out_ll = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f5_loops_ptrtoint.mojo",
+        emit="llvm",
+        extra_args=("-O", "0", "--loop-unroll", "auto", "--json"),
+        suffix="_unroll_auto.ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    stats = get_lower_stats(res.json())
+    assert stats.get("loop_unroll_hints_added") == 0, stats
+    ir_text = out_ll.read_text(encoding="utf-8")
+    assert "llvm.loop.unroll.disable" not in ir_text
+    assert "llvm.loop.unroll.count" not in ir_text
+
+
+# ===========================================================================
+# Feature F13: Sound Float Preconditions & `nnan`/`ninf` Soundness Traps (4)
+# ===========================================================================
+
+
+def test_t2_f13_01_missing_isfinite_emits_no_nnan_ninf(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T2-F13-01: Unconstrained float ops (missing `requires_isfinite`) MUST NOT receive `nnan`
+    or `ninf`.
+    """
+    res, out_ll = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t2_f13_float_soundness_traps.mojo",
+        emit="llvm",
+        extra_args=("--comments", "--json"),
+        suffix="_f13_traps.ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    ir_text = out_ll.read_text(encoding="utf-8")
+    _, body = extract_llvm_fn(ir_text, "fn_unconstrained_fp_ops")
+    fp_lines = [
+        ln for ln in body.splitlines() if re.search(r"\b(?:fadd|fmul|fdiv|fcmp|fneg)\b", ln)
+    ]
+    assert fp_lines, f"Expected FP instructions in fn_unconstrained_fp_ops:\n{body}"
+    assert not re.search(r"\bnnan\b", body), f"Unsound nnan on unconstrained FP ops:\n{body}"
+    assert not re.search(r"\bninf\b", body), f"Unsound ninf on unconstrained FP ops:\n{body}"
+
+
+def test_t2_f13_02_fadd_fmul_fdiv_never_emit_ninf(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T2-F13-02: `fadd`, `fmul`, and `fdiv` on merely-finite inputs can overflow to `+-inf`,
+    so they MUST NOT receive `ninf`.
+    """
+    res, out_ll = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t2_f13_float_soundness_traps.mojo",
+        emit="llvm",
+        extra_args=("--comments", "--json"),
+        suffix="_f13_traps.ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    ir_text = out_ll.read_text(encoding="utf-8")
+    _, body = extract_llvm_fn(ir_text, "fn_finite_overflowing_fp_ops")
+    fp_arith_lines = [ln for ln in body.splitlines() if re.search(r"\b(?:fadd|fmul|fdiv)\b", ln)]
+    assert fp_arith_lines, f"Expected fadd/fmul/fdiv in fn_finite_overflowing_fp_ops:\n{body}"
+    for ln in fp_arith_lines:
+        assert not re.search(r"\bninf\b", ln), f"Unsound ninf on overflowing FP instruction: {ln}"
+
+
+def test_t2_f13_03_nonneg_does_not_prove_positive(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T2-F13-03: `requires_nonneg(x)` allows `x == 0.0` and MUST fail `prove_positive(x)`."""
+    src = tmp_path / "nonneg_not_positive.mojo"
+    src.write_text(
+        "from std.memory import Pointer\n\n"
+        "@no_inline\n"
+        "def fn_nonneg_trap(out_p: Pointer[Float32, MutAnyOrigin], x: Float32) -> Float32:\n"
+        "    # @requires_nonneg(x)\n"
+        "    # @prove_positive(x)\n"
+        "    out_p.unsafe_store(0, x)\n"
+        "    return x\n\n"
+        "def main():\n"
+        "    var buf = List[Float32](length=2, fill=Float32(0.0))\n"
+        "    _ = fn_nonneg_trap(buf.unsafe_ptr(), Float32(0.0))\n"
+        f'\n# cache_nonce: {tmp_path}\ncomptime _MOVER_CACHE_NONCE = "{tmp_path}"\n',
+        encoding="utf-8",
+    )
+    res = run_mover("verify", src, "--comments", "--json")
+    data = assert_exit1_verification_or_policy(res)
+    assert data["summary"]["failed"] >= 1, data
+
+
+def test_t2_f13_04_gt_zero_without_isfinite_does_not_prove_isfinite(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T2-F13-04: `# @requires(eps > 0.0)` alone allows `+inf` and MUST fail
+    `prove_isfinite(eps)`.
+    """
+    src = tmp_path / "gt_zero_not_isfinite.mojo"
+    src.write_text(
+        "from std.memory import Pointer\n\n"
+        "@no_inline\n"
+        "def fn_gt_zero_trap(out_p: Pointer[Float32, MutAnyOrigin], eps: Float32) -> Float32:\n"
+        "    # @requires(eps > 0.0)\n"
+        "    # @prove_isfinite(eps)\n"
+        "    out_p.unsafe_store(0, eps)\n"
+        "    return eps\n\n"
+        "def main():\n"
+        "    var buf = List[Float32](length=2, fill=Float32(0.0))\n"
+        "    _ = fn_gt_zero_trap(buf.unsafe_ptr(), Float32(1.0))\n"
+        f'\n# cache_nonce: {tmp_path}\ncomptime _MOVER_CACHE_NONCE = "{tmp_path}"\n',
+        encoding="utf-8",
+    )
+    res = run_mover("verify", src, "--comments", "--json")
+    data = assert_exit1_verification_or_policy(res)
+    assert data["summary"]["failed"] >= 1, data
+
+
+# ===========================================================================
+# Feature F14: Contract Discovery Assistant (`mover suggest`) Negative Cases (3)
+# ===========================================================================
+
+
+def test_t2_f14_01_suggest_is_strictly_read_only(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T2-F14-01: `mover suggest` never modifies the target `.mojo` file (SHA-256 unchanged)."""
+    orig_bytes = (FIXTURES_DIR / "t1_f14_suggest_unannotated.mojo").read_bytes()
+    target = tmp_path / "readonly_suggest_target.mojo"
+    target.write_bytes(orig_bytes)
+    sha_before = hashlib.sha256(target.read_bytes()).hexdigest()
+
+    res = run_mover("suggest", target, "--json")
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    sha_after = hashlib.sha256(target.read_bytes()).hexdigest()
+    assert sha_after == sha_before, "mover suggest mutated the source file!"
+
+
+def test_t2_f14_02_suggest_never_proposes_axiom(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T2-F14-02: `mover suggest` never proposes `axiom` in any comment or Mojo contract."""
+    res = cached_mover(
+        "suggest",
+        FIXTURES_DIR / "t1_f14_suggest_unannotated.mojo",
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    for item in data.get("suggestions", []):
+        assert "axiom" not in str(item.get("contract_comment", "")).lower(), item
+        assert "axiom" not in str(item.get("contract_mojo", "")).lower(), item
+
+
+def test_t2_f14_03_suggest_invalid_syntax_exits_2(
+    run_mover: RunMoverFn,
+) -> None:
+    """T2-F14-03: `mover suggest` on invalid Mojo syntax exits `2` with valid JSON error."""
+    res = run_mover("suggest", FIXTURES_DIR / "t2_bad_syntax.mojo", "--json")
+    assert_exit2_json_error(res, "MojoCompileError")
+
+
+# ===========================================================================
+# Feature F15: Quantized MatMul & MoE Routing Mutation Controls (2)
+# ===========================================================================
+
+
+def _strip_comment_directives(src_text: str, prefix_pattern: str) -> tuple[str, int]:
+    """Remove matching `# @...` comment contract lines and return `(new_text, removed_count)`."""
+    pat = re.compile(prefix_pattern)
+    kept: list[str] = []
+    removed = 0
+    for line in src_text.splitlines():
+        if pat.match(line):
+            removed += 1
+        else:
+            kept.append(line)
+    return "\n".join(kept) + "\n", removed
+
+
+def test_t2_f15_01_quant_matmul_mutated_contract_fails(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T2-F15-01: Stripping `# @requires` / `# @axiom` contracts from
+    `max_gpu_quant_matmul.mojo` fails verification (`rc == 1`).
+    """
+    kfile = REPO_ROOT / "benchmarks" / "max_kernels" / "max_gpu_quant_matmul.mojo"
+    assert kfile.exists(), f"Missing Phase 4 kernel {kfile}"
+    orig = kfile.read_text(encoding="utf-8")
+    mutated_text, removed = _strip_comment_directives(
+        orig, r"^\s*#\s*@(?:requires(?:_\w+)?|axiom(?:_\w+)?)\b"
+    )
+    assert removed >= 1, f"Expected at least 1 # @requires / # @axiom directive in {kfile}"
+
+    mutated = tmp_path / "buggy_quant_matmul.mojo"
+    mutated.write_text(
+        mutated_text + f'\n# cache_nonce: {tmp_path}\ncomptime _MOVER_CACHE_NONCE = "{tmp_path}"\n',
+        encoding="utf-8",
+    )
+    res = run_mover("verify", mutated, "--comments", "--target-accelerator", "sm_80", "--json")
+    data = assert_exit1_verification_or_policy(res)
+    assert data["summary"]["failed"] >= 1 or data["summary"]["unknown"] >= 1, data
+
+
+def test_t2_f15_02_moe_routing_without_router_axiom_fails(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T2-F15-02: Removing `# @axiom` router bounds from `max_gpu_moe_routing.mojo` fails
+    verification (`rc == 1`).
+    """
+    kfile = REPO_ROOT / "benchmarks" / "max_kernels" / "max_gpu_moe_routing.mojo"
+    assert kfile.exists(), f"Missing Phase 4 kernel {kfile}"
+    orig = kfile.read_text(encoding="utf-8")
+    mutated_text, removed = _strip_comment_directives(orig, r"^\s*#\s*@axiom(?:_\w+)?\b")
+    assert removed >= 1, f"Expected at least 1 # @axiom directive in {kfile}"
+
+    mutated = tmp_path / "buggy_moe_routing.mojo"
+    mutated.write_text(
+        mutated_text + f'\n# cache_nonce: {tmp_path}\ncomptime _MOVER_CACHE_NONCE = "{tmp_path}"\n',
+        encoding="utf-8",
+    )
+    res = run_mover("verify", mutated, "--comments", "--target-accelerator", "sm_80", "--json")
+    data = assert_exit1_verification_or_policy(res)
+    assert data["summary"]["failed"] >= 1 or data["summary"]["unknown"] >= 1, data
+
+
+# ===========================================================================
+# Feature F16: FlashAttention Negative & Mutation Controls (2)
+# ===========================================================================
+
+
+def test_t2_f16_01_flash_attention_without_comments_warns_and_blocks(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T2-F16-01: Running `mover verify` on `max_gpu_flash_attention.mojo` without `--comments`
+    emits `UNPARSED_COMMENT_CONTRACTS` and fails `--deny-warnings` (`rc == 1`).
+    """
+    kfile = REPO_ROOT / "benchmarks" / "max_kernels" / "max_gpu_flash_attention.mojo"
+    assert kfile.exists(), f"Missing Phase 4 kernel {kfile}"
+    res = cached_mover(
+        "verify",
+        kfile,
+        "--target-accelerator",
+        "sm_80",
+        "--deny-warnings",
+        "--json",
+    )
+    data = assert_exit1_verification_or_policy(res)
+    assert has_warning(data, "UNPARSED_COMMENT_CONTRACTS"), data
+
+
+def test_t2_f16_02_flash_attention_mutated_proof_fails(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T2-F16-02: Stripping `# @requires` / `# @axiom` contracts from
+    `max_gpu_flash_attention.mojo` fails verification (`rc == 1`).
+    """
+    kfile = REPO_ROOT / "benchmarks" / "max_kernels" / "max_gpu_flash_attention.mojo"
+    assert kfile.exists(), f"Missing Phase 4 kernel {kfile}"
+    orig = kfile.read_text(encoding="utf-8")
+    mutated_text, removed = _strip_comment_directives(
+        orig, r"^\s*#\s*@(?:requires(?:_\w+)?|axiom(?:_\w+)?)\b"
+    )
+    assert removed >= 1, f"Expected at least 1 # @requires / # @axiom directive in {kfile}"
+
+    mutated = tmp_path / "buggy_flash_attention.mojo"
+    mutated.write_text(
+        mutated_text + f'\n# cache_nonce: {tmp_path}\ncomptime _MOVER_CACHE_NONCE = "{tmp_path}"\n',
+        encoding="utf-8",
+    )
+    res = run_mover("verify", mutated, "--comments", "--target-accelerator", "sm_80", "--json")
+    data = assert_exit1_verification_or_policy(res)
+    assert data["summary"]["failed"] >= 1 or data["summary"]["unknown"] >= 1, data

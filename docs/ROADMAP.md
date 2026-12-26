@@ -118,25 +118,25 @@
 
 ---
 
-## Phase 4: Targeted Lowering Polish, Agent Discovery & Advanced LLM Kernels *(Planned)*
+## Phase 4: Targeted Lowering Polish, Agent Discovery & Advanced LLM Kernels *(Complete)*
 
-**Goal:** Close the concrete performance and ergonomics gaps surfaced by our Phase 2A/3 CPU and NVIDIA L4 GPU measurements—without feature bloat—and extend verification to the most division-, bit-packing-, and shared-memory-heavy LLM kernels.
+**Goal:** Close the concrete performance and ergonomics gaps surfaced by our Phase 2A/3 CPU and NVIDIA L4 GPU measurements—without feature bloat—and extend verification to the most division-, bit-packing-, and shared-memory-heavy LLM kernels. *(Phase 2B upstream `modular/modular` C++ changes remain deferred/excluded.)*
 
-### Planned Deliverables
+### Completed Deliverables ([Research Note 09](research/09-phase4-lowering-suggest-and-llm-kernels.md))
 1. **Host CPU target-feature lowering (`--mcpu` / `-mcpu=native` in `src/mover/ir_lower.py`):**
-   - Pass host target CPU features (`-mcpu=native` by default, overridable via `--mcpu`) to `llc-20` so `mover lower --emit exe` generates native AVX2 / AVX-512 / Apple Silicon NEON vector code instead of baseline x86-64 SSE (closing the `0.94x–0.96x` CPU gap observed on `max_gather_checked_cpu` and `max_swiglu_fused` in Research Note 08).
-2. **GPU loop-unroll & SASS register-pressure control:**
-   - When Phase 2A folds inner-loop bounds checks into branchless loops, `opt-20 -O3` can aggressively unroll and raise SASS register usage (`40` vs. `31` regs on `max_softmax_gpu_block`, `31` vs. `25` on `max_rope_gpu`). Add optional conservative `!llvm.loop.unroll.*` metadata emission in `ir_lower.py` so occupancy-limited kernels keep both branchless loops and low register pressure.
+   - Passes `-mcpu=native` by default (overridable via `--mcpu`) to `opt-20` and `llc-20` on host CPU targets only (strictly isolated from NVPTX GPU targets), unlocking 512-bit AVX-512 codegen (`max_swiglu_fused` **~9.3x faster** than `--mcpu generic`, `1.31 ms` vs `12.15 ms`, bit-exact checksum; `max_gather_checked_cpu` down to `42` insns with `0` `memcpy@PLT`).
+2. **GPU loop-unroll & SASS register-pressure control (`--loop-unroll {auto,disable,<N>}`):**
+   - Exports natural-loop backedge IR lines (`loop_backedge_lines`) in `ProvenFunctionFacts` and injects `!llvm.loop.unroll.disable` / `!llvm.loop.unroll.count` metadata with a duplicate-metadata guard, cutting live GPU SASS registers by **-34% to -70%** (`Softmax 60 -> 32`, `RMSNorm 47 -> 31`, `MoE 42 -> 24`, `Gather 46 -> 14`) with zero spills (`--loop-unroll 2` boosts Softmax `Lower` by `+4.8%` to **3.32x** over `Off`).
 3. **Contract discovery assistant (`mover suggest`):**
-   - Read-only CLI command that scans a Mojo kernel's LLVM IR for unvectorized `align 1` loads/stores, signed `sdiv`/`srem` instructions, and inner-loop bounds checks, proposing the exact minimal `# @requires` / `# @requires_aligned[16]` annotations needed to unlock them (accelerating onboarding for both humans and downstream coding agents).
-4. **Sound per-instruction fast-math flags (`isfinite` / `positive` float preconditions):**
-   - Extend contracts with lightweight floating-point preconditions (e.g., `# @requires(eps > 0.0)`, `# @requires(isfinite(x))`) so `mover lower` can attach LLVM `nnan`/`ninf` flags *only* to proven-safe operations (such as Softmax `max` reductions or RMSNorm `rsqrt`) without enabling unsafe global `-ffast-math`.
+   - Strictly read-only CLI (`src/mover/suggest.py`) reusing `verify_module(collect_facts=True)` across 5 detectors (`alignment`, `div_rem`, `loop_bounds`, `aliasing`, `float_math`) to propose minimal `# @requires` / `# @requires_aligned` / `# @requires_disjoint` / float contracts—never editing files or proposing `axiom`.
+4. **Sound per-instruction fast-math flags (`isfinite` / `positive` / `nonneg` float preconditions):**
+   - Added 9 float contract primitives (`requires_*`/`prove_*`/`axiom_*` across `SIMD`, `Pointer`, and `Span`, plus `# @requires(eps > 0.0)`) backed by a sound 7-state IEEE-754 abstract-interpretation lattice (`src/mover/fp_analysis.py`) with flow-sensitive disjointness and mixed-width store type-punning invalidation, emitting per-instruction `nnan`/`ninf` without unsafe global `-ffast-math`.
 5. **Quantized MatMul (`int4`/`int8`/`fp8`) & MoE routing kernel suite:**
-   - Verify and benchmark quantized inference and Mixture-of-Experts routing kernels rich in group-index division/modulo (`idx // group_size`, `idx % group_size`), bit-packing shifts, and scale-table gathers.
-6. **FlashAttention / Fused Attention verification:**
-   - Verify shared-memory (`smem`) tile bounds, causal masks (`k <= q`), and bank-conflict-free swizzle alignment inside a real MAX FlashAttention kernel.
+   - Added zero-dependency `--comments` MAX GPU kernels (`max_gpu_quant_matmul.mojo`, `max_gpu_moe_routing.mojo`), eliminating PTX group-index divisions and achieving live GPU speedups of **1.70x (`int4`)**, **1.44x (`int8`)**, **1.43x (`fp8`)** (**1.32x–1.55x** over `Assume`, `0.0` diff vs `Off`) and **3.01x** on MoE Top-K Routing (`0.0` diff vs NumPy reference).
+6. **FlashAttention / Fused Attention verification (`ptr addrspace(3)` shared memory):**
+   - Modeled `ptr addrspace(3)` shared-memory alignment and strict global-vs-shared disjointness (conservatively keeping `external addrspace(3)` dynamic smem non-disjoint) in `vir.py`/`llvm_parser.py`/`prover.py`, and verified `max_gpu_flash_attention.mojo` (`smem` tile bounds, causal mask `kv_pos <= q_pos`, 16-byte XOR swizzle alignment), eliminating all `128` byte-level memory ops (`128 -> 0`) for a **3.66x speedup over `Off`** and **2.74x over `Assume`** (`1.86e-7` max error vs NumPy reference).
 
-### Exit Criteria
-- [ ] `mover lower --emit exe` with host target features matches or outperforms `MOVER_MODE=assume` on `max_gather_checked_cpu` and `max_swiglu_fused` with 100% checksum parity.
-- [ ] `mover suggest` accurately identifies missing alignment, division, and bounds contracts on unannotated MAX kernels.
-- [ ] Verified quantized MatMul / MoE and FlashAttention kernels benchmarked in a batched GPU session with measurable PTX/SASS and runtime wins.
+### Exit Criteria *(Met)*
+- [x] `mover lower --emit exe` with host target features matches or outperforms `MOVER_MODE=assume` on `max_gather_checked_cpu` and `max_swiglu_fused` with 100% checksum parity.
+- [x] `mover suggest` accurately identifies missing alignment, division, bounds, aliasing, and float-math contracts on unannotated MAX kernels (`tests/test_suggest.py`, `tests/e2e/`).
+- [x] Verified quantized MatMul / MoE and FlashAttention kernels benchmarked in a single batched Colab GPU session (`NVIDIA Tesla T4`, `sm_75`, `0` spills across all 38 cubins, verified session teardown) with measurable PTX/SASS and runtime wins ([Research Note 09](research/09-phase4-lowering-suggest-and-llm-kernels.md)).
