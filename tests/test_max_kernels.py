@@ -15,6 +15,7 @@ Covers:
 from __future__ import annotations
 
 import importlib.util
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -27,7 +28,7 @@ from mover.pipeline import lower_verified, verify_file
 ROOT = Path(__file__).resolve().parents[1]
 MAX_BENCH = ROOT / "benchmarks" / "max_kernels"
 HAS_MAX = importlib.util.find_spec("max") is not None
-HAS_LLVM20 = shutil.which("opt-20") is not None and shutil.which("llc-20") is not None
+HAS_LLVM20 = shutil.which("opt-22") is not None and shutil.which("llc-22") is not None
 
 
 def test_desugar_gpu_launch_bounds_and_prove_aligned() -> None:
@@ -120,8 +121,8 @@ def test_phase3_max_gpu_rmsnorm_phase2a_lower_sm80(tmp_path: Path) -> None:
     assert st.branches_folded == 2
 
     ptx = out_ptx.read_text(encoding="utf-8")
-    assert ptx.count("ld.global.v4.f32") >= 4
-    assert ptx.count("st.global.v4.f32") >= 2
+    assert len(re.findall(r"\bld\.global(?:\.nc)?\.v4\.(?:b32|f32)\b", ptx)) >= 4
+    assert len(re.findall(r"\bst\.global\.v4\.(?:b32|f32)\b", ptx)) >= 2
     assert ptx.count("ld.global.f32") == 0
     assert ptx.count("st.global.f32") == 0
     assert ptx.count("ld.global.b8") == 0
@@ -282,7 +283,7 @@ def test_phase4_max_gpu_quant_matmul_verify_and_lower_sm80(tmp_path: Path) -> No
     assert ".entry" in ptx
     assert "div.s64" not in ptx
     assert "rem.s64" not in ptx
-    assert "ld.global.v4.f32" in ptx
+    assert re.search(r"\bld\.global(?:\.nc)?\.v4\.(?:b32|f32)\b", ptx) is not None
 
 
 @pytest.mark.skipif(not HAS_MAX, reason="Modular `max` package not installed")

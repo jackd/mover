@@ -34,7 +34,7 @@ from mover.pipeline import lower_verified, verify_file
 from mover.prover import verify_module
 from mover.smt_hybrid import try_prove_bv_via_guarded_int_detailed
 
-HAS_LLVM20 = shutil.which("opt-20") is not None and shutil.which("llc-20") is not None
+HAS_LLVM20 = shutil.which("opt-22") is not None and shutil.which("llc-22") is not None
 
 
 # ---------------------------------------------------------------------------

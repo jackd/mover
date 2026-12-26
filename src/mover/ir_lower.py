@@ -20,8 +20,8 @@ identified in Phases 0-1.75:
    so LLVM's `SimplifyCFG` eliminates redundant bounds checks with zero
    warp-divergence hazards.
 
-Every lowered IR module is structurally verified by `opt-20 -passes=verify`
-before running `opt-20 -O<N>` and `llc-20`.
+Every lowered IR module is structurally verified by `opt-22 -passes=verify`
+before running `opt-22 -O<N>` and `llc-22`.
 """
 
 from __future__ import annotations
@@ -91,14 +91,9 @@ class LowerIRResult:
 
 
 # ---------------------------------------------------------------------------
-# LLVM 22 -> LLVM 20 Compatibility Shim
+# Modular LLVM 22 -> Upstream LLVM 22 Literal Normalization
 # ---------------------------------------------------------------------------
 
-_LIFETIME_CALL_RE = re.compile(r"(call\s+void\s+@llvm\.lifetime\.(?:start|end)\.p0)\(\s*ptr\s+")
-_LIFETIME_DECL_RE = re.compile(
-    r"(declare\s+void\s+@llvm\.lifetime\.(?:start|end)\.p0)\(\s*ptr([^)]*)\)"
-)
-_CAPTURES_OTHER_RE = re.compile(r"\bcaptures\([^)]*\)\s*")
 _FLOAT_DEC_RE = re.compile(r"\bfloat\s+([-+]?\d+\.\d+e[-+]?\d+)\b")
 _FLOAT_F0X_RE = re.compile(r"\bf0x([0-9A-Fa-f]{8})\b")
 
@@ -122,31 +117,15 @@ def _normalize_f0x_literal(match: re.Match[str]) -> str:
     return f"0x{bits:016X}"
 
 
-def downgrade_llvm_ir_for_opt20(ir_text: str) -> str:
-    """Translate Mojo 1.3.0 (LLVM 22) IR syntax extensions to LLVM 20.
+def normalize_llvm_ir_for_opt22(ir_text: str) -> str:
+    """Normalize Modular's LLVM 22 float literal extensions for upstream `opt-22`/`llc-22`.
 
-    Empirically verified against both host x86_64 `.ll` and all 13 GPU
-    `.nvptx.ll` benchmark kernels emitted by `mojo 1.3.0 --emit llvm -g1`:
-      1. Strip `nocreateundeforpoison` (added in LLVM 21).
-      2. Rewrite `captures(none)` -> `nocapture` (and drop other `captures(...)`).
-      3. Rewrite 1-arg `@llvm.lifetime.{start,end}.p0(ptr ...)` to LLVM 20's
-         2-arg `(i64 -1, ptr ...)` / `(i64 immarg, ptr ...)`.
-      4. Convert non-exact decimal `float` constants and LLVM 22 `f0x<8-hex>`
-         literals to LLVM 20's canonical `0x<16-hex>` double-encoded float32 literal.
+    Modular's bundled LLVM 22 prints `f0x<8-hex>`, non-exact decimal `float`, and
+    `+qnan`/`-qnan` literals; upstream LLVM 22 expects canonical 16-hex IEEE-754 double
+    encoding for float32/float64 constants.
     """
-    out = ir_text.replace(" nocreateundeforpoison", "")
-    out = out.replace("captures(none)", "nocapture")
-    out = _CAPTURES_OTHER_RE.sub("", out)
-    out = _LIFETIME_CALL_RE.sub(r"\1(i64 -1, ptr ", out)
-    out = _LIFETIME_DECL_RE.sub(r"\1(i64 immarg, ptr\2)", out)
-    out = _FLOAT_DEC_RE.sub(_normalize_float32_literal, out)
+    out = _FLOAT_DEC_RE.sub(_normalize_float32_literal, ir_text)
     out = _FLOAT_F0X_RE.sub(_normalize_f0x_literal, out)
-    # LLVM 22 renamed `@llvm.nvvm.barrier.sync(i32)` to
-    # `@llvm.nvvm.barrier.cta.sync.aligned.all(i32)`; rewrite back for LLVM 20
-    # so `llc-20` emits native `bar.sync` rather than an unresolved `.extern .func`.
-    out = out.replace("@llvm.nvvm.barrier.cta.sync.aligned.all", "@llvm.nvvm.barrier.sync")
-    # LLVM 22 prints canonical quiet NaN literals as `+qnan`/`-qnan` (e.g. from
-    # `Float32(Float8_e4m3fn)` conversions); LLVM 20 expects hex double encoding.
     out = out.replace("float +qnan", "float 0x7FF8000000000000")
     out = out.replace("float -qnan", "float 0xFFF8000000000000")
     out = out.replace("double +qnan", "double 0x7FF8000000000000")
@@ -657,7 +636,7 @@ def lower_llvm_ir(
     mcpu: str | None = "native",
     loop_unroll: str = "auto",
 ) -> LowerIRResult:
-    """Apply verified Z3-proven facts to raw LLVM IR and translate syntax for LLVM 20."""
+    """Apply verified Z3-proven facts to raw LLVM IR and normalize float literals for LLVM 22."""
     validate_mcpu(mcpu)
     unroll_mode = validate_loop_unroll(loop_unroll)
     lines = ir_text.splitlines()
@@ -680,7 +659,7 @@ def lower_llvm_ir(
     # Pre-scan existing attribute groups and metadata IDs so all new IDs are collision-free.
     # When `--mcpu` is explicitly overridden on a host module (non-None, non-"native"), strip
     # Mojo's pinned `"target-cpu"`, `"target-features"`, and `"tune-cpu"` attributes so the
-    # CLI `-mcpu=<X>` flag takes effect in `opt-20`/`llc-20`. Never touch GPU target attrs.
+    # CLI `-mcpu=<X>` flag takes effect in `opt-22`/`llc-22`. Never touch GPU target attrs.
     strip_target_attrs = (not is_gpu_module) and (mcpu is not None) and (mcpu != "native")
     attr_groups: dict[int, str] = {}
     for ln_idx, ln in enumerate(lines):
@@ -1042,39 +1021,39 @@ def lower_llvm_ir(
         final_lines.extend(new_md_lines)
 
     lowered_text = "\n".join(final_lines) + "\n"
-    lowered_text = downgrade_llvm_ir_for_opt20(lowered_text)
+    lowered_text = normalize_llvm_ir_for_opt22(lowered_text)
     return LowerIRResult(ir_text=lowered_text, stats=stats)
 
 
 # ---------------------------------------------------------------------------
-# LLVM 20 Verification, Optimization, and Codegen Drivers
+# LLVM 22 Verification, Optimization, and Codegen Drivers
 # ---------------------------------------------------------------------------
 
 
 def find_llvm_tool(tool: str) -> Path:
-    """Locate `opt-20` / `llc-20` (falling back to unversioned `opt` / `llc`)."""
-    for candidate in (f"{tool}-20", tool):
+    """Locate `opt-22` / `llc-22` (falling back to unversioned `opt` / `llc`)."""
+    for candidate in (f"{tool}-22", tool):
         found = shutil.which(candidate)
         if found:
             return Path(found)
     raise IRLoweringError(
-        f"Could not locate LLVM `{tool}-20` (or `{tool}`) in PATH; install `llvm-20`."
+        f"Could not locate LLVM `{tool}-22` (or `{tool}`) in PATH; install `llvm-22`."
     )
 
 
 def find_clang_binary() -> Path:
-    """Locate a C compiler driver (`clang`, `clang-20`, or `cc`) for linking."""
-    for candidate in ("clang", "clang-20", "cc"):
+    """Locate a C compiler driver (`clang-22`, `clang`, or `cc`) for linking."""
+    for candidate in ("clang-22", "clang", "cc"):
         found = shutil.which(candidate)
         if found:
             return Path(found)
     raise IRLoweringError(
-        "Could not locate `clang` (or `clang-20` / `cc`) in PATH for native linking."
+        "Could not locate `clang` (or `clang-22` / `cc`) in PATH for native linking."
     )
 
 
 def verify_llvm_ir_syntax(ir_text: str) -> None:
-    """Run `opt-20 -passes=verify -disable-output` on `ir_text`, raising on any error."""
+    """Run `opt-22 -passes=verify -disable-output` on `ir_text`, raising on any error."""
     opt_bin = find_llvm_tool("opt")
     proc = subprocess.run(
         [str(opt_bin), "-passes=verify", "-disable-output"],
@@ -1094,7 +1073,7 @@ def optimize_llvm_ir(
     opt_level: int = 3,
     mcpu: str | None = "native",
 ) -> str:
-    """Run `opt-20 -O<opt_level> -S` on structurally verified LLVM IR."""
+    """Run `opt-22 -O<opt_level> -S` on structurally verified LLVM IR."""
     validate_mcpu(mcpu)
     opt_bin = find_llvm_tool("opt")
     cmd = [str(opt_bin), f"-O{opt_level}", "-S"]
@@ -1124,7 +1103,7 @@ def compile_llvm_ir_to_asm(
     target_accelerator: str | None = None,
     mcpu: str | None = "native",
 ) -> str:
-    """Run `llc-20` on optimized LLVM IR to emit host assembly or NVPTX PTX."""
+    """Run `llc-22` on optimized LLVM IR to emit host assembly or NVPTX PTX."""
     if not target_accelerator:
         validate_mcpu(mcpu)
     llc_bin = find_llvm_tool("llc")
@@ -1156,7 +1135,7 @@ def compile_llvm_ir_to_object(
     opt_level: int = 3,
     mcpu: str | None = "native",
 ) -> Path:
-    """Run `llc-20 -filetype=obj -relocation-model=pic` on optimized LLVM IR."""
+    """Run `llc-22 -filetype=obj -relocation-model=pic` on optimized LLVM IR."""
     validate_mcpu(mcpu)
     llc_bin = find_llvm_tool("llc")
     cmd = [

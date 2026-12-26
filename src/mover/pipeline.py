@@ -528,7 +528,7 @@ def lower_verified(
     mcpu: str | None = "native",
     loop_unroll: str = "auto",
 ) -> LowerReport:
-    """Verify `source`, apply Phase 2A Z3-proven LLVM IR lowering, and run `opt-20`/`llc-20`.
+    """Verify `source`, apply Phase 2A Z3-proven LLVM IR lowering, and run `opt-22`/`llc-22`.
 
     Refuses to lower or emit any output if verification or policy fails.
     """

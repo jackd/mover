@@ -19,7 +19,7 @@ from mover.ir_lower import LoweringStats
 from mover.prover import VerificationReport
 
 FIXTURES = Path(__file__).parent / "fixtures"
-HAS_LLVM20 = shutil.which("opt-20") is not None and shutil.which("llc-20") is not None
+HAS_LLVM20 = shutil.which("opt-22") is not None and shutil.which("llc-22") is not None
 
 
 def test_parse_asm_elf_hash_comments_local_labels_and_calls() -> None:

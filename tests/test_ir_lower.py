@@ -22,8 +22,8 @@ from mover.cli import main as cli_main
 from mover.ir_lower import (
     IRLoweringError,
     compile_llvm_ir_to_asm,
-    downgrade_llvm_ir_for_opt20,
     lower_llvm_ir,
+    normalize_llvm_ir_for_opt22,
     optimize_llvm_ir,
     validate_host_mcpu,
     validate_loop_unroll,
@@ -44,27 +44,29 @@ from mover.vir import BrTerm
 FIXTURES = Path(__file__).parent / "fixtures"
 MAX_KERNELS = Path(__file__).resolve().parents[1] / "benchmarks" / "max_kernels"
 HAS_MAX = importlib.util.find_spec("max") is not None
-HAS_LLVM20 = shutil.which("opt-20") is not None and shutil.which("llc-20") is not None
-HAS_CLANG = any(shutil.which(c) is not None for c in ("clang", "clang-20", "cc"))
+HAS_LLVM20 = shutil.which("opt-22") is not None and shutil.which("llc-22") is not None
+HAS_CLANG = any(shutil.which(c) is not None for c in ("clang-22", "clang", "cc"))
 
 
-def test_downgrade_llvm_ir_for_opt20() -> None:
+def test_normalize_llvm_ir_for_opt22() -> None:
     raw = (
-        "define void @f(ptr captures(none) nocreateundeforpoison %p) {\n"
-        "  call void @llvm.lifetime.start.p0(ptr %p)\n"
-        "  call void @llvm.lifetime.end.p0(ptr %p)\n"
+        "define void @f(ptr captures(none) %p) #0 {\n"
+        "  %a = alloca float, align 4\n"
+        "  call void @llvm.lifetime.start.p0(ptr %a)\n"
+        "  store float f0xFF7FFFFF, ptr %p, align 4\n"
+        "  store float +qnan, ptr %a, align 4\n"
+        "  call void @llvm.lifetime.end.p0(ptr %a)\n"
         "  ret void\n"
         "}\n"
-        "declare void @llvm.lifetime.start.p0(ptr nocapture)\n"
-        "declare void @llvm.lifetime.end.p0(ptr nocapture)\n"
+        "declare void @llvm.lifetime.start.p0(ptr captures(none))\n"
+        "declare void @llvm.lifetime.end.p0(ptr captures(none))\n"
+        "attributes #0 = { nocreateundeforpoison }\n"
     )
-    out = downgrade_llvm_ir_for_opt20(raw)
-    assert "nocreateundeforpoison" not in out
-    assert "captures(none)" not in out
-    assert "nocapture" in out
-    assert "call void @llvm.lifetime.start.p0(i64 -1, ptr %p)" in out
-    assert "call void @llvm.lifetime.end.p0(i64 -1, ptr %p)" in out
-    assert "declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)" in out
+    out = normalize_llvm_ir_for_opt22(raw)
+    assert "nocreateundeforpoison" in out
+    assert "captures(none)" in out
+    assert "f0xFF7FFFFF" not in out
+    assert "+qnan" not in out
     if HAS_LLVM20:
         verify_llvm_ir_syntax(out)
 
@@ -198,7 +200,7 @@ def test_e2e_phase2_gpu_auto_align16_and_branch_fold(tmp_path: Path) -> None:
     unproven_ptx = next(v for k, v in by_slug.items() if "gpu_unproven" in k)
 
     # Gap 2: Automatic 128-bit vector load/store WITHOUT any manual `prove_aligned[16]`!
-    assert "ld.global.v4." in align_ptx
+    assert "ld.global.v4." in align_ptx or "ld.global.nc.v4." in align_ptx
     assert "st.global.v4." in align_ptx
     assert "ld.global.f32" not in align_ptx
     assert "st.global.f32" not in align_ptx
@@ -467,8 +469,8 @@ declare void @__mover_requires_aligned(ptr, i64)
         verify_llvm_ir_syntax(lowered.ir_text)
 
 
-def test_downgrade_llvm22_nvvm_cta_barrier() -> None:
-    """Downgrade LLVM 22 NVVM CTA barrier intrinsic to LLVM 20 @llvm.nvvm.barrier.sync."""
+def test_llvm22_nvvm_cta_barrier_native() -> None:
+    """Native LLVM 22 @llvm.nvvm.barrier.cta.sync.aligned.all passes opt-22 directly."""
     ir = """\
 target triple = "nvptx64-nvidia-cuda"
 
@@ -480,12 +482,10 @@ entry:
 
 declare void @llvm.nvvm.barrier.cta.sync.aligned.all(i32)
 """
-    downgraded = downgrade_llvm_ir_for_opt20(ir)
-    assert "@llvm.nvvm.barrier.cta.sync.aligned.all" not in downgraded
-    assert "call void @llvm.nvvm.barrier.sync(i32 0)" in downgraded
-    assert "declare void @llvm.nvvm.barrier.sync(i32)" in downgraded
+    normalized = normalize_llvm_ir_for_opt22(ir)
+    assert "call void @llvm.nvvm.barrier.cta.sync.aligned.all(i32 0)" in normalized
     if HAS_LLVM20:
-        verify_llvm_ir_syntax(downgraded)
+        verify_llvm_ir_syntax(normalized)
 
 
 def test_mcpu_override_strips_host_target_attrs_and_isolates_gpu() -> None:

@@ -47,7 +47,7 @@ from mover.vir import VOID_TYPE, BinOpInst, SourceLoc, VIRType
 from mover.vir import ProofObligation as VirProofObligation
 
 FIXTURES = Path(__file__).parent / "fixtures"
-HAS_LLVM20 = shutil.which("opt-20") is not None
+HAS_LLVM20 = shutil.which("opt-22") is not None
 
 
 # ---------------------------------------------------------------------------
