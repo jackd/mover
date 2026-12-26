@@ -256,3 +256,199 @@ def test_max_gpu_gather_verify_audits_vocab_axiom_and_lower_sm80(tmp_path: Path)
     assert "ld.global.v4" in ptx
     assert "st.global.v4" in ptx
     assert ptx.count("ld.global.b8") == 0
+
+
+@pytest.mark.skipif(not HAS_MAX, reason="Modular `max` package not installed")
+@pytest.mark.skipif(not HAS_LLVM20, reason="requires opt-20 and llc-20")
+def test_phase4_max_gpu_quant_matmul_verify_and_lower_sm80(tmp_path: Path) -> None:
+    gpu_src = MAX_BENCH / "max_gpu_quant_matmul.mojo"
+    out_ptx = tmp_path / "max_gpu_quant_matmul.ptx"
+    report = lower_verified(
+        gpu_src,
+        out_ptx,
+        emit="asm",
+        opt_level=3,
+        desugar_comments=True,
+        target_accelerator="sm_80",
+        cache_dir=tmp_path / "cache",
+    )
+    assert report.verification.ok, report.verification.format_text()
+    assert len(report.verification.warnings) == 0
+    assert report.verification.proven_count >= 9
+    assert report.stats.div_rem_rewrites_applied >= 3
+    assert report.stats.mem_aligns_upgraded >= 3
+
+    ptx = out_ptx.read_text(encoding="utf-8")
+    assert ".entry" in ptx
+    assert "div.s64" not in ptx
+    assert "rem.s64" not in ptx
+    assert "ld.global.v4.f32" in ptx
+
+
+@pytest.mark.skipif(not HAS_MAX, reason="Modular `max` package not installed")
+@pytest.mark.skipif(not HAS_LLVM20, reason="requires opt-20 and llc-20")
+def test_phase4_max_gpu_moe_routing_verify_audits_axiom_and_lower_sm80(tmp_path: Path) -> None:
+    gpu_src = MAX_BENCH / "max_gpu_moe_routing.mojo"
+    out_ptx = tmp_path / "max_gpu_moe_routing.ptx"
+    report = lower_verified(
+        gpu_src,
+        out_ptx,
+        emit="asm",
+        opt_level=3,
+        desugar_comments=True,
+        target_accelerator="sm_80",
+        cache_dir=tmp_path / "cache",
+    )
+    assert report.verification.ok, report.verification.format_text()
+    assert len(report.verification.warnings) == 0
+    assert any("expert" in ax.reason.lower() for ax in report.verification.axioms)
+    assert report.stats.mem_aligns_upgraded >= 3
+    assert report.stats.branches_folded >= 2
+
+    ptx = out_ptx.read_text(encoding="utf-8")
+    assert ".entry" in ptx
+    assert "ld.global.v4" in ptx
+    assert "st.global.v4" in ptx
+    assert ptx.count("ld.global.b8") == 0
+
+
+@pytest.mark.skipif(not HAS_MAX, reason="Modular `max` package not installed")
+@pytest.mark.skipif(not HAS_LLVM20, reason="requires opt-20 and llc-20")
+def test_phase4_max_gpu_flash_attention_verify_and_lower_sm80(tmp_path: Path) -> None:
+    gpu_src = MAX_BENCH / "max_gpu_flash_attention.mojo"
+    out_ptx = tmp_path / "max_gpu_flash_attention.ptx"
+    report = lower_verified(
+        gpu_src,
+        out_ptx,
+        emit="asm",
+        opt_level=3,
+        desugar_comments=True,
+        target_accelerator="sm_80",
+        loop_unroll="disable",
+        cache_dir=tmp_path / "cache",
+    )
+    assert report.verification.ok, report.verification.format_text()
+    assert len(report.verification.warnings) == 0
+    assert report.verification.proven_count >= 7
+    assert report.stats.loop_unroll_hints_added >= 1
+    assert report.stats.mem_aligns_upgraded >= 4
+
+    ptx = out_ptx.read_text(encoding="utf-8")
+    assert ".entry" in ptx
+    assert "ld.shared.v4" in ptx or "st.shared.v4" in ptx
+
+
+def test_addrspace3_alignment_and_offset_preserved_across_generic_cast() -> None:
+    """Sound `ptr addrspace(3)` window-base model preserves alignment and fails when unaligned."""
+    from mover.llvm_parser import parse_llvm_ir
+    from mover.prover import verify_module
+
+    aligned_ir = """
+@smem_tile = internal addrspace(3) global [256 x float] undef, align 16
+
+declare void @__mover_prove_aligned(ptr, i64)
+
+define void @smem_swizzle_ok(i64 %row) {
+entry:
+  %swz = xor i64 %row, 3
+  %elem = shl i64 %swz, 2
+  %p3 = getelementptr inbounds float, ptr addrspace(3) @smem_tile, i64 %elem
+  %p0 = addrspacecast ptr addrspace(3) %p3 to ptr
+  call void @__mover_prove_aligned(ptr %p0, i64 16)
+  ret void
+}
+"""
+    mod_ok = parse_llvm_ir(aligned_ir, target_source="smem_ok.mojo")
+    rep_ok = verify_module(mod_ok)
+    assert rep_ok.ok, rep_ok.format_text()
+    assert rep_ok.proven_count == 1
+    assert rep_ok.failed_count == 0
+
+    unaligned_ir = """
+@smem_tile = internal addrspace(3) global [256 x float] undef, align 16
+
+declare void @__mover_prove_aligned(ptr, i64)
+
+define void @smem_swizzle_bad(i64 %row) {
+entry:
+  %elem = add i64 %row, 1
+  %p3 = getelementptr inbounds float, ptr addrspace(3) @smem_tile, i64 %elem
+  %p0 = addrspacecast ptr addrspace(3) %p3 to ptr
+  call void @__mover_prove_aligned(ptr %p0, i64 16)
+  ret void
+}
+"""
+    mod_bad = parse_llvm_ir(unaligned_ir, target_source="smem_bad.mojo")
+    rep_bad = verify_module(mod_bad)
+    assert not rep_bad.ok
+    assert rep_bad.failed_count == 1
+
+
+def test_addrspace3_strictly_disjoint_from_addrspace1() -> None:
+    """`ptr addrspace(3)` and `ptr addrspace(1)` are strictly disjoint and never equated."""
+    from mover.llvm_parser import parse_llvm_ir
+    from mover.prover import verify_module
+
+    disjoint_ir = """
+@smem_buf = internal addrspace(3) global [64 x float] undef, align 16
+
+declare void @__mover_prove_disjoint(ptr, ptr)
+
+define void @check_disjoint(ptr addrspace(1) %gmem, ptr addrspace(3) %smem_arg) {
+entry:
+  %g0 = addrspacecast ptr addrspace(1) %gmem to ptr
+  %s0 = addrspacecast ptr addrspace(3) %smem_arg to ptr
+  %sg = addrspacecast ptr addrspace(3) @smem_buf to ptr
+  call void @__mover_prove_disjoint(ptr %g0, ptr %s0)
+  call void @__mover_prove_disjoint(ptr %g0, ptr %sg)
+  ret void
+}
+"""
+    mod_dis = parse_llvm_ir(disjoint_ir, target_source="smem_disjoint.mojo")
+    rep_dis = verify_module(mod_dis)
+    assert rep_dis.ok, rep_dis.format_text()
+    assert rep_dis.proven_count == 2
+    assert rep_dis.failed_count == 0
+
+    # Soundness check: cross-space `addrspacecast ptr addrspace(3) -> ptr addrspace(1)` must NOT
+    # propagate alignment or equate addresses across disjoint hardware address spaces.
+    cross_ir = """
+@smem_buf = internal addrspace(3) global [64 x float] undef, align 16
+
+declare void @__mover_prove_aligned(ptr, i64)
+
+define void @check_cross_space_unsound_cast() {
+entry:
+  %bad_g = addrspacecast ptr addrspace(3) @smem_buf to ptr addrspace(1)
+  %bad_0 = addrspacecast ptr addrspace(1) %bad_g to ptr
+  call void @__mover_prove_aligned(ptr %bad_0, i64 16)
+  ret void
+}
+"""
+    mod_cross = parse_llvm_ir(cross_ir, target_source="smem_cross.mojo")
+    rep_cross = verify_module(mod_cross)
+    assert not rep_cross.ok
+    assert rep_cross.failed_count == 1
+
+
+def test_addrspace3_shared_global_not_disjoint_from_generic_ptr() -> None:
+    """Soundness: generic `ptr` (addrspace 0) helper param may alias `addrspace(3)` `@smem`."""
+    from mover.llvm_parser import parse_llvm_ir
+    from mover.prover import verify_module
+
+    ir = """
+@smem = internal addrspace(3) global [64 x float] undef, align 16
+
+declare void @__mover_prove_disjoint(ptr, ptr)
+
+define void @helper(ptr %p) {
+entry:
+  %s = addrspacecast ptr addrspace(3) @smem to ptr
+  call void @__mover_prove_disjoint(ptr %p, ptr %s)
+  ret void
+}
+"""
+    mod = parse_llvm_ir(ir, target_source="helper.mojo")
+    rep = verify_module(mod)
+    assert not rep.ok
+    assert rep.failed_count == 1
