@@ -3533,7 +3533,14 @@ def _parse_instruction(
                         ),
                         None,
                     )
-                if callee == "__mover_prove_aligned" and len(args) == 2 and args[1].const_int:
+                if (
+                    (
+                        callee == "__mover_prove_aligned"
+                        or callee.startswith("__mover_prove_aligned_as")
+                    )
+                    and len(args) == 2
+                    and args[1].const_int
+                ):
                     return (
                         PtrContractInst(
                             kind="prove_aligned",

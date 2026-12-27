@@ -149,6 +149,20 @@ def _sidecar_ll_paths(ll_path: Path) -> list[Path]:
     return sorted(p for p in ll_path.parent.glob(f"{prefix}*.ll") if p != ll_path)
 
 
+def _merge_sidecar_vir(vir_module: VIRModule, side_mod: VIRModule) -> None:
+    """Merge a GPU sidecar `VIRModule` (functions and shared-memory globals) into `vir_module`."""
+    for fn_name, fn_obj in side_mod.functions.items():
+        if fn_name not in vir_module.functions or fn_obj.is_user_defined:
+            vir_module.functions[fn_name] = fn_obj
+    vir_module.global_aligns.update(side_mod.global_aligns)
+    if side_mod.shared_globals:
+        vir_module.shared_globals = vir_module.shared_globals | side_mod.shared_globals
+    if side_mod.external_shared_globals:
+        vir_module.external_shared_globals = (
+            vir_module.external_shared_globals | side_mod.external_shared_globals
+        )
+
+
 def emit_verify_llvm(
     source: Path,
     *,
@@ -428,9 +442,7 @@ def verify_file(
     vir_module = parse_llvm_ir(ir_text, target_source=target_src_str)
     for sidecar in _sidecar_ll_paths(ll_path):
         side_mod = parse_llvm_ir(sidecar.read_text(encoding="utf-8"), target_source=target_src_str)
-        for fn_name, fn_obj in side_mod.functions.items():
-            if fn_name not in vir_module.functions or fn_obj.is_user_defined:
-                vir_module.functions[fn_name] = fn_obj
+        _merge_sidecar_vir(vir_module, side_mod)
     report = verify_module(vir_module, timeout_ms=timeout_ms, collect_facts=collect_facts)
     if desugar_res is not None:
         return _remap_report_locs(
@@ -569,9 +581,7 @@ def lower_verified(
     vir_module = parse_llvm_ir(host_ir, target_source=target_src_str)
     for sidecar in sidecars:
         side_mod = parse_llvm_ir(sidecar.read_text(encoding="utf-8"), target_source=target_src_str)
-        for fn_name, fn_obj in side_mod.functions.items():
-            if fn_name not in vir_module.functions or fn_obj.is_user_defined:
-                vir_module.functions[fn_name] = fn_obj
+        _merge_sidecar_vir(vir_module, side_mod)
 
     report = verify_module(vir_module, timeout_ms=timeout_ms, collect_facts=True)
     if desugar_res is not None:
@@ -817,9 +827,7 @@ def suggest_file(
             side_mod = parse_llvm_ir(
                 sidecar.read_text(encoding="utf-8"), target_source=target_src_str
             )
-            for fn_name, fn_obj in side_mod.functions.items():
-                if fn_name not in vir_module.functions or fn_obj.is_user_defined:
-                    vir_module.functions[fn_name] = fn_obj
+            _merge_sidecar_vir(vir_module, side_mod)
 
         if desugar_res is not None:
             _remap_vir_module_locs(

@@ -84,6 +84,7 @@ def scale_pair(out_p: Pointer[Float32, MutAnyOrigin], buf_p: Pointer[Float32, Mu
     ...
 ```
 
+- **Verified Mojo-level intrinsics (`verified_load`, `verified_store`, `verified_div_pow2`, `verified_mod_pow2`)**: For complex GPU kernels (e.g., register-tiled FlashAttention or block Softmax) where you want **both** Z3 soundness proofs and 100% of Modular's native `mojo build -O3` MLIR/KGEN GPU compiler pipeline (avoiding standalone `opt-22` `-g1` regressions), import these intrinsics from `mover` and compile with `mover build` (`MOVER_MODE=assume` after `mover verify` passes). In `off` mode they fall back safely to `alignment=1` / `//` / `%`; in `verify` mode they emit Z3 `prove_aligned` / `prove(x >= 0)` obligations (supporting both generic and `AddressSpace.shared` pointers); in `assume` mode they lower directly to native aligned loads/stores and single-cycle shifts/masks inside `mojo build -O3`.
 - **Float preconditions**: `requires_isfinite(x)`, `requires_positive(x)` (`isfinite(x) and x > 0`), and `requires_nonneg(x)` (`isfinite(x) and x >= 0`) support scalars/SIMD and `Pointer`/`Span` buffers, unlocking sound per-instruction LLVM `nnan`/`ninf` flags in `mover lower` without global `-ffast-math`.
 - **Fail-closed validation**: Under `--comments`, a typo in `# @requries(...)` raises `ValueError` (exit `2`) instead of silently skipping the contract.
 - **Forgotten `--comments` detection**: Running without `--comments` on a file containing `# @requires(...)` emits `[WARN: UNPARSED_COMMENT_CONTRACTS]` (blocking `--deny-warnings`).

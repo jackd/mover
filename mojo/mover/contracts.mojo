@@ -12,7 +12,7 @@ Controlled at compile time via `-D MOVER_MODE=<mode>`:
 """
 
 from std.ffi import external_call
-from std.memory import Pointer
+from std.memory import AddressSpace, Pointer
 from std.sys.defines import get_defined_string
 from std.sys.info import size_of
 from std.sys.intrinsics import assume
@@ -679,3 +679,162 @@ def axiom_nonneg[
 ](s: Span[T, origin]):
     """Audited trust-boundary axiom: floating-point elements in Span `s` are finite and >= 0.0."""
     axiom_nonneg[reason](s.unsafe_ptr())
+
+
+# ---------------------------------------------------------------------------
+# Verified Mojo-Level Intrinsics (Z3-proven in `verify`, native in `assume`)
+# ---------------------------------------------------------------------------
+#
+# These intrinsics pair a Z3-verified proof obligation (in `MOVER_MODE=verify`)
+# with direct native Mojo lowering (in `MOVER_MODE=assume`), allowing kernels
+# to run through stock `mojo build -O3` (retaining 100% of Modular's in-tree
+# MLIR/KGEN GPU compiler pipeline) with zero unproven assumptions in `off` mode.
+
+
+@always_inline
+def _log2_pow2[n: Int]() -> Int:
+    var v = n
+    var s = 0
+    while v > 1:
+        v >>= 1
+        s += 1
+    return s
+
+
+@always_inline
+def _prove_aligned_sym[addr_space: AddressSpace]() -> String:
+    comptime if addr_space == AddressSpace.generic:
+        return "__mover_prove_aligned"
+    elif addr_space == AddressSpace.shared:
+        return "__mover_prove_aligned_as3"
+    elif addr_space == AddressSpace.local:
+        return "__mover_prove_aligned_as5"
+    else:
+        return "__mover_prove_aligned_as_other"
+
+
+@always_inline
+def verified_load[
+    width: Int,
+    align: Int = 16,
+    dtype: DType = DType.float32,
+    origin: Origin = ImmAnyOrigin,
+    address_space: AddressSpace = AddressSpace.generic,
+](
+    p: Pointer[Scalar[dtype], origin, address_space=address_space],
+    offset: Int = 0,
+) -> SIMD[dtype, width]:
+    """Load `SIMD[dtype, width]` with Z3-proven `align`-byte alignment.
+
+    - `off`: safe unaligned load (`alignment=1`)
+    - `debug_assert`: runtime alignment check (on generic pointers) + aligned load
+    - `verify`: emits `prove_aligned[align](p + offset)` for Z3 + unaligned load
+    - `assume`: native `unsafe_load[width=width, alignment=align](offset)`
+    """
+    comptime assert (
+        align > 0 and (align & (align - 1)) == 0
+    ), "alignment must be a positive power of two"
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = _prove_aligned_sym[address_space]()
+        external_call[sym, NoneType](p.unsafe_offset(offset), Int64(align))
+        return p.unsafe_load[width=width, alignment=1](offset)
+    elif _MOVER_MODE == "assume":
+        return p.unsafe_load[width=width, alignment=align](offset)
+    elif _MOVER_MODE == "debug_assert":
+        comptime if address_space == AddressSpace.generic:
+            debug_assert(
+                (Int(p.unsafe_offset(offset)) & (align - 1)) == 0,
+                "mover.verified_load alignment violated",
+            )
+        return p.unsafe_load[width=width, alignment=align](offset)
+    else:
+        return p.unsafe_load[width=width, alignment=1](offset)
+
+
+@always_inline
+def verified_store[
+    width: Int,
+    align: Int = 16,
+    dtype: DType = DType.float32,
+    origin: MutOrigin = MutAnyOrigin,
+    address_space: AddressSpace = AddressSpace.generic,
+](
+    p: Pointer[Scalar[dtype], origin, address_space=address_space],
+    offset: Int,
+    val: SIMD[dtype, width],
+):
+    """Store `SIMD[dtype, width]` with Z3-proven `align`-byte alignment.
+
+    - `off`: safe unaligned store (`alignment=1`)
+    - `debug_assert`: runtime alignment check (on generic pointers) + aligned store
+    - `verify`: emits `prove_aligned[align](p + offset)` for Z3 + unaligned store
+    - `assume`: native `unsafe_store[width=width, alignment=align](offset, val)`
+    """
+    comptime assert (
+        align > 0 and (align & (align - 1)) == 0
+    ), "alignment must be a positive power of two"
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = _prove_aligned_sym[address_space]()
+        external_call[sym, NoneType](p.unsafe_offset(offset), Int64(align))
+        p.unsafe_store[width=width, alignment=1](offset, val)
+    elif _MOVER_MODE == "assume":
+        p.unsafe_store[width=width, alignment=align](offset, val)
+    elif _MOVER_MODE == "debug_assert":
+        comptime if address_space == AddressSpace.generic:
+            debug_assert(
+                (Int(p.unsafe_offset(offset)) & (align - 1)) == 0,
+                "mover.verified_store alignment violated",
+            )
+        p.unsafe_store[width=width, alignment=align](offset, val)
+    else:
+        p.unsafe_store[width=width, alignment=1](offset, val)
+
+
+@always_inline
+def verified_div_pow2[divisor: Int](x: Int) -> Int:
+    """Divide `x` by compile-time power-of-two `divisor` with Z3-proven `x >= 0`.
+
+    - `off`: exact Mojo floor division (`x // divisor`)
+    - `debug_assert`: runtime `x >= 0` check + single-cycle right shift
+    - `verify`: emits `prove(x >= 0)` for Z3 + `x // divisor`
+    - `assume`: native `x >> log2(divisor)` (eliminates `sdiv` in `mojo build -O3`)
+    """
+    comptime assert (
+        divisor > 0 and (divisor & (divisor - 1)) == 0
+    ), "divisor must be a positive power of two"
+    comptime shift = _log2_pow2[divisor]()
+    comptime if _MOVER_MODE == "verify":
+        prove(x >= 0)
+        return x >> shift
+    elif _MOVER_MODE == "assume":
+        return x >> shift
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(x >= 0, "mover.verified_div_pow2 requires x >= 0")
+        return x >> shift
+    else:
+        return x // divisor
+
+
+@always_inline
+def verified_mod_pow2[divisor: Int](x: Int) -> Int:
+    """Compute `x % divisor` for power-of-two `divisor` with Z3-proven `x >= 0`.
+
+    - `off`: exact Mojo floor modulo (`x % divisor`)
+    - `debug_assert`: runtime `x >= 0` check + single-cycle bitmask
+    - `verify`: emits `prove(x >= 0)` for Z3 + `x & (divisor - 1)`
+    - `assume`: native `x & (divisor - 1)` (eliminates `srem` in `mojo build -O3`)
+    """
+    comptime assert (
+        divisor > 0 and (divisor & (divisor - 1)) == 0
+    ), "divisor must be a positive power of two"
+    comptime mask = divisor - 1
+    comptime if _MOVER_MODE == "verify":
+        prove(x >= 0)
+        return x & mask
+    elif _MOVER_MODE == "assume":
+        return x & mask
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(x >= 0, "mover.verified_mod_pow2 requires x >= 0")
+        return x & mask
+    else:
+        return x % divisor

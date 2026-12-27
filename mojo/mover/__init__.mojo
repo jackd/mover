@@ -27,5 +27,9 @@ from .contracts import (
     requires_nonneg,
     requires_nonnull,
     requires_positive,
+    verified_div_pow2,
+    verified_load,
+    verified_mod_pow2,
+    verified_store,
 )
 from .gpu import gpu_launch_bounds, mark_divergent

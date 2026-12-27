@@ -466,6 +466,7 @@ def _rewrite_mover_marker_call(
     # On host modules, skip if the parameter already carries an equal-or-stronger `align` attr.
     if (
         callee in ("__mover_requires_aligned", "__mover_prove_aligned")
+        or callee.startswith("__mover_prove_aligned_as")
         or callee.startswith("__mover_axiom_aligned")
     ) and len(args) == 2:
         if not is_gpu_module and fn_facts is not None:
