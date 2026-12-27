@@ -54,6 +54,7 @@ REQUIRED_TOP_KEYS = {
 }
 REQUIRED_SUGGESTION_KEYS = {
     "category",
+    "impact",
     "function",
     "ir_line",
     "line",

@@ -1096,6 +1096,14 @@ def optimize_llvm_ir(
     return proc.stdout
 
 
+def _uses_nvptx_short_ptr(ir_text: str) -> bool:
+    """Return True if the module's NVPTX datalayout declares 32-bit shared/local pointers."""
+    for ln in ir_text.splitlines()[:25]:
+        if ln.startswith("target datalayout ="):
+            return "p3:32:32" in ln or "p5:32:32" in ln
+    return False
+
+
 def compile_llvm_ir_to_asm(
     ir_text: str,
     *,
@@ -1110,6 +1118,8 @@ def compile_llvm_ir_to_asm(
     cmd = [str(llc_bin), f"-O{opt_level}"]
     if target_accelerator:
         cmd.extend(["-march=nvptx64", f"-mcpu={target_accelerator}"])
+        if _uses_nvptx_short_ptr(ir_text):
+            cmd.append("-nvptx-short-ptr")
     elif mcpu is not None:
         cmd.append(f"-mcpu={mcpu}")
     proc = subprocess.run(

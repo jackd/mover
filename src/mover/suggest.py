@@ -60,6 +60,7 @@ __all__ = [
 ]
 
 SuggestionCategory = Literal["alignment", "div_rem", "loop_bounds", "aliasing", "float_math"]
+SuggestionImpact = Literal["high", "medium", "low"]
 
 _CATEGORY_ORDER: dict[SuggestionCategory, int] = {
     "alignment": 0,
@@ -67,6 +68,14 @@ _CATEGORY_ORDER: dict[SuggestionCategory, int] = {
     "loop_bounds": 2,
     "aliasing": 3,
     "float_math": 4,
+}
+
+_CATEGORY_IMPACT: dict[SuggestionCategory, SuggestionImpact] = {
+    "alignment": "high",
+    "div_rem": "high",
+    "loop_bounds": "medium",
+    "aliasing": "medium",
+    "float_math": "low",
 }
 
 _DEFAULT_TRUST_NOTE = (
@@ -111,6 +120,11 @@ class ContractSuggestion:
     expected_unlock: str
     trust_note: str
 
+    @property
+    def impact(self) -> SuggestionImpact:
+        """Estimated optimization impact tier (`high`, `medium`, `low`)."""
+        return _CATEGORY_IMPACT[self.category]
+
 
 @dataclass
 class SuggestReport:
@@ -130,6 +144,7 @@ class SuggestReport:
             "suggestions": [
                 {
                     "category": s.category,
+                    "impact": s.impact,
                     "function": s.function,
                     "ir_line": s.ir_line,
                     "line": (
@@ -170,7 +185,7 @@ class SuggestReport:
                 if s.loc is not None
                 else (s.fn_loc.format() if s.fn_loc is not None else f"IR:{s.ir_line}")
             )
-            lines.append(f"  {idx}. [{s.category}] {s.function} ({loc_str})")
+            lines.append(f"  {idx}. [{s.category} | impact={s.impact}] {s.function} ({loc_str})")
             lines.append(f"     Propose : {contract}")
             lines.append(f"     Reason  : {s.reason}")
             lines.append(f"     Unlocks : {s.expected_unlock}")

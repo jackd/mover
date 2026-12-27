@@ -784,3 +784,25 @@ declare void @__mover_prove_isfinite__float32_1(float)
     assert res.stats.fp_fast_math_added == 1
     if HAS_LLVM20:
         verify_llvm_ir_syntax(res.ir_text)
+
+
+@pytest.mark.skipif(not HAS_LLVM20, reason="requires opt-22 and llc-22")
+def test_nvptx_short_ptr_enabled_for_32bit_local_datalayout() -> None:
+    """When NVPTX datalayout declares p5:32:32, llc-22 emits 32-bit local pointers (%r)."""
+    ir = """\
+target datalayout = "e-p3:32:32-p4:32:32-p5:32:32-i64:64-v16:16-v32:32-n16:32:64"
+target triple = "nvptx64-nvidia-cuda"
+
+define ptx_kernel void @local_arr_kernel(ptr %out, i32 %idx) {
+entry:
+  %buf = alloca [16 x float], align 16
+  %p0 = getelementptr inbounds [16 x float], ptr %buf, i32 0, i32 %idx
+  store float 1.500000e+00, ptr %p0, align 4
+  %v = load float, ptr %p0, align 4
+  store float %v, ptr %out, align 4
+  ret void
+}
+"""
+    ptx = compile_llvm_ir_to_asm(ir, opt_level=3, target_accelerator="sm_75", mcpu=None)
+    assert "mov.b32 \t%SPL" in ptx or ".local .align" in ptx
+    assert not re.search(r"\.local\..*\[%rd", ptx), f"unexpected 64-bit .local ptr:\n{ptx}"
