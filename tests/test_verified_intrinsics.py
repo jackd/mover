@@ -62,7 +62,9 @@ def main():
     # Negative control 1: misaligned offset `off + 1` must be rejected by Z3.
     bad_align = tmp_path / "bad_align.mojo"
     bad_align.write_text(
-        good_src.replace("verified_load[4, 16](in_ptr, off)", "verified_load[4, 16](in_ptr, off + 1)"),
+        good_src.replace(
+            "verified_load[4, 16](in_ptr, off)", "verified_load[4, 16](in_ptr, off + 1)"
+        ),
         encoding="utf-8",
     )
     bad_align_rep = verify_file(bad_align)
@@ -91,7 +93,7 @@ def main():
 
 @pytest.mark.skipif(not HAS_MAX, reason="requires max GPU package")
 def test_verified_intrinsics_gpu_shared_mem_verify_and_native_ptx(tmp_path: Path) -> None:
-    """Verify generic + `AddressSpace.shared` intrinsics on GPU and confirm native `mojo -O3` PTX."""
+    """Verify generic + `AddressSpace.shared` intrinsics on GPU and check native `mojo -O3` PTX."""
     gpu_src = """\
 from std.memory import AddressSpace, Pointer, stack_allocation
 from max.gpu import barrier, block_dim, block_idx, grid_dim, thread_idx
@@ -185,11 +187,15 @@ def main() raises:
         assert len(ptx_files) == 1
         ptx_by_mode[mode] = ptx_files[0].read_text(encoding="utf-8")
 
-    off_b8 = len(re.findall(r"(?:ld|st)\.(?:global|shared)(?:\.nc)?\.(?:u8|b8)\b", ptx_by_mode["off"]))
+    off_b8 = len(
+        re.findall(r"(?:ld|st)\.(?:global|shared)(?:\.nc)?\.(?:u8|b8)\b", ptx_by_mode["off"])
+    )
     assume_b8 = len(
         re.findall(r"(?:ld|st)\.(?:global|shared)(?:\.nc)?\.(?:u8|b8)\b", ptx_by_mode["assume"])
     )
-    assume_v4 = len(re.findall(r"(?:ld|st)\.(?:global|shared)(?:\.nc)?\.v4\.", ptx_by_mode["assume"]))
+    assume_v4 = len(
+        re.findall(r"(?:ld|st)\.(?:global|shared)(?:\.nc)?\.v4\.", ptx_by_mode["assume"])
+    )
     assume_divs = len(re.findall(r"\b(?:div|rem)\.(?:s|u)(?:32|64)\b", ptx_by_mode["assume"]))
     assert off_b8 > 0
     assert assume_b8 == 0
