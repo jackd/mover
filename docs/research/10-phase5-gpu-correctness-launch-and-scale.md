@@ -95,4 +95,46 @@ All verification, E2E, Tier 5 adversarial, and static quality gates pass after t
 - **Opaque-Box E2E Suite (`tests/e2e/run_e2e.py`, zero `mover` imports, zero mocks, zero skips):** **`231/231` PASS** across Tier 1 (`100/100`), Tier 2 (`97/97`), Tier 3 (`23/23`), and Tier 4 (`11/11`).
 - **Combined Total:** **`584/584` PASS (`0` failed, `0` skipped)**.
 - **Quality Gates (`rc=0`):** `uv run ruff check .`, `uv run ruff format --check .`, `uv run ty check`, and `uv run prek run --all-files`.
-- **Deferred:** Live GPU hardware execution benchmarks for Phase 5 kernels remain deferred until GPU hardware is available (all NVPTX PTX generation targeting `sm_75`/`sm_80`/`sm_90a`/`sm_100` and local LLVM 22 / Z3 proofs ran and passed locally).
+
+---
+
+## 5. Live Single-Session Batched Colab GPU Benchmarks (`NVIDIA Tesla T4`, `sm_75`)
+
+All 4 Phase 5 GPU experiments (12 PTX modules) ran in **one** batched Colab Tesla T4 session (`run-0d0e23`, `ptxas --verbose --gpu-name=sm_75`, 5 warmup launches + 5 interleaved rounds × 20 timed CUDA-event launches, auto-terminated and verified via `colab sessions` → `No active sessions found on server`). **All 12 cubins had `0` spill bytes.**
+
+### 5.1 Causal FlashAttention (`16×512×64`): Verified Intrinsics + Bank-Conflict-Free Swizzle
+
+| Variant | `ptxas` Regs | Spills | Median Latency (μs) | Speedup vs. `Off` | Max Abs Diff vs. `Off` |
+| :--- | :---: | :---: | ---: | :---: | :---: |
+| `Off (alignment=1)` | 56 | 0 | 5,399.86 | 1.00x | `0.00e+00` |
+| `mover lower` (`opt-22` + `-nvptx-short-ptr`) | 80 | 0 | 1,531.23 | 3.53x | `2.99e-05` |
+| `verified_load`/`store` (native `mojo -O3`, **unswizzled** `0`) | 165 | 0 | 591.89 | 9.12x | `2.99e-05` |
+| **`verified_load`/`store` + Z3-proven `tid & 7` swizzle (native `mojo -O3`)** | **163** | **0** | **555.30** | **9.72x** | `2.99e-05` |
+
+- **Takeaway 1 (Verified Mojo-Level Intrinsics eliminate the `opt-22` regression):** Running `verified_load` / `verified_store` (26/26 Z3-proven) through native `mojo build -O3` retains Modular's 163-register local-array promotion and runs **2.76x faster than standalone `mover lower`** (`1,531 → 555 μs`) and **9.72x faster than `Off (alignment=1)`**.
+- **Takeaway 2 (Bank-conflict-free swizzle delivers a real `+6.6%` hardware win):** Proving `prove_bank_conflict_free[16]` with the 8-way XOR swizzle (`tid & 7`) cuts FlashAttention latency from **`591.89 → 555.30 μs` (+6.6%)** while using 2 fewer registers (`165 → 163`).
+
+### 5.2 Zero-Axiom Host → GPU Launch RMSNorm (`max_gpu_rmsnorm_host_launch.mojo`, `4096×4096`)
+
+| Variant (`10/10` proven, `0` axioms, `0` entrypoints, `0` warnings) | `ptxas` Regs | Spills | Median Latency (μs) | Speedup vs. `Off` | Max Abs Diff |
+| :--- | :---: | :---: | ---: | :---: | :---: |
+| `Off` | 42 | 0 | 1,694.62 | 1.00x | `0.00e+00` |
+| **`Assume` (native `mojo -O3`)** | **32** | **0** | **694.06** | **2.44x** | `1.22e-04` |
+| `Lower` (`opt-22` + `-nvptx-short-ptr`) | 49 | 0 | 704.31 | 2.41x | `1.22e-04` |
+
+### 5.3 Quantized MatMul `int4` (`256×1024×1024`, `group_size=64`)
+
+| Variant (`15/15` proven) | `ptxas` Regs | Spills | Median Latency (μs) | Speedup vs. `Off` | Max Abs Diff |
+| :--- | :---: | :---: | ---: | :---: | :---: |
+| `Off` | 50 | 0 | 10,314.46 | 1.00x | `0.00e+00` |
+| `verified_native` (`verified_load` on `act` + `verified_div/mod_pow2`) | 36 | 0 | 9,100.89 | 1.13x | `0.00e+00` |
+| **`Lower` (`opt-22`, automatic alignment + all div/rem rewrites)** | **36** | **0** | **6,051.54** | **1.70x** | **`0.00e+00`** |
+
+- **Honest comparison:** `verified_native` only annotated `act.load` + inner-loop `kk // 64` / `kk % 64` / `kk // 2` (`1.13x`), whereas `mover lower` automatically upgraded `out.store`/`scales.load` and rewrote outer divisions too (`1.70x`, `0.0` diff) — showing cleanly when automatic IR lowering (`mover lower`) vs. native verified intrinsics (`verified_*` + `mover build`) each win.
+
+### 5.4 Verified Runtime Fast-Path Multi-Versioning (`4096×4096` & `4096×4095`, `0` Axioms)
+
+| Input Shape (Single-Source Kernel, `4/4` proven, `0` axioms) | `ptxas` Regs (`Off / Assume`) | `Off` (μs) | `Assume` (μs) | Speedup | Max Diff vs. NumPy |
+| :--- | :---: | ---: | ---: | :---: | :---: |
+| `4096×4096` (aligned fast path, `v4` vectorized) | `38 / 16` | 1,278.27 | **575.49** | **2.22x** | `2.43e-04` |
+| `4096×4095` (odd shape, safe scalar fallback) | `38 / 16` | 667.53 | **667.63** | **1.00x** | **`0.00e+00`** |
