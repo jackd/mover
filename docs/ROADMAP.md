@@ -144,7 +144,7 @@
 
 ---
 
-## Phase 5: GPU Correctness Verification, Host→GPU Proofs & Agent Scale *(Complete — Live GPU Execution Benchmarks Deferred)*
+## Phase 5: GPU Correctness Verification, Host→GPU Proofs & Agent Scale *(Complete)*
 
 **Goal:** Extend `mover` beyond compiler hints into high-value GPU safety/performance verification that no existing Mojo/CUDA compiler performs statically, close the host→GPU trust boundary, and make iterative agent verification fast across multi-file kernel codebases.
 
@@ -169,8 +169,66 @@
 - **No general nonlinear invariant synthesis or full ULP floating-point error proofs:** High solver fragility and timeout risk with low ROI for NN kernels.
 - **No legacy LLVM/Mojo compatibility shims:** Track MAX/Mojo's current LLVM version cleanly.
 
-### Exit Criteria *(Met Offline; Live GPU Execution Benchmarks Deferred)*
+### Exit Criteria *(Met)*
 - [x] Static `[ERROR: DIVERGENT_BARRIER]` and `prove_bank_conflict_free` verified on positive and adversarial negative GPU kernels (including FlashAttention XOR swizzle `tid & 7` vs. unswizzled/colliding `tid & 3` baseline) (`tests/test_gpu_correctness.py`, `tests/e2e/`).
 - [x] Host → GPU launch contract checking proves `benchmarks/max_kernels/max_gpu_rmsnorm_host_launch.mojo` with **0 boundary axioms** (`--forbid-axioms --deny-warnings`) from host launcher through `sm_80` GPU PTX (`tests/test_host_gpu_launch.py`, `tests/e2e/`).
 - [x] `verified_inbounds_load`/`verified_inbounds_store`/`verified_unreachable`, interprocedural pointer/float summaries, incremental Z3 caching, `candidate_preconditions`, and `mover audit` covered by automated unit, Tier 5 white-box adversarial (`41/41`), and opaque-box E2E (`231/231`) tests (**584/584** total passing, `0` skipped).
-- [ ] *Deferred (no GPU access in current environment):* Live GPU hardware execution benchmarks for Phase 5 kernels (all NVPTX compilation targeting `sm_75`/`sm_80`/`sm_90a`/`sm_100` and local LLVM 22 / Z3 verification passed locally).
+- [x] Live single-session batched Colab Tesla T4 (`sm_75`) benchmarks completed (`0` spills across all 12 cubins, verified session teardown): Causal FlashAttention `verified_load`/`store` + `tid & 7` swizzle hits **`555.30 μs`** (**`9.72x`** vs. `Off`, **`2.76x`** faster than `mover lower`, **`+6.6%`** over unswizzled), Zero-Axiom Host→GPU RMSNorm **`2.44x`**, Verified Multi-Versioning **`2.22x`** fast path / **`1.00x`** safe fallback ([Research Note 10 § 5](research/10-phase5-gpu-correctness-launch-and-scale.md)).
+
+---
+
+## Phase 6: Verbatim Production MAX Kernel Audit & Missed-Optimization Hunting *(Planned)*
+
+**Goal:** Target **verbatim, hand-optimized production serving kernels** from `modular/modular` (via concrete specialization harnesses, zero upstream C++ changes) to systematically hunt for missed optimizations (surviving `sdiv`/`srem`, `alignment=1` fallbacks, missing `noalias`, NaN-guard overhead, bank conflicts) and latent GPU safety bugs—measuring every candidate on real GPU hardware before claiming any win.
+
+### Planned Deliverables
+1. **Milestone 6A — Verbatim Production Instantiation Harnesses & PTX Opportunity Scanner (`benchmarks/upstream_max_audit/`):**
+   - Build thin concrete specialization harnesses (`dtype=bfloat16`/`float32`, serving LLM shapes like `head_dim=128`, `hidden=4096`, `page_size=16`, `top_k=2`) for 5–6 high-value verbatim production MAX kernel families:
+     1. **Paged / Ragged KV-Cache & FlashAttention** (ragged offset math, page-table indexing, causal/sliding-window masks)
+     2. **MoE Top-K Routing, Token Permutation & Scatter-Gather** (`nn/moe.mojo`, `nn/gather_scatter.mojo`)
+     3. **Quantized Dequantization & Group-Wise MatMul** (`int4`/`fp8` group indexing & bit-unpacking)
+     4. **Production RMSNorm & Softmax** (`nn/normalization.mojo`, `nn/softmax.mojo`)
+     5. **Production RoPE** (`nn/rope.mojo`)
+   - Run `mover suggest --json`, `mover audit`, and a PTX "missed-opportunity scanner" counting surviving `div.s64`/`rem.s64`, `.b8`/unaligned loads, NaN-guard `setp.nan`/`selp`, redundant bounds branches, divergent barriers, and shared-memory swizzle candidates to publish a ranked **Production Opportunity Matrix** before touching any kernel.
+2. **Milestone 6B — Production IR & Prover Hardening:**
+   - Close any real IR/prover friction surfaced by verbatim `modular/modular` kernels:
+     - `bfloat16` / `half` (`f16`) support in `src/mover/fp_analysis.py` (since production LLM serving kernels are predominantly BF16/FP16).
+     - Multi-level `LayoutTensor` / `TileTensor` descriptor `extractvalue` tracking and 128-bit (`i128`) packed vector load/store alignment.
+     - Interprocedural summary propagation across MAX stdlib helper wrappers.
+3. **Milestone 6C — Verified Minimal-Diff Patches & Apples-to-Apples GPU Evaluation:**
+   - Apply minimal-diff `# @...` / `verified_*` patches to local copies of the top 3–5 concrete opportunities from 6A.
+   - Verify 100% of obligations (`mover verify --deny-warnings`) and run a **single batched Colab GPU benchmark** (T4 / L4) comparing **verbatim production MAX `Off`** directly against **`mover`-verified** kernels.
+   - Publish **Research Note 11** with honest positive, neutral, and negative results, plus any PR-worthy upstream bug or bank-conflict findings.
+
+### Exit Criteria
+- [ ] Ranked Production Opportunity Matrix across ≥ 5 verbatim `modular/modular` GPU kernel families with exact PTX metrics and `mover suggest` output.
+- [ ] `bfloat16`/`float16` float analysis and verbatim `LayoutTensor` IR gaps resolved with unit + adversarial tests.
+- [ ] Apples-to-apples live GPU benchmark comparing verbatim production MAX `Off` vs. `mover`-verified patches documented in Research Note 11 (recording honest speedups and any confirmed latent bugs/bank conflicts).
+
+---
+
+## Phase 7: High-Payoff Moonshots *(Speculative Research Bets — Fast Kill-Switches)*
+
+**Goal:** Explore ambitious, high-upside directions where formal proofs unlock capabilities that neither human kernel engineers nor existing compilers have today. Every moonshot is **time-boxed with an explicit empirical kill-switch** so we fail fast on dead ends and double down only on genuine breakthroughs.
+
+### Candidate Moonshots
+1. **Moonshot 7.1 — Counterexample-Guided Swizzle & Shared-Memory Layout Synthesis (`mover synth-swizzle`):**
+   - *Idea:* Instead of only *checking* a hand-written swizzle (`prove_bank_conflict_free`), use Z3 (CEGIS — Counterexample-Guided Inductive Synthesis) to **automatically synthesize** a provably bank-conflict-free, 16B/128B-aligned XOR/affine swizzle formula for any `(tile_rows, tile_cols, dtype, vector_width, access_pattern)`—including tricky `bfloat16`/`fp8` and non-power-of-2 shapes.
+   - *Why it's huge:* Automates one of the hardest, most error-prone manual steps in GPU kernel authoring and gives coding agents a push-button optimal smem layout generator.
+   - *Kill-switch:* Prototype on 6 real `(dtype, shape, width)` GPU tiles; if Z3 synthesis takes > 10 s or fails to beat standard XOR swizzles, narrow to finite verified template search.
+2. **Moonshot 7.2 — Proof-Guided Automatic Kernel Multi-Versioning ("Safe Fast-Path Synthesis"):**
+   - *Idea:* Given an unannotated dynamic-shape kernel with slow defensive checks or `alignment=1` loads, use `mover suggest` + `candidate_preconditions` to **automatically synthesize the minimal runtime dispatch guard** (`if Int(p) % 16 == 0 and cols % 16 == 0:`), clone the hot loop into a Z3-verified fast path (with zero axioms), and keep the original code as the exact fallback.
+   - *Why it's huge:* Upgrades `mover` from a *contract verifier* to an **automatic verified optimizer** for arbitrary dynamic-shape kernels (zero manual annotations, zero UB risk).
+   - *Kill-switch:* Prototype on 3 dynamic-shape MAX kernels; abort if code-size growth or register pressure hurts occupancy on live GPU hardware.
+3. **Moonshot 7.3 — Static GPU Shared-Memory Data-Race Verification (`prove_race_free`):**
+   - *Idea:* Extend `mover`'s 2-thread Z3 warp model (from `prove_bank_conflict_free`) to prove **intra-block shared-memory race-freedom between adjacent `barrier()` calls**: verify that no two distinct threads `tid1 != tid2` in the same CTA can write to the same `ptr addrspace(3)` address (or read while another writes) without an intervening barrier—or return the exact colliding `(tid1, tid2, offset)` witness.
+   - *Why it's huge:* Catches silent, non-deterministic GPU race conditions statically across *all* input shapes (something `nvcc`, `mojo`, and dynamic `compute-sanitizer` cannot prove).
+   - *Kill-switch:* Scope strictly to `ptr addrspace(3)` between adjacent `barrier()` calls on 3 real kernels (FlashAttention, RMSNorm, Softmax); abort if 2D symbolic thread indices cause frequent Z3 timeouts.
+4. **Moonshot 7.4 — Closed-Loop Proof-Guided GPU Auto-Tuner (`mover tune`):**
+   - *Idea:* Combine `mover`'s soundness proofs (guaranteed zero UB) with `ptxas --verbose` register/spill/occupancy feedback to search over *provably equivalent* compilation strategies (`mover build` + `verified_*` vs. `mover lower --loop-unroll {auto,disable,2,4}`), automatically selecting the Pareto-optimal `(latency, registers, occupancy)` variant per target GPU (`sm_75`, `sm_80`, `sm_89`, `sm_90a`).
+   - *Why it's huge:* Eliminates manual guesswork between native `verified_*` lowering (which won on FlashAttention) and `mover lower` (which won on QuantMatMul `int4` and Softmax `--loop-unroll 2`).
+   - *Kill-switch:* Validate across the 9 MAX GPU kernels in 1 batched GPU session; abort if `ptxas` register/occupancy heuristics fail to predict real wall-clock winners.
+5. **Moonshot 7.5 — Verified Tensor-Core (`mma` / `wgmma`) & TMA Fragment Layout Proofs (`sm_80` / `sm_90a`):**
+   - *Idea:* Formally verify that a thread's `LayoutTensor` fragment coordinate mapping (`(lane_id, reg_idx) -> (row, col)`) matches NVIDIA's exact PTX `mma.sync` / `wgmma` hardware fragment layout and TMA 128B swizzle-box invariants, catching silent off-by-one fragment corruption statically.
+   - *Why it's huge:* Massive leverage for humans and AI agents authoring custom Hopper/Blackwell Tensor-Core kernels in Mojo.
+   - *Kill-switch:* Model one concrete `mma.sync.aligned.m16n8k16.f32.bf16.bf16.f32` fragment mapping in Z3 first; abort if Mojo's lowering to LLVM IR strips too much `LayoutTensor` structure before verification.
