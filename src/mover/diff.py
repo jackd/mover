@@ -377,6 +377,7 @@ def diff_verified(
     deny_warnings: bool = False,
     mcpu: str | None = "native",
     loop_unroll: str = "auto",
+    use_cache: bool = True,
 ) -> CodegenDiffReport:
     """Verify `source` and compare `-O{opt_level}` assembly (`off` vs `assume` [vs `lower`])."""
     validate_loop_unroll(loop_unroll)
@@ -410,6 +411,7 @@ def diff_verified(
             target_accelerator=target_accelerator,
             mcpu=mcpu,
             loop_unroll=loop_unroll,
+            use_cache=use_cache,
         )
         report = lower_report.verification
         if not report.passes_policy(forbid_axioms=forbid_axioms, deny_warnings=deny_warnings):
@@ -435,6 +437,7 @@ def diff_verified(
             timeout_ms=timeout_ms,
             desugar_comments=desugar_comments,
             target_accelerator=target_accelerator,
+            use_cache=use_cache,
         )
         if not report.passes_policy(forbid_axioms=forbid_axioms, deny_warnings=deny_warnings):
             return CodegenDiffReport(verification=report, rows=[], lower_stats=None)

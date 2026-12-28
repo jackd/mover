@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from mover.cache import VerificationCache
 from mover.desugar import (
     DesugarResult,
     desugar_mojo_source,
@@ -161,6 +162,9 @@ def _merge_sidecar_vir(vir_module: VIRModule, side_mod: VIRModule) -> None:
         vir_module.external_shared_globals = (
             vir_module.external_shared_globals | side_mod.external_shared_globals
         )
+    if side_mod.global_strings:
+        for g_name, g_val in side_mod.global_strings.items():
+            vir_module.global_strings.setdefault(g_name, g_val)
 
 
 def emit_verify_llvm(
@@ -338,6 +342,17 @@ def _remap_report_locs(
             and ob.callee_snippet != new_callee_snippet
         ):
             new_hint = new_hint.replace(ob.callee_snippet, new_callee_snippet)
+        new_cands = ob.candidate_preconditions
+        if (
+            new_cands
+            and ob.callee_snippet
+            and new_callee_snippet
+            and ob.callee_snippet != new_callee_snippet
+        ):
+            new_cands = tuple(
+                replace(c, rationale=c.rationale.replace(ob.callee_snippet, new_callee_snippet))
+                for c in new_cands
+            )
         remapped_obligations.append(
             ObligationResult(
                 kind=ob.kind,
@@ -350,6 +365,7 @@ def _remap_report_locs(
                 callee_snippet=new_callee_snippet,
                 unknown_reason=ob.unknown_reason,
                 hint=new_hint,
+                candidate_preconditions=new_cands,
             )
         )
 
@@ -381,6 +397,7 @@ def _remap_report_locs(
         ],
         function_symbols=dict(report.function_symbols),
         proven_facts=report.proven_facts,
+        cache_stats=report.cache_stats,
     )
 
 
@@ -425,6 +442,7 @@ def verify_file(
     desugar_comments: bool = False,
     target_accelerator: str | None = None,
     collect_facts: bool = False,
+    use_cache: bool = True,
 ) -> VerificationReport:
     """Extract unoptimized LLVM IR from `source` and verify all mover contracts with Z3."""
     compile_src, desugar_res = _prepare_source(
@@ -443,7 +461,10 @@ def verify_file(
     for sidecar in _sidecar_ll_paths(ll_path):
         side_mod = parse_llvm_ir(sidecar.read_text(encoding="utf-8"), target_source=target_src_str)
         _merge_sidecar_vir(vir_module, side_mod)
-    report = verify_module(vir_module, timeout_ms=timeout_ms, collect_facts=collect_facts)
+    z3_cache = VerificationCache(cache_dir) if use_cache else None
+    report = verify_module(
+        vir_module, timeout_ms=timeout_ms, collect_facts=collect_facts, cache=z3_cache
+    )
     if desugar_res is not None:
         return _remap_report_locs(
             report,
@@ -469,6 +490,7 @@ def build_verified(
     forbid_axioms: bool = False,
     deny_warnings: bool = False,
     target_accelerator: str | None = None,
+    use_cache: bool = True,
 ) -> VerificationReport:
     """Verify `source`, and if obligations pass policy, compile with `MOVER_MODE=assume`."""
     compile_src, desugar_res = _prepare_source(
@@ -482,6 +504,7 @@ def build_verified(
         timeout_ms=timeout_ms,
         desugar_comments=desugar_comments,
         target_accelerator=target_accelerator,
+        use_cache=use_cache,
     )
     if not report.passes_policy(forbid_axioms=forbid_axioms, deny_warnings=deny_warnings):
         return report
@@ -539,6 +562,7 @@ def lower_verified(
     target_accelerator: str | None = None,
     mcpu: str | None = "native",
     loop_unroll: str = "auto",
+    use_cache: bool = True,
 ) -> LowerReport:
     """Verify `source`, apply Phase 2A Z3-proven LLVM IR lowering, and run `opt-22`/`llc-22`.
 
@@ -583,7 +607,8 @@ def lower_verified(
         side_mod = parse_llvm_ir(sidecar.read_text(encoding="utf-8"), target_source=target_src_str)
         _merge_sidecar_vir(vir_module, side_mod)
 
-    report = verify_module(vir_module, timeout_ms=timeout_ms, collect_facts=True)
+    z3_cache = VerificationCache(cache_dir) if use_cache else None
+    report = verify_module(vir_module, timeout_ms=timeout_ms, collect_facts=True, cache=z3_cache)
     if desugar_res is not None:
         report = _remap_report_locs(
             report,

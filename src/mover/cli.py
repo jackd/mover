@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from mover.audit import AuditReport, CommentsMode, audit_directory
 from mover.diagnostics import read_source_line
 from mover.diff import CodegenDiffReport, diff_verified
 from mover.ir_lower import IRLoweringError, LoweringStats
@@ -86,6 +87,16 @@ def _report_to_dict(
                 "callee_snippet": ob.callee_snippet,
                 "unknown_reason": ob.unknown_reason,
                 "hint": ob.hint,
+                "candidate_preconditions": [
+                    {
+                        "contract_mojo": c.contract_mojo,
+                        "contract_comment": c.contract_comment,
+                        "category": c.category,
+                        "confidence": c.confidence,
+                        "rationale": c.rationale,
+                    }
+                    for c in ob.candidate_preconditions
+                ],
             }
             for ob in report.obligations
         ],
@@ -116,7 +127,22 @@ def _report_to_dict(
             for w in report.warnings
         ],
         "policy_violations": violations,
+        "cache": report.cache_stats.to_dict(),
     }
+
+
+def _add_cache_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable the function-level incremental Z3 verification cache.",
+    )
+    p.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="Directory for mover cache artifacts and Z3 cache (default: .mover-cache).",
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -152,6 +178,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Target GPU/accelerator architecture (e.g. sm_80, sm_89, sm_90, gfx942).",
     )
+    _add_cache_args(p_verify)
     p_verify.add_argument("--json", dest="as_json", action="store_true")
 
     p_build = sub.add_parser(
@@ -184,6 +211,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Target GPU/accelerator architecture (e.g. sm_80, sm_89, sm_90, gfx942).",
     )
+    _add_cache_args(p_build)
     p_build.add_argument("--json", dest="as_json", action="store_true")
 
     p_diff = sub.add_parser(
@@ -232,6 +260,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "(e.g. 2, 4)."
         ),
     )
+    _add_cache_args(p_diff)
     p_diff.add_argument("--json", dest="as_json", action="store_true")
 
     p_lower = sub.add_parser(
@@ -285,6 +314,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "(e.g. 2, 4)."
         ),
     )
+    _add_cache_args(p_lower)
     p_lower.add_argument("--json", dest="as_json", action="store_true")
 
     p_suggest = sub.add_parser(
@@ -314,6 +344,53 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_suggest.add_argument("--json", dest="as_json", action="store_true")
 
+    p_audit = sub.add_parser(
+        "audit",
+        help="Read-only repo-wide verification, axiom audit, and top contract suggestions.",
+    )
+    p_audit.add_argument("path", type=Path, help="Path to a directory or .mojo file to audit.")
+    p_audit.add_argument("-I", "--include", dest="includes", type=Path, action="append", default=[])
+    p_audit.add_argument("--timeout-ms", type=int, default=5000)
+    p_audit.add_argument(
+        "--target-accelerator",
+        default=None,
+        help="Target GPU/accelerator architecture (e.g. sm_80, sm_90a, sm_100).",
+    )
+    comments_grp = p_audit.add_mutually_exclusive_group()
+    comments_grp.add_argument(
+        "--comments",
+        action="store_true",
+        help="Force `# @...` comment desugaring on all files.",
+    )
+    comments_grp.add_argument(
+        "--no-auto-comments",
+        action="store_true",
+        help="Disable auto-detection of `# @...` comments.",
+    )
+    p_audit.add_argument(
+        "--forbid-axioms",
+        action="store_true",
+        help="Fail audit if any file has trusted axioms or uncalled entrypoint preconditions.",
+    )
+    p_audit.add_argument(
+        "--deny-warnings",
+        action="store_true",
+        help="Fail audit if any file emits compiler-hint hazard warnings.",
+    )
+    p_audit.add_argument(
+        "--top",
+        type=int,
+        default=10,
+        help="Maximum top contract suggestions to report (default: 10).",
+    )
+    p_audit.add_argument(
+        "--no-suggest",
+        action="store_true",
+        help="Skip contract discovery suggestions.",
+    )
+    _add_cache_args(p_audit)
+    p_audit.add_argument("--json", dest="as_json", action="store_true")
+
     return parser
 
 
@@ -325,15 +402,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "verify":
             report = verify_file(
                 args.source,
+                cache_dir=args.cache_dir,
                 include_dirs=args.includes,
                 timeout_ms=args.timeout_ms,
                 desugar_comments=args.comments,
                 target_accelerator=args.target_accelerator,
+                use_cache=not args.no_cache,
             )
         elif args.command == "diff":
             diff_report: CodegenDiffReport = diff_verified(
                 args.source,
                 opt_level=args.opt_level,
+                cache_dir=args.cache_dir,
                 include_dirs=args.includes,
                 timeout_ms=args.timeout_ms,
                 desugar_comments=args.comments,
@@ -343,6 +423,7 @@ def main(argv: list[str] | None = None) -> int:
                 deny_warnings=args.deny_warnings,
                 mcpu=args.mcpu,
                 loop_unroll=args.loop_unroll,
+                use_cache=not args.no_cache,
             )
             passed = diff_report.verification.passes_policy(
                 forbid_axioms=args.forbid_axioms,
@@ -408,6 +489,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.output,
                 emit=args.emit,
                 opt_level=args.opt_level,
+                cache_dir=args.cache_dir,
                 include_dirs=args.includes,
                 timeout_ms=args.timeout_ms,
                 desugar_comments=args.comments,
@@ -416,6 +498,7 @@ def main(argv: list[str] | None = None) -> int:
                 target_accelerator=args.target_accelerator,
                 mcpu=args.mcpu,
                 loop_unroll=args.loop_unroll,
+                use_cache=not args.no_cache,
             )
             passed = lower_report.verification.passes_policy(
                 forbid_axioms=args.forbid_axioms,
@@ -481,18 +564,44 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(suggest_report.format_text(style=args.style))
             return 0
+        elif args.command == "audit":
+            if args.top < 0:
+                raise ValueError("--top must be >= 0")
+            comments_mode: CommentsMode = (
+                "on" if args.comments else ("off" if args.no_auto_comments else "auto")
+            )
+            audit_report: AuditReport = audit_directory(
+                args.path,
+                include_dirs=args.includes,
+                timeout_ms=args.timeout_ms,
+                target_accelerator=args.target_accelerator,
+                comments_mode=comments_mode,
+                forbid_axioms=args.forbid_axioms,
+                deny_warnings=args.deny_warnings,
+                top=args.top,
+                include_suggest=not args.no_suggest,
+                use_cache=not args.no_cache,
+                cache_dir=args.cache_dir,
+            )
+            if args.as_json:
+                print(json.dumps(audit_report.to_dict(), indent=2))
+            else:
+                print(audit_report.format_text())
+            return 0 if audit_report.ok else 1
         else:
             report = build_verified(
                 args.source,
                 args.output,
                 emit=args.emit,
                 opt_level=args.opt_level,
+                cache_dir=args.cache_dir,
                 include_dirs=args.includes,
                 timeout_ms=args.timeout_ms,
                 desugar_comments=args.comments,
                 forbid_axioms=args.forbid_axioms,
                 deny_warnings=args.deny_warnings,
                 target_accelerator=args.target_accelerator,
+                use_cache=not args.no_cache,
             )
     except (FileNotFoundError, MojoCompileError, IRLoweringError, ValueError) as exc:
         if getattr(args, "as_json", False):
