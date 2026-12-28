@@ -64,6 +64,9 @@ _MOVER_DIRECTIVES = frozenset(
         "prove_nonneg",
         "ensures_nonneg",
         "axiom_nonneg",
+        "prove_race_free",
+        "prove_mma_fragment_layout",
+        "prove_tma_swizzle_box",
     }
 )
 
@@ -137,8 +140,9 @@ _MOVER_IMPORT_LINE = (
     "ensures_disjoint, ensures_isfinite, ensures_nonneg, ensures_positive, "
     "ensuring, gpu_launch_bounds, invariant, mark_divergent, prove, "
     "prove_aligned, prove_bank_conflict_free, prove_disjoint, "
-    "prove_disjoint_slices, prove_isfinite, prove_nonneg, prove_nonnull, "
-    "prove_positive, requires, requires_aligned, requires_disjoint, "
+    "prove_disjoint_slices, prove_isfinite, prove_mma_fragment_layout, "
+    "prove_nonneg, prove_nonnull, prove_positive, prove_race_free, "
+    "prove_tma_swizzle_box, requires, requires_aligned, requires_disjoint, "
     "requires_disjoint_slices, requires_isfinite, requires_nonneg, "
     "requires_nonnull, requires_positive"
 )
@@ -604,6 +608,8 @@ def _rewrite_directive_strict(
     Returns `(rewritten_call, ensures_unwrapped_expr_if_ensures)`.
     """
     if not rest or not rest.strip():
+        if kind == "prove_race_free":
+            return "prove_race_free()", None
         raise _err(source_name, lineno, f"missing arguments for '@{kind}' directive")
     if not rest[0].isspace() and rest[0] not in "([":
         raise _err(
@@ -744,6 +750,93 @@ def _rewrite_directive_strict(
             p_args[0], source_name=source_name, lineno=lineno, directive=kind
         )
         return f"prove_bank_conflict_free({ptr_expr})", None
+
+    if kind == "prove_race_free":
+        s_stripped = s.strip()
+        if s_stripped == "" or s_stripped == "()":
+            return "prove_race_free()", None
+        raise _err(
+            source_name,
+            lineno,
+            f"'@prove_race_free' takes no arguments, got {s_stripped!r}",
+        )
+
+    if kind == "prove_mma_fragment_layout":
+        b_inner, p_inner = _parse_bracket_and_paren_call(
+            s, source_name=source_name, lineno=lineno, directive=kind
+        )
+        b_args = _split_top_level_commas(b_inner)
+        if len(b_args) != 2:
+            raise _err(
+                source_name,
+                lineno,
+                "'@prove_mma_fragment_layout' expects 2 string parameters [shape, operand], "
+                f"got {len(b_args)}",
+            )
+        checked_b = [
+            _validate_single_expr(b, source_name=source_name, lineno=lineno, directive=kind)
+            for b in b_args
+        ]
+        p_args = _split_top_level_commas(p_inner)
+        if len(p_args) != 4:
+            raise _err(
+                source_name,
+                lineno,
+                "'@prove_mma_fragment_layout' expects 4 arguments (lane_id, reg_idx, row, col), "
+                f"got {len(p_args)}",
+            )
+        checked_p = [
+            _validate_single_expr(a, source_name=source_name, lineno=lineno, directive=kind)
+            for a in p_args
+        ]
+        return (
+            f"prove_mma_fragment_layout[{', '.join(checked_b)}]({', '.join(checked_p)})",
+            None,
+        )
+
+    if kind == "prove_tma_swizzle_box":
+        if s.startswith("["):
+            b_inner, p_inner = _parse_bracket_and_paren_call(
+                s, source_name=source_name, lineno=lineno, directive=kind
+            )
+            b_args = _split_top_level_commas(b_inner)
+            if len(b_args) != 1:
+                raise _err(
+                    source_name,
+                    lineno,
+                    "'@prove_tma_swizzle_box' expects 1 integer parameter [swizzle_bytes], "
+                    f"got {len(b_args)}",
+                )
+            swz_expr = _validate_align_param(
+                b_args[0], source_name=source_name, lineno=lineno, directive=kind
+            )
+            p_args = _split_top_level_commas(p_inner)
+            if len(p_args) != 4:
+                raise _err(
+                    source_name,
+                    lineno,
+                    "'@prove_tma_swizzle_box' expects 4 arguments "
+                    f"(base_ptr, box_rows, box_cols, elem_bytes), got {len(p_args)}",
+                )
+            checked_p = [
+                _validate_single_expr(a, source_name=source_name, lineno=lineno, directive=kind)
+                for a in p_args
+            ]
+            return f"prove_tma_swizzle_box[{swz_expr}]({', '.join(checked_p)})", None
+        p_inner = _unwrap_outer_parens(s, source_name=source_name, lineno=lineno, directive=kind)
+        p_args = _split_top_level_commas(p_inner)
+        if len(p_args) != 4:
+            raise _err(
+                source_name,
+                lineno,
+                "'@prove_tma_swizzle_box' expects 4 arguments "
+                f"(base_ptr, box_rows, box_cols, elem_bytes), got {len(p_args)}",
+            )
+        checked_p = [
+            _validate_single_expr(a, source_name=source_name, lineno=lineno, directive=kind)
+            for a in p_args
+        ]
+        return f"prove_tma_swizzle_box({', '.join(checked_p)})", None
 
     if kind in ("requires_aligned", "prove_aligned", "ensures_aligned"):
         b_inner, p_inner = _parse_bracket_and_paren_call(

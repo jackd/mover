@@ -649,6 +649,66 @@ def prove_bank_conflict_free[
 
 
 # ---------------------------------------------------------------------------
+# GPU Shared-Memory Race-Freedom & Tensor-Core / TMA Layout Verification
+# ---------------------------------------------------------------------------
+
+
+@always_inline
+def prove_race_free():
+    """Obligation: prove all shared-memory accesses in this GPU kernel are race-free."""
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_prove_race_free", NoneType]()
+
+
+@always_inline
+def prove_mma_fragment_layout[
+    shape: StringLiteral,
+    operand: StringLiteral,
+](lane_id: Int, reg_idx: Int, row: Int, col: Int):
+    """Obligation: prove MMA fragment `(row, col)` matches NVIDIA PTX ISA layout."""
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = (
+            "__mover_prove_mma_fragment_layout__"
+            + String(shape)
+            + "__"
+            + String(operand)
+        )
+        external_call[sym, NoneType](
+            Int64(lane_id), Int64(reg_idx), Int64(row), Int64(col)
+        )
+
+
+@always_inline
+def prove_tma_swizzle_box[
+    T: AnyType,
+    origin: Origin,
+    address_space: AddressSpace,
+    //,
+    swizzle_bytes: Int = 128,
+](
+    base_ptr: Pointer[T, origin, address_space=address_space],
+    box_rows: Int,
+    box_cols: Int,
+    elem_bytes: Int,
+):
+    """Obligation: prove TMA swizzle-box base alignment and row byte-width invariants."""
+    comptime assert (
+        swizzle_bytes == 32 or swizzle_bytes == 64 or swizzle_bytes == 128
+    ), "swizzle_bytes must be 32, 64, or 128"
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = _addrspace_sym[
+            "__mover_prove_tma_swizzle_box", address_space
+        ]()
+        external_call[sym, NoneType](
+            base_ptr,
+            Int64(swizzle_bytes),
+            Int64(box_rows),
+            Int64(box_cols),
+            Int64(elem_bytes),
+        )
+
+
+# ---------------------------------------------------------------------------
 # Floating-Point Value & Buffer Contracts (lowered to per-instruction `nnan`/`ninf`)
 # ---------------------------------------------------------------------------
 
@@ -669,10 +729,17 @@ def requires_isfinite(x: SIMD):
 
 
 @always_inline
-def requires_isfinite[T: AnyType, origin: Origin](p: Pointer[T, origin]):
+def requires_isfinite[
+    T: AnyType,
+    origin: Origin,
+    address_space: AddressSpace = AddressSpace.generic,
+](p: Pointer[T, origin, address_space=address_space]):
     """Precondition: floating-point elements loaded through `p` are finite."""
     comptime if _MOVER_MODE == "verify":
-        external_call["__mover_requires_isfinite_ptr", NoneType](p)
+        comptime sym = _addrspace_sym[
+            "__mover_requires_isfinite_ptr", address_space
+        ]()
+        external_call[sym, NoneType](p)
 
 
 @always_inline
@@ -692,10 +759,17 @@ def prove_isfinite(x: SIMD):
 
 
 @always_inline
-def prove_isfinite[T: AnyType, origin: Origin](p: Pointer[T, origin]):
+def prove_isfinite[
+    T: AnyType,
+    origin: Origin,
+    address_space: AddressSpace = AddressSpace.generic,
+](p: Pointer[T, origin, address_space=address_space]):
     """Obligation: prove floating-point elements loaded through `p` are finite."""
     comptime if _MOVER_MODE == "verify":
-        external_call["__mover_prove_isfinite_ptr", NoneType](p)
+        comptime sym = _addrspace_sym[
+            "__mover_prove_isfinite_ptr", address_space
+        ]()
+        external_call[sym, NoneType](p)
 
 
 @always_inline
@@ -715,10 +789,17 @@ def ensures_isfinite(x: SIMD):
 
 
 @always_inline
-def ensures_isfinite[T: AnyType, origin: Origin](p: Pointer[T, origin]):
+def ensures_isfinite[
+    T: AnyType,
+    origin: Origin,
+    address_space: AddressSpace = AddressSpace.generic,
+](p: Pointer[T, origin, address_space=address_space]):
     """Postcondition: floating-point elements loaded through `p` are finite."""
     comptime if _MOVER_MODE == "verify":
-        external_call["__mover_ensures_isfinite_ptr", NoneType](p)
+        comptime sym = _addrspace_sym[
+            "__mover_ensures_isfinite_ptr", address_space
+        ]()
+        external_call[sym, NoneType](p)
 
 
 @always_inline
@@ -742,13 +823,17 @@ def axiom_isfinite[reason: StringLiteral](x: SIMD):
 
 @always_inline
 def axiom_isfinite[
-    reason: StringLiteral, T: AnyType, origin: Origin
-](p: Pointer[T, origin]):
+    reason: StringLiteral,
+    T: AnyType,
+    origin: Origin,
+    address_space: AddressSpace = AddressSpace.generic,
+](p: Pointer[T, origin, address_space=address_space]):
     """Audited trust-boundary axiom: floating-point elements loaded through `p` are finite."""
     comptime if _MOVER_MODE == "verify":
-        comptime sym = _ptx_safe_axiom_symbol(
-            "__mover_axiom_isfinite_ptr_hex_", String(reason)
-        )
+        comptime base = _addrspace_sym[
+            "__mover_axiom_isfinite_ptr", address_space
+        ]()
+        comptime sym = _ptx_safe_axiom_symbol(base + "_hex_", String(reason))
         external_call[sym, NoneType](p)
 
 
@@ -773,10 +858,17 @@ def requires_positive(x: SIMD):
 
 
 @always_inline
-def requires_positive[T: AnyType, origin: Origin](p: Pointer[T, origin]):
+def requires_positive[
+    T: AnyType,
+    origin: Origin,
+    address_space: AddressSpace = AddressSpace.generic,
+](p: Pointer[T, origin, address_space=address_space]):
     """Precondition: floating-point elements loaded through `p` are finite and > 0.0."""
     comptime if _MOVER_MODE == "verify":
-        external_call["__mover_requires_positive_ptr", NoneType](p)
+        comptime sym = _addrspace_sym[
+            "__mover_requires_positive_ptr", address_space
+        ]()
+        external_call[sym, NoneType](p)
 
 
 @always_inline
@@ -798,10 +890,17 @@ def prove_positive(x: SIMD):
 
 
 @always_inline
-def prove_positive[T: AnyType, origin: Origin](p: Pointer[T, origin]):
+def prove_positive[
+    T: AnyType,
+    origin: Origin,
+    address_space: AddressSpace = AddressSpace.generic,
+](p: Pointer[T, origin, address_space=address_space]):
     """Obligation: prove floating-point elements loaded through `p` are finite and > 0.0."""
     comptime if _MOVER_MODE == "verify":
-        external_call["__mover_prove_positive_ptr", NoneType](p)
+        comptime sym = _addrspace_sym[
+            "__mover_prove_positive_ptr", address_space
+        ]()
+        external_call[sym, NoneType](p)
 
 
 @always_inline
@@ -823,10 +922,17 @@ def ensures_positive(x: SIMD):
 
 
 @always_inline
-def ensures_positive[T: AnyType, origin: Origin](p: Pointer[T, origin]):
+def ensures_positive[
+    T: AnyType,
+    origin: Origin,
+    address_space: AddressSpace = AddressSpace.generic,
+](p: Pointer[T, origin, address_space=address_space]):
     """Postcondition: floating-point elements loaded through `p` are finite and > 0.0."""
     comptime if _MOVER_MODE == "verify":
-        external_call["__mover_ensures_positive_ptr", NoneType](p)
+        comptime sym = _addrspace_sym[
+            "__mover_ensures_positive_ptr", address_space
+        ]()
+        external_call[sym, NoneType](p)
 
 
 @always_inline
@@ -852,13 +958,17 @@ def axiom_positive[reason: StringLiteral](x: SIMD):
 
 @always_inline
 def axiom_positive[
-    reason: StringLiteral, T: AnyType, origin: Origin
-](p: Pointer[T, origin]):
+    reason: StringLiteral,
+    T: AnyType,
+    origin: Origin,
+    address_space: AddressSpace = AddressSpace.generic,
+](p: Pointer[T, origin, address_space=address_space]):
     """Audited trust-boundary axiom: floating-point elements through `p` are finite and > 0.0."""
     comptime if _MOVER_MODE == "verify":
-        comptime sym = _ptx_safe_axiom_symbol(
-            "__mover_axiom_positive_ptr_hex_", String(reason)
-        )
+        comptime base = _addrspace_sym[
+            "__mover_axiom_positive_ptr", address_space
+        ]()
+        comptime sym = _ptx_safe_axiom_symbol(base + "_hex_", String(reason))
         external_call[sym, NoneType](p)
 
 
@@ -883,10 +993,17 @@ def requires_nonneg(x: SIMD):
 
 
 @always_inline
-def requires_nonneg[T: AnyType, origin: Origin](p: Pointer[T, origin]):
+def requires_nonneg[
+    T: AnyType,
+    origin: Origin,
+    address_space: AddressSpace = AddressSpace.generic,
+](p: Pointer[T, origin, address_space=address_space]):
     """Precondition: floating-point elements loaded through `p` are finite and >= 0.0."""
     comptime if _MOVER_MODE == "verify":
-        external_call["__mover_requires_nonneg_ptr", NoneType](p)
+        comptime sym = _addrspace_sym[
+            "__mover_requires_nonneg_ptr", address_space
+        ]()
+        external_call[sym, NoneType](p)
 
 
 @always_inline
@@ -908,10 +1025,17 @@ def prove_nonneg(x: SIMD):
 
 
 @always_inline
-def prove_nonneg[T: AnyType, origin: Origin](p: Pointer[T, origin]):
+def prove_nonneg[
+    T: AnyType,
+    origin: Origin,
+    address_space: AddressSpace = AddressSpace.generic,
+](p: Pointer[T, origin, address_space=address_space]):
     """Obligation: prove floating-point elements loaded through `p` are finite and >= 0.0."""
     comptime if _MOVER_MODE == "verify":
-        external_call["__mover_prove_nonneg_ptr", NoneType](p)
+        comptime sym = _addrspace_sym[
+            "__mover_prove_nonneg_ptr", address_space
+        ]()
+        external_call[sym, NoneType](p)
 
 
 @always_inline
@@ -933,10 +1057,17 @@ def ensures_nonneg(x: SIMD):
 
 
 @always_inline
-def ensures_nonneg[T: AnyType, origin: Origin](p: Pointer[T, origin]):
+def ensures_nonneg[
+    T: AnyType,
+    origin: Origin,
+    address_space: AddressSpace = AddressSpace.generic,
+](p: Pointer[T, origin, address_space=address_space]):
     """Postcondition: floating-point elements loaded through `p` are finite and >= 0.0."""
     comptime if _MOVER_MODE == "verify":
-        external_call["__mover_ensures_nonneg_ptr", NoneType](p)
+        comptime sym = _addrspace_sym[
+            "__mover_ensures_nonneg_ptr", address_space
+        ]()
+        external_call[sym, NoneType](p)
 
 
 @always_inline
@@ -962,13 +1093,17 @@ def axiom_nonneg[reason: StringLiteral](x: SIMD):
 
 @always_inline
 def axiom_nonneg[
-    reason: StringLiteral, T: AnyType, origin: Origin
-](p: Pointer[T, origin]):
+    reason: StringLiteral,
+    T: AnyType,
+    origin: Origin,
+    address_space: AddressSpace = AddressSpace.generic,
+](p: Pointer[T, origin, address_space=address_space]):
     """Audited trust-boundary axiom: floating-point elements through `p` are finite and >= 0.0."""
     comptime if _MOVER_MODE == "verify":
-        comptime sym = _ptx_safe_axiom_symbol(
-            "__mover_axiom_nonneg_ptr_hex_", String(reason)
-        )
+        comptime base = _addrspace_sym[
+            "__mover_axiom_nonneg_ptr", address_space
+        ]()
+        comptime sym = _ptx_safe_axiom_symbol(base + "_hex_", String(reason))
         external_call[sym, NoneType](p)
 
 

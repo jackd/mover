@@ -296,14 +296,17 @@ class PtrContractInst:
         "requires_disjoint_slices",
         "prove_disjoint_slices",
         "prove_bank_conflict_free",
+        "prove_race_free",
+        "prove_mma_fragment_layout",
+        "prove_tma_swizzle_box",
     ]
     ptr_a: Operand
-    ptr_b: Operand | None = None  # Used by *_disjoint / *_disjoint_slices
-    len_a: Operand | None = None  # Used by *_disjoint_slices
-    len_b: Operand | None = None  # Used by *_disjoint_slices
+    ptr_b: Operand | None = None  # Used by *_disjoint / *_disjoint_slices / mma / tma
+    len_a: Operand | None = None  # Used by *_disjoint_slices / mma / tma
+    len_b: Operand | None = None  # Used by *_disjoint_slices / mma / tma
     elem_bytes_a: int = 1  # Used by *_disjoint_slices
     elem_bytes_b: int = 1  # Used by *_disjoint_slices
-    align: int = 0  # Used by *_aligned
+    align: int = 0  # Used by *_aligned / prove_tma_swizzle_box (swizzle_bytes)
     access_bytes: int = 4  # Used by prove_bank_conflict_free
     num_banks: int = 32  # Used by prove_bank_conflict_free
     warp_size: int = 32  # Used by prove_bank_conflict_free

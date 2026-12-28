@@ -50,6 +50,7 @@ _GPU_DIVERGENT_INTRINSIC_PREFIXES = (
 
 _GPU_CTA_BARRIER_INTRINSIC_PREFIXES = (
     "llvm.nvvm.barrier.",
+    "llvm.nvvm.barrier0",
     "llvm.nvvm.bar.sync",
     "llvm.amdgcn.s.barrier",
 )
@@ -688,6 +689,9 @@ def _collect_divergent_contracts(
                     "requires_disjoint_slices",
                     "prove_disjoint_slices",
                     "prove_bank_conflict_free",
+                    "prove_race_free",
+                    "prove_mma_fragment_layout",
+                    "prove_tma_swizzle_box",
                 ):
                     continue  # Does not emit llvm.assume
                 ptr_div = _op_is_divergent(inst.ptr_a, div_vars) or _op_is_divergent(
@@ -807,3 +811,91 @@ def find_divergent_contract_lines(
         for inst, _ in _collect_divergent_contracts(fn, dead_blocks=dead_blocks)
         if inst.ir_line > 0
     }
+
+
+def is_cta_barrier_inst(inst: object) -> bool:
+    """Return True if ``inst`` is a CTA-wide GPU synchronization barrier."""
+    if isinstance(inst, CallInst):
+        return inst.callee.startswith(_GPU_CTA_BARRIER_INTRINSIC_PREFIXES)
+    if isinstance(inst, UnknownInst):
+        m = _INLINE_ASM_BARRIER_RE.search(inst.raw)
+        if m is not None:
+            return m.group(1) != "bar.warp.sync"
+    return False
+
+
+def extract_barrier_phases(
+    fn: VIRFunction,
+    *,
+    dead_blocks: set[str] | None = None,
+    skip_edges: set[tuple[str, str]] | None = None,
+) -> dict[tuple[str, int], int]:
+    """Partition instructions in ``fn`` into CTA-barrier-delimited synchronization phases.
+
+    Splits each live basic block at uniform CTA barriers (ignoring barriers inside
+    CTA-divergent blocks, which cannot be trusted to synchronize the CTA), then
+    unions the exit segment of every block ``u`` with the entry segment of every
+    CFG successor ``v`` via union-find.
+
+    Crucially, if a loop backedge has no trailing CTA barrier between loop-tail
+    and loop-head, the loop-tail segment and loop-head segment are merged into
+    the same phase (catching cross-iteration WAR/RAW/WAW shared-memory races).
+    If a trailing CTA barrier separates them, they remain in distinct phases.
+
+    Returns a mapping ``(block_label, inst_idx) -> phase_id``.
+    """
+    dead = dead_blocks or set()
+    _, cta_div_blocks = _compute_divergence_sets(fn, warp_level=False, dead_blocks=dead_blocks)
+
+    live_blocks = [b for b in fn.blocks if b.label not in dead]
+    live_labels = {b.label for b in live_blocks}
+
+    # Assign each instruction to a (block_label, seg_idx) segment.
+    seg_count: dict[str, int] = {}
+    inst_seg: dict[tuple[str, int], tuple[str, int]] = {}
+    for blk in live_blocks:
+        seg_idx = 0
+        is_div_blk = blk.label in cta_div_blocks
+        for i_idx, inst in enumerate(blk.instructions):
+            if not is_div_blk and is_cta_barrier_inst(inst):
+                seg_idx += 1
+            else:
+                inst_seg[(blk.label, i_idx)] = (blk.label, seg_idx)
+        seg_count[blk.label] = seg_idx + 1
+
+    # Union-find over (block_label, seg_idx) nodes.
+    parent: dict[tuple[str, int], tuple[str, int]] = {}
+    for lbl, cnt in seg_count.items():
+        for s in range(cnt):
+            node = (lbl, s)
+            parent[node] = node
+
+    def _find(x: tuple[str, int]) -> tuple[str, int]:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: tuple[str, int], b: tuple[str, int]) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for blk in live_blocks:
+        exit_node = (blk.label, seg_count[blk.label] - 1)
+        for succ in _cfg_succs_local(blk.terminator, dead_blocks=dead_blocks):
+            if succ in live_labels and (skip_edges is None or (blk.label, succ) not in skip_edges):
+                _union(exit_node, (succ, 0))
+
+    # Normalize connected-component roots to deterministic 0..K-1 phase IDs.
+    root_to_phase: dict[tuple[str, int], int] = {}
+    inst_phase: dict[tuple[str, int], int] = {}
+    for key, seg_node in inst_seg.items():
+        root = _find(seg_node)
+        pid = root_to_phase.get(root)
+        if pid is None:
+            pid = len(root_to_phase)
+            root_to_phase[root] = pid
+        inst_phase[key] = pid
+
+    return inst_phase

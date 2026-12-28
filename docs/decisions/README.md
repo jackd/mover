@@ -14,6 +14,7 @@ We record non-trivial architectural and workflow decisions here so future agents
 | [ADR-0006](ADR-0006-phase2-verified-ir-lowering.md) | Phase 2 Verified LLVM IR Lowering Pass (Solving All Three Empirical Compiler Gaps) | Accepted | 2026-12-23 |
 | [ADR-0007](ADR-0007-phase2a-native-lowering-and-agent-dx.md) | Phase 2A Native Execution, Per-Instruction Div/Rem & Alias Lowering, and Agent DX | Accepted | 2026-12-25 |
 | [ADR-0008](ADR-0008-phase5-gpu-correctness-launch-and-scale.md) | Phase 5 GPU Correctness Proofs, Zero-Axiom Host→GPU Launch Checking, Verified Intrinsics, and Incremental Agent Scale | Accepted | 2026-12-27 |
+| [ADR-0009](ADR-0009-phase6-7-production-and-moonshots.md) | Phases 6 & 7: Verbatim Production MAX Audit, IR Hardening, and Empirically Kill-Switched GPU Moonshots | Accepted | 2026-12-28 |
 
 ## Template (for new ADRs)
 

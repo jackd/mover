@@ -114,6 +114,9 @@ def analyze_pure_fn_assumes(fn: VIRFunction) -> list[DivergenceWarning]:
                     "requires_disjoint_slices",
                     "prove_disjoint_slices",
                     "prove_bank_conflict_free",
+                    "prove_race_free",
+                    "prove_mma_fragment_layout",
+                    "prove_tma_swizzle_box",
                 ):
                     continue
                 if first_assume_inst is None:

@@ -774,6 +774,12 @@ def _parse_float_literal(s: str) -> float | None:
         return None
     if t == "zeroinitializer":
         return 0.0
+    if t in ("+inf", "inf"):
+        return float("inf")
+    if t == "-inf":
+        return float("-inf")
+    if t in ("+qnan", "-qnan", "qnan", "+snan", "-snan", "snan"):
+        return float("nan")
     m_splat = _FLOAT_SPLAT_RE.match(t)
     if m_splat is not None:
         return _parse_float_literal(m_splat.group(1))
@@ -1011,14 +1017,25 @@ _INTRINSIC_PREFIXES = {
     "llvm.maximum.": "fp_maximum",
     "llvm.minimum.": "fp_minimum",
     "llvm.fabs.": "fp_fabs",
+    "llvm.fma.": "fp_fma",
+    "llvm.fmuladd.": "fp_fma",
+    "llvm.exp.": "fp_exp",
+    "llvm.exp2.": "fp_exp",
     "llvm.vector.reduce.fmax.": "fp_reduce_fmax",
     "llvm.vector.reduce.fmin.": "fp_reduce_fmin",
     "llvm.nvvm.rsqrt.approx.ftz.": "fp_rsqrt_ftz",
     "llvm.nvvm.rsqrt.": "fp_rsqrt",
+    "llvm.nvvm.sqrt.": "fp_sqrt",
+    "llvm.nvvm.fma.": "fp_fma",
+    "llvm.nvvm.fmax.": "fp_maxnum",
+    "llvm.nvvm.fmin.": "fp_minnum",
+    "llvm.nvvm.fabs.": "fp_fabs",
+    "llvm.nvvm.ex2.approx.": "fp_exp",
     "llvm.is.fpclass.": "fp_is_fpclass",
 }
 
 _FP_SIMD_SUFFIX_RE = re.compile(r"(?<=.)__(?:(?!__)[a-z0-9_])+_\d+$")
+_FP_ADDRSPACE_SUFFIX_RE = re.compile(r"_as(?:[0-9]+|_other)$")
 
 _FMF_TOKEN_RE = re.compile(
     r"^(fast|nnan|ninf|nsz|arcp|contract|afn|reassoc)(?=$|[\s,(\[{<\"%@!#])\s*"
@@ -2671,37 +2688,151 @@ def _block_is_terminated(blk: BasicBlock) -> bool:
     )
 
 
-def _llvm_type_byte_size(ty_str: str) -> int | None:
-    """Return exact byte size of common LLVM scalar/array element types for GEP."""
+def _resolve_named_llvm_type(
+    ty_str: str,
+    type_defs: dict[str, str] | None = None,
+    _seen: frozenset[str] = frozenset(),
+) -> str | None:
+    """Resolve chained named LLVM type aliases (`%T`), failing closed on unknown/opaque/cycles."""
     s = ty_str.strip()
-    fixed = {
-        "i8": 1,
-        "i16": 2,
-        "half": 2,
-        "bfloat": 2,
-        "i32": 4,
-        "float": 4,
-        "i64": 8,
-        "double": 8,
-        "ptr": 8,
+    while s.startswith("%"):
+        if not type_defs or s in _seen or s not in type_defs:
+            return None
+        _seen = _seen | {s}
+        s = type_defs[s].strip()
+        if not s or s == "opaque":
+            return None
+    return s
+
+
+def _llvm_type_size_and_align(
+    ty_str: str,
+    type_defs: dict[str, str] | None = None,
+    _seen: frozenset[str] = frozenset(),
+) -> tuple[int, int] | None:
+    """Return `(byte_size, abi_align)` for LLVM scalar/array/vector/struct types, or None."""
+    s = ty_str.strip()
+    fixed: dict[str, tuple[int, int]] = {
+        "i8": (1, 1),
+        "i16": (2, 2),
+        "half": (2, 2),
+        "bfloat": (2, 2),
+        "i32": (4, 4),
+        "float": (4, 4),
+        "i64": (8, 8),
+        "double": (8, 8),
+        "ptr": (8, 8),
+        "i128": (16, 16),
     }
     if s in fixed:
         return fixed[s]
     if _PTR_ADDRSPACE_RE.match(s) is not None:
-        return 8
-    m_arr = re.fullmatch(r"\[\s*(\d+)\s*x\s*([^\]]+)\s*\]", s)
-    if m_arr:
-        count = int(m_arr.group(1))
-        inner = _llvm_type_byte_size(m_arr.group(2))
-        if inner is not None:
-            return count * inner
-    m_vec = re.fullmatch(r"<\s*(\d+)\s*x\s*([^>]+)\s*>", s)
-    if m_vec:
-        count = int(m_vec.group(1))
-        inner = _llvm_type_byte_size(m_vec.group(2))
-        if inner is not None:
-            return count * inner
+        return (8, 8)
+    if s.startswith("%"):
+        if not type_defs or s in _seen or s not in type_defs:
+            return None
+        resolved = type_defs[s].strip()
+        if not resolved or resolved == "opaque":
+            return None
+        return _llvm_type_size_and_align(resolved, type_defs=type_defs, _seen=_seen | {s})
+    if s.startswith("<{") and s.endswith("}>"):
+        inner_str = s[2:-2].strip()
+        if not inner_str:
+            return (0, 1)
+        total = 0
+        for f_ty in _split_top_level(inner_str):
+            f_res = _llvm_type_size_and_align(f_ty, type_defs=type_defs, _seen=_seen)
+            if f_res is None:
+                return None
+            total += f_res[0]
+        return (total, 1)
+    if s.startswith("{") and s.endswith("}"):
+        inner_str = s[1:-1].strip()
+        if not inner_str:
+            return (0, 1)
+        cur = 0
+        max_al = 1
+        for f_ty in _split_top_level(inner_str):
+            f_res = _llvm_type_size_and_align(f_ty, type_defs=type_defs, _seen=_seen)
+            if f_res is None:
+                return None
+            f_sz, f_al = f_res
+            cur = (cur + f_al - 1) & ~(f_al - 1)
+            cur += f_sz
+            if f_al > max_al:
+                max_al = f_al
+        total = (cur + max_al - 1) & ~(max_al - 1)
+        return (total, max_al)
+    if s.startswith("[") and s.endswith("]"):
+        m_arr = re.match(r"^(\d+)\s*x\s*(.+)$", s[1:-1].strip())
+        if m_arr is not None:
+            count = int(m_arr.group(1))
+            inner = _llvm_type_size_and_align(m_arr.group(2), type_defs=type_defs, _seen=_seen)
+            if inner is not None:
+                return (count * inner[0], inner[1])
+        return None
+    if s.startswith("<") and s.endswith(">"):
+        m_vec = re.match(r"^(\d+)\s*x\s*(.+)$", s[1:-1].strip())
+        if m_vec is not None:
+            count = int(m_vec.group(1))
+            inner = _llvm_type_size_and_align(m_vec.group(2), type_defs=type_defs, _seen=_seen)
+            if inner is not None:
+                vec_sz = count * inner[0]
+                if vec_sz > 0 and (vec_sz & (vec_sz - 1)) == 0:
+                    return (vec_sz, vec_sz)
+        return None
     return None
+
+
+def _llvm_struct_field_offset(
+    ty_str: str,
+    field_idx: int,
+    type_defs: dict[str, str] | None = None,
+) -> tuple[int, str] | None:
+    """Return `(byte_offset, field_ty_str)` for struct/packed-struct field `field_idx`."""
+    if field_idx < 0:
+        return None
+    resolved = _resolve_named_llvm_type(ty_str, type_defs=type_defs)
+    if resolved is None:
+        return None
+    if resolved.startswith("<{") and resolved.endswith("}>"):
+        inner_str = resolved[2:-2].strip()
+        if not inner_str:
+            return None
+        fields = _split_top_level(inner_str)
+        if field_idx >= len(fields):
+            return None
+        cur = 0
+        for i in range(field_idx):
+            f_res = _llvm_type_size_and_align(fields[i], type_defs=type_defs)
+            if f_res is None:
+                return None
+            cur += f_res[0]
+        return (cur, fields[field_idx].strip())
+    if resolved.startswith("{") and resolved.endswith("}"):
+        inner_str = resolved[1:-1].strip()
+        if not inner_str:
+            return None
+        fields = _split_top_level(inner_str)
+        if field_idx >= len(fields):
+            return None
+        cur = 0
+        for i in range(field_idx + 1):
+            f_res = _llvm_type_size_and_align(fields[i], type_defs=type_defs)
+            if f_res is None:
+                return None
+            f_sz, f_al = f_res
+            cur = (cur + f_al - 1) & ~(f_al - 1)
+            if i == field_idx:
+                return (cur, fields[i].strip())
+            cur += f_sz
+    return None
+
+
+def _llvm_type_byte_size(ty_str: str, type_defs: dict[str, str] | None = None) -> int | None:
+    """Return exact byte size of common LLVM scalar/array/vector/struct types for GEP."""
+    res = _llvm_type_size_and_align(ty_str, type_defs=type_defs)
+    return res[0] if res is not None else None
 
 
 _ADDRSPACE_HEX_RE = re.compile(r"^_as(?:[0-9]+|_other)_hex_([0-9a-fA-F]*)$")
@@ -3402,7 +3533,7 @@ def _parse_instruction(
         )
         parts = _split_top_level(gep_rest)
         if len(parts) == 3:
-            elem_bytes = _llvm_type_byte_size(parts[0])
+            elem_bytes = _llvm_type_byte_size(parts[0], type_defs=type_defs)
             base_ty, base_rest = _consume_llvm_type(parts[1], type_defs=type_defs)
             idx_ty, idx_rest = _consume_llvm_type(parts[2], type_defs=type_defs)
             if elem_bytes is not None and base_ty.kind == "ptr" and idx_ty.kind == "int":
@@ -3417,6 +3548,108 @@ def _parse_instruction(
                     ),
                     None,
                 )
+        elif len(parts) >= 4:
+            base_ty, base_rest = _consume_llvm_type(parts[1], type_defs=type_defs)
+            base_sz = _llvm_type_byte_size(parts[0], type_defs=type_defs)
+            if base_ty.kind == "ptr" and base_sz is not None:
+                idx_ops: list[Operand] = []
+                idx_ok = True
+                for raw_idx in parts[2:]:
+                    i_ty, i_rest = _consume_llvm_type(raw_idx, type_defs=type_defs)
+                    if i_ty.kind != "int":
+                        idx_ok = False
+                        break
+                    idx_ops.append(parse_operand(i_rest, i_ty))
+                if idx_ok and idx_ops:
+                    all_const = all(op.const_int is not None for op in idx_ops)
+                    prefix_const_last_dyn = (
+                        not all_const
+                        and idx_ops[-1].const_int is None
+                        and all(op.const_int is not None for op in idx_ops[:-1])
+                    )
+                    if all_const or prefix_const_last_dyn:
+                        walk_ops = idx_ops if all_const else idx_ops[:-1]
+                        assert walk_ops[0].const_int is not None
+                        byte_offset = walk_ops[0].const_int * base_sz
+                        cur_ty = parts[0].strip()
+                        walk_ok = True
+                        for op_m in walk_ops[1:]:
+                            assert op_m.const_int is not None
+                            idx_val = op_m.const_int
+                            resolved = _resolve_named_llvm_type(cur_ty, type_defs=type_defs)
+                            if resolved is None:
+                                walk_ok = False
+                                break
+                            if (resolved.startswith("{") and resolved.endswith("}")) or (
+                                resolved.startswith("<{") and resolved.endswith("}>")
+                            ):
+                                f_info = _llvm_struct_field_offset(
+                                    resolved, idx_val, type_defs=type_defs
+                                )
+                                if f_info is None:
+                                    walk_ok = False
+                                    break
+                                f_off, cur_ty = f_info
+                                byte_offset += f_off
+                            elif (resolved.startswith("[") and resolved.endswith("]")) or (
+                                resolved.startswith("<") and resolved.endswith(">")
+                            ):
+                                m_seq = re.match(r"^(\d+)\s*x\s*(.+)$", resolved[1:-1].strip())
+                                if m_seq is None:
+                                    walk_ok = False
+                                    break
+                                elem_ty = m_seq.group(2).strip()
+                                elem_sz = _llvm_type_byte_size(elem_ty, type_defs=type_defs)
+                                if elem_sz is None:
+                                    walk_ok = False
+                                    break
+                                byte_offset += idx_val * elem_sz
+                                cur_ty = elem_ty
+                            else:
+                                walk_ok = False
+                                break
+                        if walk_ok and all_const:
+                            env_types[dest] = base_ty
+                            return (
+                                GepInst(
+                                    dest=dest,
+                                    base=parse_operand(base_rest, base_ty),
+                                    elem_bytes=1,
+                                    index=Operand(
+                                        const_int=byte_offset,
+                                        ty=VIRType(kind="int", bits=64, raw="i64"),
+                                    ),
+                                    loc=loc,
+                                ),
+                                None,
+                            )
+                        if walk_ok and prefix_const_last_dyn and byte_offset == 0:
+                            resolved = _resolve_named_llvm_type(cur_ty, type_defs=type_defs)
+                            if resolved is not None and (
+                                (resolved.startswith("[") and resolved.endswith("]"))
+                                or (
+                                    resolved.startswith("<")
+                                    and resolved.endswith(">")
+                                    and not resolved.startswith("<{")
+                                )
+                            ):
+                                m_seq = re.match(r"^(\d+)\s*x\s*(.+)$", resolved[1:-1].strip())
+                                if m_seq is not None:
+                                    elem_sz = _llvm_type_byte_size(
+                                        m_seq.group(2).strip(), type_defs=type_defs
+                                    )
+                                    if elem_sz is not None:
+                                        env_types[dest] = base_ty
+                                        return (
+                                            GepInst(
+                                                dest=dest,
+                                                base=parse_operand(base_rest, base_ty),
+                                                elem_bytes=elem_sz,
+                                                index=idx_ops[-1],
+                                                loc=loc,
+                                            ),
+                                            None,
+                                        )
 
     # --- Invoke / CallBr terminators (NextValID sync + fail-closed UnknownInst) ---
     m_inv_cbr = re.match(r"^(?:invoke|callbr)(?=$|[\s,(\[{<\"%@!#])\s*(.+)$", rhs)
@@ -3748,6 +3981,58 @@ def _parse_instruction(
                             warp_size=args[3].const_int,
                             loc=loc,
                             ir_line=ir_line,
+                            emits_assume=False,
+                        ),
+                        None,
+                    )
+                if callee == "__mover_prove_race_free" and len(args) == 0:
+                    return (
+                        PtrContractInst(
+                            kind="prove_race_free",
+                            ptr_a=Operand(const_int=0, ty=I1_TYPE),
+                            loc=loc,
+                            ir_line=ir_line,
+                            emits_assume=False,
+                        ),
+                        None,
+                    )
+                if callee.startswith("__mover_prove_mma_fragment_layout__") and len(args) == 4:
+                    suffix = callee[len("__mover_prove_mma_fragment_layout__") :]
+                    parts = suffix.split("__", 1)
+                    if len(parts) == 2 and parts[0] and parts[1]:
+                        return (
+                            PtrContractInst(
+                                kind="prove_mma_fragment_layout",
+                                ptr_a=args[0],
+                                ptr_b=args[1],
+                                len_a=args[2],
+                                len_b=args[3],
+                                reason=f"{parts[0]}__{parts[1]}",
+                                loc=loc,
+                                ir_line=ir_line,
+                                emits_assume=False,
+                            ),
+                            None,
+                        )
+                if (
+                    (
+                        callee == "__mover_prove_tma_swizzle_box"
+                        or callee.startswith("__mover_prove_tma_swizzle_box_as")
+                    )
+                    and len(args) == 5
+                    and args[1].const_int is not None
+                ):
+                    return (
+                        PtrContractInst(
+                            kind="prove_tma_swizzle_box",
+                            ptr_a=args[0],
+                            align=args[1].const_int,
+                            len_a=args[2],
+                            len_b=args[3],
+                            ptr_b=args[4],
+                            loc=loc,
+                            ir_line=ir_line,
+                            emits_assume=False,
                         ),
                         None,
                     )
@@ -3794,8 +4079,9 @@ def _parse_instruction(
                     # `mojo/mover/contracts.mojo` to avoid LLVM signature conflicts when a
                     # single module uses float contracts on multiple SIMD types.
                     fp_callee = _FP_SIMD_SUFFIX_RE.sub("", callee) if "::" not in callee else callee
-                    if fp_callee in fp_direct_map:
-                        fp_kind, is_ptr = fp_direct_map[fp_callee]
+                    fp_direct_callee = _FP_ADDRSPACE_SUFFIX_RE.sub("", fp_callee)
+                    if fp_direct_callee in fp_direct_map:
+                        fp_kind, is_ptr = fp_direct_map[fp_direct_callee]
                         return (
                             FPContractInst(
                                 kind=fp_kind,
@@ -3840,8 +4126,15 @@ def _parse_instruction(
                 if dest is not None:
                     for prefix, intr_name in _INTRINSIC_PREFIXES.items():
                         if callee.startswith(prefix):
-                            if intr_name == "fp_rsqrt" and ".ftz." in callee:
-                                intr_name = "fp_rsqrt_ftz"
+                            if ".ftz." in callee and intr_name in (
+                                "fp_rsqrt",
+                                "fp_sqrt",
+                                "fp_fma",
+                                "fp_fabs",
+                                "fp_maxnum",
+                                "fp_minnum",
+                            ):
+                                intr_name = f"{intr_name}_ftz"
                             env_types[dest] = ret_ty
                             return (
                                 IntrinsicInst(

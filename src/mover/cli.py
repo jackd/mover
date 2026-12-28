@@ -12,6 +12,7 @@ from mover.audit import AuditReport, CommentsMode, audit_directory
 from mover.diagnostics import read_source_line
 from mover.diff import CodegenDiffReport, diff_verified
 from mover.ir_lower import IRLoweringError, LoweringStats
+from mover.multiversion import MultiVersionReport, multiversion_file
 from mover.pipeline import (
     LowerReport,
     MojoCompileError,
@@ -22,6 +23,8 @@ from mover.pipeline import (
 )
 from mover.prover import VerificationReport
 from mover.suggest import SuggestReport
+from mover.synth_swizzle import DTYPE_BYTES, synthesize_swizzle
+from mover.tune import DEFAULT_TUNE_VARIANTS, TuneReport, tune_file
 
 
 def _lowering_stats_to_dict(st: LoweringStats) -> dict[str, int]:
@@ -391,6 +394,113 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_cache_args(p_audit)
     p_audit.add_argument("--json", dest="as_json", action="store_true")
 
+    p_swizzle = sub.add_parser(
+        "synth-swizzle",
+        help="Synthesize and Z3-verify a bank-conflict-free shared-memory swizzle/padding layout.",
+    )
+    p_swizzle.add_argument("--rows", type=int, required=True, help="Tile rows (positive int).")
+    p_swizzle.add_argument("--cols", type=int, required=True, help="Tile columns (positive int).")
+    p_swizzle.add_argument(
+        "--dtype",
+        choices=tuple(sorted(DTYPE_BYTES.keys())),
+        required=True,
+        help="Element dtype.",
+    )
+    p_swizzle.add_argument(
+        "--width", type=int, required=True, help="Vector width in elements (positive int)."
+    )
+    p_swizzle.add_argument(
+        "--access",
+        choices=("row", "col", "row_col"),
+        default="row_col",
+        help="Memory access pattern to verify (default: row_col).",
+    )
+    p_swizzle.add_argument(
+        "--num-banks", type=int, default=32, help="Shared-memory bank count (default: 32)."
+    )
+    p_swizzle.add_argument(
+        "--warp-size", type=int, default=32, help="Warp/wavefront size (default: 32)."
+    )
+    p_swizzle.add_argument(
+        "--align-bytes",
+        type=int,
+        default=16,
+        help="Required alignment in bytes (default: 16).",
+    )
+    p_swizzle.add_argument("--timeout-ms", type=int, default=2000)
+    p_swizzle.add_argument("--json", dest="as_json", action="store_true")
+
+    p_mv = sub.add_parser(
+        "multiversion",
+        help="Synthesize a pure-Mojo runtime-guarded fast-path multi-versioned kernel.",
+    )
+    p_mv.add_argument("source", type=Path, help="Path to the .mojo source file.")
+    p_mv.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=None,
+        help="Output path for the synthesized multi-versioned .mojo file.",
+    )
+    p_mv.add_argument(
+        "--target-accelerator",
+        default=None,
+        help="Target GPU/accelerator architecture (e.g. sm_80, sm_89, sm_90, gfx942).",
+    )
+    p_mv.add_argument(
+        "--comments",
+        action="store_true",
+        help="Desugar `# @...` comment contracts during initial suggestion pass.",
+    )
+    p_mv.add_argument("-I", "--include", dest="includes", type=Path, action="append", default=[])
+    p_mv.add_argument("--timeout-ms", type=int, default=5000)
+    p_mv.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Synthesize and verify without writing `-o` output file.",
+    )
+    _add_cache_args(p_mv)
+    p_mv.add_argument("--json", dest="as_json", action="store_true")
+
+    p_tune = sub.add_parser(
+        "tune",
+        help="Single-verify multi-variant Pareto GPU auto-tuner.",
+    )
+    p_tune.add_argument("source", type=Path, help="Path to the .mojo source file.")
+    p_tune.add_argument(
+        "--target-accelerator",
+        default=None,
+        help="Target GPU/accelerator architecture (e.g. sm_75, sm_80, sm_89, gfx942).",
+    )
+    p_tune.add_argument(
+        "--comments",
+        action="store_true",
+        help="Desugar `# @...` comment contracts first.",
+    )
+    p_tune.add_argument(
+        "--variants",
+        default=None,
+        help=(
+            "Comma-separated subset of variants to evaluate "
+            f"(default: {','.join(DEFAULT_TUNE_VARIANTS)})."
+        ),
+    )
+    p_tune.add_argument("-O", "--opt-level", type=int, choices=[0, 1, 2, 3], default=3)
+    p_tune.add_argument("-I", "--include", dest="includes", type=Path, action="append", default=[])
+    p_tune.add_argument("--timeout-ms", type=int, default=5000)
+    p_tune.add_argument(
+        "--forbid-axioms",
+        action="store_true",
+        help="Fail tuning if any trusted axiom or uncalled entrypoint precondition exists.",
+    )
+    p_tune.add_argument(
+        "--deny-warnings",
+        action="store_true",
+        help="Fail tuning if any compiler-hint hazard warning is emitted.",
+    )
+    _add_cache_args(p_tune)
+    p_tune.add_argument("--json", dest="as_json", action="store_true")
+
     return parser
 
 
@@ -588,6 +698,91 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(audit_report.format_text())
             return 0 if audit_report.ok else 1
+        elif args.command == "synth-swizzle":
+            swz_result = synthesize_swizzle(
+                rows=args.rows,
+                cols=args.cols,
+                dtype=args.dtype,
+                width=args.width,
+                access=args.access,
+                num_banks=args.num_banks,
+                warp_size=args.warp_size,
+                align_bytes=args.align_bytes,
+                timeout_ms=args.timeout_ms,
+            )
+            if args.as_json:
+                print(json.dumps(swz_result.to_dict(), indent=2))
+            else:
+                print(swz_result.format_text())
+            return 0 if swz_result.ok else 1
+        elif args.command == "multiversion":
+            mv_report: MultiVersionReport = multiversion_file(
+                args.source,
+                output=args.output,
+                target_accelerator=args.target_accelerator,
+                desugar_comments=args.comments,
+                include_dirs=args.includes,
+                timeout_ms=args.timeout_ms,
+                dry_run=args.dry_run,
+                use_cache=not args.no_cache,
+                cache_dir=args.cache_dir,
+            )
+            if args.as_json:
+                v_dict = (
+                    _report_to_dict(
+                        mv_report.verification,
+                        forbid_axioms=True,
+                        deny_warnings=True,
+                    )
+                    if mv_report.verification is not None
+                    else None
+                )
+                print(json.dumps(mv_report.to_dict(verification_dict=v_dict), indent=2))
+            else:
+                print(mv_report.format_text())
+            return 0 if mv_report.ok else 1
+        elif args.command == "tune":
+            tune_report: TuneReport = tune_file(
+                args.source,
+                target_accelerator=args.target_accelerator,
+                variants=args.variants,
+                opt_level=args.opt_level,
+                include_dirs=args.includes,
+                timeout_ms=args.timeout_ms,
+                desugar_comments=args.comments,
+                forbid_axioms=args.forbid_axioms,
+                deny_warnings=args.deny_warnings,
+                use_cache=not args.no_cache,
+                cache_dir=args.cache_dir,
+            )
+            if args.as_json:
+                payload = _report_to_dict(
+                    tune_report.verification,
+                    forbid_axioms=args.forbid_axioms,
+                    deny_warnings=args.deny_warnings,
+                )
+                payload.update(
+                    {
+                        "ok": tune_report.ok,
+                        "source_file": tune_report.source_file,
+                        "target_accelerator": tune_report.target_accelerator,
+                        "ptxas_available": tune_report.ptxas_available,
+                        "verify_passes": tune_report.verify_passes,
+                        "selection_mode": tune_report.selection_mode,
+                        "recommended": tune_report.recommended,
+                        "pareto_frontier": list(tune_report.pareto_frontier),
+                        "variants": [v.to_dict() for v in tune_report.variants],
+                    }
+                )
+                print(json.dumps(payload, indent=2))
+            else:
+                print(
+                    tune_report.format_text(
+                        forbid_axioms=args.forbid_axioms,
+                        deny_warnings=args.deny_warnings,
+                    )
+                )
+            return 0 if tune_report.ok else 1
         else:
             report = build_verified(
                 args.source,

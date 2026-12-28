@@ -47,16 +47,22 @@ from mover.diagnostics import (
     read_source_snippet,
 )
 from mover.divergence import (
+    _INLINE_ASM_BARRIER_RE,
     DivergenceWarning,
+    _compute_divergence_sets,
     analyze_divergent_assumes,
     analyze_divergent_barriers,
+    extract_barrier_phases,
     find_divergent_contract_lines,
+    is_cta_barrier_inst,
 )
 from mover.fp_analysis import (
+    _PURE_LLVM_INTRINSIC_PREFIXES,
     FPEnsuresSummary,
     FPRequiresSummary,
     analyze_function_fp,
     extract_fn_fp_requires,
+    fp_contract_role,
     is_exact_fp_state_condition,
     summarize_fn_write_params,
 )
@@ -532,6 +538,22 @@ def _uncond_entry_prefix_insts(
     return prefix
 
 
+def _fn_has_any_axiom_or_requires(fn: VIRFunction) -> bool:
+    """Return True if `fn` contains any `axiom` or `requires` contract in any block."""
+    for blk in fn.blocks:
+        for inst in blk.instructions:
+            if isinstance(inst, ContractInst) and inst.kind in ("axiom", "requires"):
+                return True
+            if isinstance(inst, PtrContractInst) and inst.kind.startswith(("axiom_", "requires_")):
+                return True
+            if isinstance(inst, FPContractInst) and fp_contract_role(inst.kind) in (
+                "axiom",
+                "requires",
+            ):
+                return True
+    return False
+
+
 def _has_unparsed_reachable_terminator(fn: VIRFunction, reachable: set[str] | None = None) -> bool:
     if not fn.blocks:
         return False
@@ -875,6 +897,7 @@ _GEP_PTR_ARRAY_SLOT_RE = re.compile(
     r"=\s*getelementptr\s+(?:inbounds\s+)?\[\s*\d+\s*x\s*ptr\s*\]\s*,\s*ptr\s+(%[^\s,]+)"
     r"\s*,\s*i\d+\s+0\s*,\s*i\d+\s+(\d+)\b"
 )
+_ALLOCA_PTR_ARRAY_RE = re.compile(r"=\s*alloca\s+\[\s*\d+\s*x\s*ptr\s*\]")
 _STATIC_STRING_GLOBAL_RE = re.compile(r'@(?:"[^"]*"|[A-Za-z0-9_.$-]+)')
 _STATIC_DIM_TRIPLE_RE = re.compile(
     r"\{\s*i64\s+(-?\d+)\s*,\s*i64\s+(-?\d+)\s*,\s*i64\s+(-?\d+)\s*\}"
@@ -1209,7 +1232,7 @@ def _invalidate_local_slot_stores_in_diamond(
                         return
 
 
-_MAX_EXPANDED_AGG_LEAVES = 64
+_MAX_EXPANDED_AGG_LEAVES = 128
 
 
 def _is_tracked_agg_type(ty: VIRType) -> bool:
@@ -1323,6 +1346,8 @@ def _ptr_contract_label(inst: PtrContractInst) -> str:
         return f"mover.{inst.kind}[{inst.align}](...)"
     if inst.kind == "prove_bank_conflict_free":
         return f"mover.prove_bank_conflict_free[{inst.access_bytes}](...)"
+    if inst.kind == "prove_tma_swizzle_box":
+        return f"mover.prove_tma_swizzle_box[{inst.align}](...)"
     return f"mover.{inst.kind}(...)"
 
 
@@ -1846,8 +1871,35 @@ def _make_active_slice_scope(
 
 
 def _ptr_contract_formula(inst: PtrContractInst, env: _SymbolicEnv, fresh: _FreshGen) -> z3.BoolRef:
-    if inst.kind == "prove_bank_conflict_free":
+    if inst.kind in ("prove_bank_conflict_free", "prove_race_free", "prove_mma_fragment_layout"):
         return cast(z3.BoolRef, z3.BoolVal(True))
+    if inst.kind == "prove_tma_swizzle_box":
+        if inst.align not in (32, 64, 128):
+            return cast(z3.BoolRef, z3.BoolVal(False))
+        assert inst.len_a is not None and inst.len_b is not None and inst.ptr_b is not None
+        addr = _get_ptr_addr(inst.ptr_a, env, fresh)
+        swz_mask = z3.BitVecVal(inst.align - 1, 64)
+        zero64 = z3.BitVecVal(0, 64)
+        b_rows = _as_bv(_eval_operand(inst.len_a, env, fresh), 64)
+        b_cols = _as_bv(_eval_operand(inst.len_b, env, fresh), 64)
+        b_eb = _as_bv(_eval_operand(inst.ptr_b, env, fresh), 64)
+        row_bytes = b_cols * b_eb
+        row_bytes_128 = z3.SignExt(64, b_cols) * z3.SignExt(64, b_eb)
+        no_ovf = z3.And(
+            row_bytes_128 > z3.BitVecVal(0, 128),
+            row_bytes_128 <= z3.BitVecVal(INT64_MAX, 128),
+        )
+        return cast(
+            z3.BoolRef,
+            z3.And(
+                (addr & swz_mask) == zero64,
+                b_rows > zero64,
+                b_cols > zero64,
+                b_eb > zero64,
+                no_ovf,
+                (row_bytes & swz_mask) == zero64,
+            ),
+        )
     if inst.kind in ("requires_aligned", "prove_aligned", "axiom_aligned", "ensures_aligned"):
         addr = _get_ptr_addr(inst.ptr_a, env, fresh)
         mask = z3.BitVecVal(max(1, inst.align) - 1, 64)
@@ -2613,10 +2665,12 @@ def _eval_pure_inst(
             if base_norm in env.slot_alloca_roots:
                 env.slot_alloca_roots[dst_norm] = env.slot_alloca_roots[base_norm]
                 if base_norm in env.slot_const_byte_offsets and inst.index.const_int is not None:
+                    byte_delta_const = inst.index.const_int * inst.elem_bytes
                     env.slot_const_byte_offsets[dst_norm] = (
-                        env.slot_const_byte_offsets[base_norm]
-                        + inst.index.const_int * inst.elem_bytes
+                        env.slot_const_byte_offsets[base_norm] + byte_delta_const
                     )
+                    if byte_delta_const >= 0 and byte_delta_const % 8 == 0:
+                        env.gep_array_slots[dst_norm] = (base_norm, byte_delta_const // 8)
                 else:
                     env.slot_const_byte_offsets.pop(dst_norm, None)
         return
@@ -3079,6 +3133,198 @@ def _parse_load_store_raw(raw: str) -> tuple[str, int | None, int | None] | None
 
     access_bytes = _llvm_access_byte_size(ty_str) if ty_str else None
     return ptr_op.var, access_bytes, cur_align
+
+
+_SMEM_LOAD_RE = re.compile(r"^(?:%[^\s=]+\s*=\s*)?load\s+(?:atomic\s+)?(?:volatile\s+)?(.+)$")
+_SMEM_STORE_RE = re.compile(r"^store\s+(?:atomic\s+)?(?:volatile\s+)?(.+)$")
+_SMEM_ATOMICRMW_RE = re.compile(r"^(?:%[^\s=]+\s*=\s*)?atomicrmw\s+(?:volatile\s+)?[a-z_]+\s+(.+)$")
+_SMEM_CMPXCHG_RE = re.compile(r"^(?:%[^\s=]+\s*=\s*)?cmpxchg\s+(?:weak\s+)?(?:volatile\s+)?(.+)$")
+
+
+def _parse_smem_rw_raw(raw: str) -> tuple[Literal["R", "W"], Operand, int, bool] | None:
+    """Parse LLVM ``load``/``store``/``atomicrmw``/``cmpxchg`` for shared-memory race analysis.
+
+    Returns ``(rw_kind, ptr_op, access_bytes, explicit_as3)`` or ``None``.
+    """
+    s = raw.strip()
+    rw: Literal["R", "W"]
+    ty_str = ""
+    ptr_part = ""
+
+    m_ld = _SMEM_LOAD_RE.match(s)
+    if m_ld is not None:
+        parts = _split_top_level(m_ld.group(1))
+        if len(parts) < 2:
+            return None
+        rw = "R"
+        ty_str = parts[0].strip()
+        ptr_part = parts[1]
+    else:
+        m_st = _SMEM_STORE_RE.match(s)
+        if m_st is not None:
+            parts = _split_top_level(m_st.group(1))
+            if len(parts) < 2:
+                return None
+            rw = "W"
+            val_blob = _strip_param_attrs(parts[0])
+            ty_str, _ = _consume_llvm_type_str(val_blob)
+            ptr_part = parts[1]
+        else:
+            m_rmw = _SMEM_ATOMICRMW_RE.match(s)
+            if m_rmw is not None:
+                parts = _split_top_level(m_rmw.group(1))
+                if len(parts) < 2:
+                    return None
+                rw = "W"
+                ptr_part = parts[0]
+                ty_str, _ = _consume_llvm_type_str(_strip_param_attrs(parts[1]))
+            else:
+                m_cx = _SMEM_CMPXCHG_RE.match(s)
+                if m_cx is None:
+                    return None
+                parts = _split_top_level(m_cx.group(1))
+                if len(parts) < 2:
+                    return None
+                rw = "W"
+                ptr_part = parts[0]
+                ty_str, _ = _consume_llvm_type_str(_strip_param_attrs(parts[1]))
+
+    ptr_ty, ptr_rest = _consume_llvm_type(_strip_param_attrs(ptr_part))
+    if ptr_ty.kind != "ptr" or not ptr_rest:
+        return None
+    ptr_op = parse_operand(ptr_rest, ptr_ty)
+    if ptr_op.var is None:
+        return None
+    access_bytes = (_llvm_access_byte_size(ty_str) if ty_str else None) or 4
+    explicit_as3 = ptr_ty.raw == "ptr addrspace(3)"
+    return rw, ptr_op, access_bytes, explicit_as3
+
+
+def _compute_smem_ssa_vars(fn: VIRFunction, shared_globals: set[str] | frozenset[str]) -> set[str]:
+    """Compute the set of SSA/global pointer names rooted in ``ptr addrspace(3)``."""
+    smem_vars: set[str] = set(shared_globals)
+    for p in fn.params:
+        if p.ty.raw == "ptr addrspace(3)":
+            smem_vars.add(p.name)
+            smem_vars.add(normalize_local_ssa_name(p.name))
+
+    for blk in fn.blocks:
+        for inst in blk.instructions:
+            if (
+                isinstance(inst, CastInst)
+                and (inst.src_ty.raw == "ptr addrspace(3)" or inst.dst_ty.raw == "ptr addrspace(3)")
+            ) or (
+                isinstance(inst, UnknownInst)
+                and inst.dest is not None
+                and "addrspace(3)" in inst.raw
+                and inst.ty.kind == "ptr"
+            ):
+                dest = inst.dest
+                if dest is not None:
+                    smem_vars.add(dest)
+                    smem_vars.add(normalize_local_ssa_name(dest))
+
+    def _has_var(v: str | None) -> bool:
+        if v is None:
+            return False
+        return v in smem_vars or normalize_local_ssa_name(v) in smem_vars
+
+    def _add_var(v: str) -> bool:
+        nv = normalize_local_ssa_name(v)
+        if v in smem_vars and nv in smem_vars:
+            return False
+        smem_vars.add(v)
+        smem_vars.add(nv)
+        return True
+
+    changed = True
+    while changed:
+        changed = False
+        for blk in fn.blocks:
+            for inst in blk.instructions:
+                if (
+                    (
+                        isinstance(inst, GepInst)
+                        and (inst.base.ty.raw == "ptr addrspace(3)" or _has_var(inst.base.var))
+                        and _add_var(inst.dest)
+                    )
+                    or (
+                        isinstance(inst, CastInst)
+                        and inst.dst_ty.kind == "ptr"
+                        and _has_var(inst.val.var)
+                        and _add_var(inst.dest)
+                    )
+                    or (
+                        isinstance(inst, PhiInst)
+                        and inst.ty.kind == "ptr"
+                        and any(_has_var(op.var) for op, _ in inst.incoming)
+                        and _add_var(inst.dest)
+                    )
+                    or (
+                        isinstance(inst, SelectInst)
+                        and inst.ty.kind == "ptr"
+                        and (_has_var(inst.true_val.var) or _has_var(inst.false_val.var))
+                        and _add_var(inst.dest)
+                    )
+                ):
+                    changed = True
+    return smem_vars
+
+
+@dataclass(frozen=True)
+class _SmemAccess:
+    """Symbolic record of a shared-memory (``addrspace(3)``) read or write access."""
+
+    inst: UnknownInst
+    rw: Literal["R", "W"]
+    base: z3.BitVecRef
+    offset: z3.BitVecRef
+    access_bytes: int
+    pc: tuple[z3.BoolRef, ...]
+    tid_sym: z3.BitVecRef | None
+    tid_y_sym: z3.BitVecRef | None
+    tid_z_sym: z3.BitVecRef | None
+    loc: SourceLoc | None
+
+
+def _mma_expected_coords(
+    shape: str,
+    operand: str,
+    lane_bv: z3.BitVecRef,
+    reg_bv: z3.BitVecRef,
+) -> tuple[int, z3.BitVecRef, z3.BitVecRef] | None:
+    """Return ``(max_reg, expected_row, expected_col)`` for NVIDIA PTX ISA MMA fragments."""
+    group_id = z3.LShR(lane_bv, z3.BitVecVal(2, 64))
+    tid_in_group = lane_bv & z3.BitVecVal(3, 64)
+    one = z3.BitVecVal(1, 64)
+    two = z3.BitVecVal(2, 64)
+    eight = z3.BitVecVal(8, 64)
+
+    if shape in ("m16n8k16_bf16", "m16n8k16_f16"):
+        if operand == "A":
+            exp_row = group_id + (z3.LShR(reg_bv, one) & one) * eight
+            exp_col = z3.LShR(reg_bv, two) * eight + tid_in_group * two + (reg_bv & one)
+            return 8, cast(z3.BitVecRef, exp_row), cast(z3.BitVecRef, exp_col)
+        if operand == "B":
+            exp_row = z3.LShR(reg_bv, one) * eight + tid_in_group * two + (reg_bv & one)
+            exp_col = group_id
+            return 4, cast(z3.BitVecRef, exp_row), cast(z3.BitVecRef, exp_col)
+        if operand in ("C", "D"):
+            exp_row = group_id + z3.LShR(reg_bv, one) * eight
+            exp_col = tid_in_group * two + (reg_bv & one)
+            return 4, cast(z3.BitVecRef, exp_row), cast(z3.BitVecRef, exp_col)
+        return None
+    if shape == "m16n8k8_f16":
+        if operand in ("A", "C", "D"):
+            exp_row = group_id + z3.LShR(reg_bv, one) * eight
+            exp_col = tid_in_group * two + (reg_bv & one)
+            return 4, cast(z3.BitVecRef, exp_row), cast(z3.BitVecRef, exp_col)
+        if operand == "B":
+            exp_row = tid_in_group * two + (reg_bv & one)
+            exp_col = group_id
+            return 2, cast(z3.BitVecRef, exp_row), cast(z3.BitVecRef, exp_col)
+        return None
+    return None
 
 
 def _parse_load_store_ptr(raw: str) -> tuple[str, int] | None:
@@ -4549,6 +4795,12 @@ class ModuleVerifier:
         self._fn_reached_slice_markers: set[int] = set()
         self._fn_slice_mem_states: dict[tuple[int, int], Literal["LHS", "RHS", "NONE"]] = {}
         self._fn_failed_z3_call_sites: set[int] = set()
+        self._fn_ptr_array_allocas: set[str] = set()
+        self._fn_has_race_free: bool = False
+        self._fn_smem_ssa_vars: set[str] = set()
+        self._fn_smem_accesses: list[_SmemAccess] = []
+        self._fn_smem_seen_keys: set[tuple[int, tuple[int, ...]]] = set()
+        self._fn_loop_phi_syms: dict[str, dict[int, z3.ExprRef]] = {}
         self._target_source_path: str = module.source_file
         self._target_source_name: str = Path(module.source_file).name if module.source_file else ""
 
@@ -5061,13 +5313,89 @@ class ModuleVerifier:
                 return True
         return self._check_entails(same_alloc_assumps, goal)
 
+    def _observe_smem_access(
+        self,
+        inst: UnknownInst,
+        env: _SymbolicEnv,
+        pc: list[z3.BoolRef],
+    ) -> None:
+        """Record a symbolic shared-memory R/W access for ``prove_race_free()``."""
+        parsed_rw = _parse_smem_rw_raw(inst.raw)
+        if parsed_rw is None:
+            return
+        rw, ptr_op, access_bytes, explicit_as3 = parsed_rw
+        if not explicit_as3:
+            p_var = ptr_op.var
+            if p_var is None or (
+                p_var not in self._fn_smem_ssa_vars
+                and normalize_local_ssa_name(p_var) not in self._fn_smem_ssa_vars
+            ):
+                return
+
+        dedup_key = (id(inst), tuple(c.get_id() for c in pc))
+        if dedup_key in self._fn_smem_seen_keys:
+            return
+        self._fn_smem_seen_keys.add(dedup_key)
+
+        base = _get_ptr_base(ptr_op, env, self.fresh)
+        offset = _get_ptr_offset(ptr_op, env, self.fresh)
+
+        tid_val: Z3Val | None = env.values.get("__gpu_sreg__:llvm.nvvm.read.ptx.sreg.tid.x")
+        if tid_val is None:
+            tid_val = env.values.get("__gpu_sreg__:llvm.amdgcn.workitem.id.x")
+        if tid_val is None and env.divergent_tid_vals:
+            cand = env.divergent_tid_vals[0]
+            if z3.is_const(cand) and cand.decl().kind() == z3.Z3_OP_UNINTERPRETED:
+                tid_val = cand
+            else:
+                consts = _collect_z3_uninterpreted_consts(cand)
+                if len(consts) == 1 and z3.is_bv(consts[0]):
+                    tid_val = cast(z3.BitVecRef, consts[0])
+        tid_sym = (
+            cast(z3.BitVecRef, tid_val) if (tid_val is not None and z3.is_bv(tid_val)) else None
+        )
+
+        tid_y_val: Z3Val | None = env.values.get("__gpu_sreg__:llvm.nvvm.read.ptx.sreg.tid.y")
+        if tid_y_val is None:
+            tid_y_val = env.values.get("__gpu_sreg__:llvm.amdgcn.workitem.id.y")
+        tid_y_sym = (
+            cast(z3.BitVecRef, tid_y_val)
+            if (tid_y_val is not None and z3.is_bv(tid_y_val))
+            else None
+        )
+        tid_z_val: Z3Val | None = env.values.get("__gpu_sreg__:llvm.nvvm.read.ptx.sreg.tid.z")
+        if tid_z_val is None:
+            tid_z_val = env.values.get("__gpu_sreg__:llvm.amdgcn.workitem.id.z")
+        tid_z_sym = (
+            cast(z3.BitVecRef, tid_z_val)
+            if (tid_z_val is not None and z3.is_bv(tid_z_val))
+            else None
+        )
+
+        self._fn_smem_accesses.append(
+            _SmemAccess(
+                inst=inst,
+                rw=rw,
+                base=base,
+                offset=offset,
+                access_bytes=access_bytes,
+                pc=tuple(pc),
+                tid_sym=tid_sym,
+                tid_y_sym=tid_y_sym,
+                tid_z_sym=tid_z_sym,
+                loc=inst.loc,
+            )
+        )
+
     def _observe_mem_inst(
         self,
         inst: UnknownInst,
         env: _SymbolicEnv,
         pc: list[z3.BoolRef],
     ) -> None:
-        """Record proven alignment upgrades and disjoint-slice containment for `load`/`store`."""
+        """Record proven alignment upgrades, slice containment, and smem accesses."""
+        if self._fn_has_race_free:
+            self._observe_smem_access(inst, env, pc)
         if not (
             self.collect_facts
             and self._fn_collect_body
@@ -5081,10 +5409,10 @@ class ModuleVerifier:
         ptr_var, access_bytes, cur_align = parsed
 
         # 1) Alignment upgrades
+        eff_align = cur_align if cur_align is not None else 0
         if (
             self._fn_has_align_contracts
-            and cur_align is not None
-            and cur_align < self._fn_max_contract_align
+            and eff_align < self._fn_max_contract_align
             and self._fn_align_states.get(inst.ir_line) != 0
         ):
             addr = _as_bv(_eval_operand(Operand(var=ptr_var, ty=PTR_TYPE), env, self.fresh), 64)
@@ -5092,8 +5420,8 @@ class ModuleVerifier:
             z0 = z3.BitVecVal(0, 64)
 
             proven_a = 0
-            for cand_a in (64, 32, 16, 8):
-                if cand_a > self._fn_max_contract_align or cand_a <= cur_align:
+            for cand_a in (128, 64, 32, 16, 8):
+                if cand_a > self._fn_max_contract_align or cand_a <= eff_align:
                     continue
                 mask = z3.BitVecVal(cand_a - 1, 64)
                 if self._check_entails(pc, cast(z3.BoolRef, (addr & mask) == z0)):
@@ -5545,6 +5873,554 @@ class ModuleVerifier:
                 unknown_reason="solver_timeout",
                 source_snippet=read_source_line(loc),
             ),
+        )
+        self._record_site_obligation(site_key, ob)
+        return ob
+
+    def _prove_mma_fragment_layout(
+        self,
+        *,
+        fn: VIRFunction,
+        inst: PtrContractInst,
+        cur_env: _SymbolicEnv,
+        cur_pc: list[z3.BoolRef],
+        detail_suffix: str = "",
+    ) -> ObligationResult:
+        """Prove MMA fragment `(lane_id, reg_idx) -> (row, col)` against NVIDIA PTX ISA spec."""
+        fn_disp = _user_fn_display_name(fn.display_name)
+        loc = self._norm_loc(inst.loc)
+        site_key = (fn.name, ("inst", id(inst)))
+        parts = inst.reason.split("__", 1)
+        shape = parts[0] if len(parts) == 2 else inst.reason
+        operand = parts[1] if len(parts) == 2 else ""
+        detail = (
+            f'`mover.prove_mma_fragment_layout["{shape}", "{operand}"](...)` '
+            f"PTX ISA fragment layout check{detail_suffix}"
+        )
+
+        assert inst.ptr_b is not None and inst.len_a is not None and inst.len_b is not None
+        lane_bv = _as_bv(_eval_operand(inst.ptr_a, cur_env, self.fresh), 64)
+        reg_bv = _as_bv(_eval_operand(inst.ptr_b, cur_env, self.fresh), 64)
+        row_bv = _as_bv(_eval_operand(inst.len_a, cur_env, self.fresh), 64)
+        col_bv = _as_bv(_eval_operand(inst.len_b, cur_env, self.fresh), 64)
+
+        spec = _mma_expected_coords(shape, operand, lane_bv, reg_bv)
+        if spec is None:
+            ob = ObligationResult(
+                kind="prove",
+                function=fn_disp,
+                loc=loc,
+                status="FAILED",
+                detail=f"{detail} (unsupported MMA shape/operand)",
+                hint=(
+                    "Supported MMA shapes: `m16n8k16_bf16`, `m16n8k16_f16`, `m16n8k8_f16` "
+                    "with operands `A`, `B`, `C`, or `D`."
+                ),
+            )
+            self._record_site_obligation(site_key, ob)
+            return ob
+
+        max_reg, exp_row, exp_col = spec
+        zero64 = z3.BitVecVal(0, 64)
+        goal = z3.And(
+            lane_bv >= zero64,
+            lane_bv < z3.BitVecVal(32, 64),
+            reg_bv >= zero64,
+            reg_bv < z3.BitVecVal(max_reg, 64),
+            row_bv == exp_row,
+            col_bv == exp_col,
+        )
+
+        solver = z3.SolverFor("QF_BV")
+        solver.set("timeout", self.timeout_ms)
+        solver.add(*cur_pc)
+        solver.add(z3.Not(goal))
+        res = solver.check()
+
+        if res == z3.unsat:
+            ob = ObligationResult(
+                kind="prove",
+                function=fn_disp,
+                loc=loc,
+                status="PROVEN",
+                detail=detail,
+            )
+            self._record_site_obligation(site_key, ob)
+            return ob
+
+        if res == z3.sat:
+            model = solver.model()
+
+            def _eval_s64(expr: z3.BitVecRef) -> int:
+                val = model.eval(expr, model_completion=True)
+                return val.as_signed_long() if isinstance(val, z3.BitVecNumRef) else 0
+
+            lane_v = _eval_s64(lane_bv)
+            reg_v = _eval_s64(reg_bv)
+            got_row = _eval_s64(row_bv)
+            got_col = _eval_s64(col_bv)
+            exp_row_v = _eval_s64(exp_row)
+            exp_col_v = _eval_s64(exp_col)
+            ce = {
+                "lane_id": lane_v,
+                "reg_idx": reg_v,
+                "got_row": got_row,
+                "got_col": got_col,
+                "expected_row": exp_row_v,
+                "expected_col": exp_col_v,
+            }
+            ob = ObligationResult(
+                kind="prove",
+                function=fn_disp,
+                loc=loc,
+                status="FAILED",
+                detail=detail,
+                counterexample=ce,
+                hint=(
+                    f"MMA fragment `{shape}` operand `{operand}` mismatch for "
+                    f"lane_id={lane_v}, reg_idx={reg_v}: got ({got_row}, {got_col}), "
+                    f"expected ({exp_row_v}, {exp_col_v})."
+                ),
+            )
+            self._record_site_obligation(site_key, ob)
+            return ob
+
+        ob = ObligationResult(
+            kind="prove",
+            function=fn_disp,
+            loc=loc,
+            status="UNKNOWN",
+            detail=detail,
+            unknown_reason="solver_timeout",
+        )
+        self._record_site_obligation(site_key, ob)
+        return ob
+
+    def _prove_race_free(
+        self,
+        *,
+        fn: VIRFunction,
+        inst: PtrContractInst,
+        inst_phases: dict[int, int],
+        loops: dict[str, _NaturalLoop],
+        dead_blocks: set[str],
+        fn_obs: list[ObligationResult] | None = None,
+    ) -> ObligationResult:
+        """Prove CTA-wide shared-memory data-race freedom across barrier-delimited phases."""
+        fn_disp = _user_fn_display_name(fn.display_name)
+        loc = self._norm_loc(inst.loc)
+        site_key = (fn.name, ("inst", id(inst)))
+        detail = "`mover.prove_race_free()` shared-memory data-race check"
+
+        # Bug 3: Fail closed if CFG has unparsed reachable terminators, path budget
+        # truncation, or unsupported loops that may hide shared-memory accesses.
+        has_incomplete_paths = (
+            _has_unparsed_reachable_terminator(fn)
+            or self._fn_facts_truncated
+            or any(
+                ob.kind in ("loop_unsupported", "path_budget_exceeded")
+                or ob.unknown_reason in ("loop_unsupported", "path_budget_exceeded", "path_limit")
+                for ob in (fn_obs or ())
+            )
+        )
+        if has_incomplete_paths:
+            ob = ObligationResult(
+                kind="prove",
+                function=fn_disp,
+                loc=loc,
+                status="UNKNOWN",
+                detail=detail,
+                unknown_reason="incomplete_cfg_or_paths",
+                hint=(
+                    "Function has an unparsed reachable terminator, unsupported loop, "
+                    "or exceeded path budget; `prove_race_free()` fails closed."
+                ),
+            )
+            self._record_site_obligation(site_key, ob)
+            return ob
+
+        # Bug 2: Fail closed if any reachable non-dead block contains an unsupported
+        # shared-memory operation (memset/memcpy/memmove on addrspace(3), non-pure
+        # call taking an smem pointer, or inline asm touching shared memory).
+        bmap = fn.block_map()
+        reachable_labels: set[str] = set()
+        if fn.blocks:
+            wl = [fn.blocks[0].label]
+            while wl:
+                lbl = wl.pop()
+                if lbl in reachable_labels or lbl in dead_blocks:
+                    continue
+                reachable_labels.add(lbl)
+                rblk = bmap.get(lbl)
+                if rblk is None:
+                    continue
+                for succ in _cfg_succs(rblk):
+                    if succ not in reachable_labels and succ not in dead_blocks:
+                        wl.append(succ)
+
+        def _is_smem_op(op: Operand) -> bool:
+            if op.ty.raw == "ptr addrspace(3)":
+                return True
+            return op.var is not None and (
+                op.var in self._fn_smem_ssa_vars
+                or normalize_local_ssa_name(op.var) in self._fn_smem_ssa_vars
+            )
+
+        for blk in fn.blocks:
+            if blk.label not in reachable_labels:
+                continue
+            for b_inst in blk.instructions:
+                unsupported_op: str | None = None
+                if isinstance(b_inst, CallInst):
+                    callee = b_inst.callee
+                    has_smem_arg = any(_is_smem_op(a) for a in b_inst.args)
+                    if callee.startswith(("llvm.memset", "llvm.memcpy", "llvm.memmove")):
+                        if ".p3." in callee or callee.endswith(".p3") or has_smem_arg:
+                            unsupported_op = f"call @{callee}"
+                    elif has_smem_arg:
+                        is_safe_call = (
+                            is_cta_barrier_inst(b_inst)
+                            or callee.startswith(
+                                (
+                                    "__mover_",
+                                    "llvm.nvvm.bar.warp.sync",
+                                    "llvm.amdgcn.wave.barrier",
+                                    "llvm.nvvm.read.ptx.sreg.",
+                                    "llvm.amdgcn.workitem.id.",
+                                    "llvm.amdgcn.workgroup.id.",
+                                    "llvm.lifetime.",
+                                    "llvm.dbg.",
+                                    "llvm.assume",
+                                    "llvm.invariant.",
+                                    "llvm.prefetch",
+                                )
+                            )
+                            or callee.startswith(_PURE_LLVM_INTRINSIC_PREFIXES)
+                        )
+                        if not is_safe_call:
+                            unsupported_op = f"call @{callee}"
+                elif isinstance(b_inst, UnknownInst):
+                    raw = b_inst.raw
+                    if (
+                        " asm " in raw
+                        and not is_cta_barrier_inst(b_inst)
+                        and _INLINE_ASM_BARRIER_RE.search(raw) is None
+                    ):
+                        touches_smem = (
+                            ".shared" in raw
+                            or "addrspace(3)" in raw
+                            or any(
+                                tok in self._fn_smem_ssa_vars
+                                or normalize_local_ssa_name(tok) in self._fn_smem_ssa_vars
+                                for tok in re.findall(r"[%@][A-Za-z0-9_.$]+", raw)
+                            )
+                        )
+                        if touches_smem:
+                            unsupported_op = "inline asm touching shared memory"
+                if unsupported_op is not None:
+                    ob = ObligationResult(
+                        kind="prove",
+                        function=fn_disp,
+                        loc=loc,
+                        status="UNKNOWN",
+                        detail=detail,
+                        unknown_reason="unsupported_smem_op",
+                        hint=(
+                            f"Unsupported shared-memory operation ({unsupported_op}) "
+                            "in reachable block; `prove_race_free()` fails closed."
+                        ),
+                    )
+                    self._record_site_obligation(site_key, ob)
+                    return ob
+
+        by_phase: dict[int, list[_SmemAccess]] = {}
+        for acc in self._fn_smem_accesses:
+            pid = inst_phases.get(id(acc.inst))
+            if pid is None:
+                continue
+            by_phase.setdefault(pid, []).append(acc)
+
+        has_any_write = any(acc.rw == "W" for accs in by_phase.values() for acc in accs)
+        if not has_any_write:
+            ob = ObligationResult(
+                kind="prove",
+                function=fn_disp,
+                loc=loc,
+                status="PROVEN",
+                detail=detail,
+            )
+            self._record_site_obligation(site_key, ob)
+            return ob
+
+        # Identify natural loops with a barrier-free cycle from header back to header
+        # (no uniform CTA barrier separating iterations) as well as loops with a
+        # mid-loop barrier and no trailing barrier whose backedge merges post-barrier
+        # tail (iter i) and pre-barrier head (iter i+1) into the same phase.
+        barrierless_phi_syms_map: dict[int, z3.ExprRef] = {}
+        cross_iter_loop_phis: list[tuple[list[z3.ExprRef], dict[int, int]]] = []
+        if loops and self._fn_loop_phi_syms:
+            _, cta_div_blocks = _compute_divergence_sets(
+                fn, warp_level=False, dead_blocks=dead_blocks
+            )
+            for hdr, loop in loops.items():
+                loop_syms = self._fn_loop_phi_syms.get(hdr)
+                if not loop_syms:
+                    continue
+                # Check if there is a barrier-free path from loop.header back to loop.header.
+                visited_blks: set[str] = set()
+                work_blks: list[str] = [hdr]
+                has_barrier_free_cycle = False
+                while work_blks and not has_barrier_free_cycle:
+                    lbl = work_blks.pop()
+                    if lbl in visited_blks or lbl in dead_blocks:
+                        continue
+                    visited_blks.add(lbl)
+                    blk = bmap.get(lbl)
+                    if blk is None:
+                        continue
+                    if lbl not in cta_div_blocks and any(
+                        is_cta_barrier_inst(b_inst) for b_inst in blk.instructions
+                    ):
+                        continue
+                    for succ in _cfg_succs(blk):
+                        if succ in dead_blocks:
+                            continue
+                        if succ == hdr:
+                            has_barrier_free_cycle = True
+                            break
+                        if succ in loop.body and succ not in visited_blks:
+                            work_blks.append(succ)
+                if has_barrier_free_cycle:
+                    barrierless_phi_syms_map.update(loop_syms)
+                else:
+                    # Bug 1: If a loop has a mid-loop barrier and no trailing barrier,
+                    # pairs (a, b) from different intra-iteration segments merged across
+                    # this loop's backedge execute in different iterations (i vs i+1)
+                    # and must freshen this loop's PHI symbols independently.
+                    backedges = {
+                        (u, hdr)
+                        for u in loop.body
+                        if u not in dead_blocks
+                        and (ublk := bmap.get(u)) is not None
+                        and hdr in _cfg_succs(ublk)
+                    }
+                    if backedges:
+                        no_be_map = extract_barrier_phases(
+                            fn, dead_blocks=dead_blocks, skip_edges=backedges
+                        )
+                        no_be_inst_phases: dict[int, int] = {}
+                        for blk in fn.blocks:
+                            if blk.label in dead_blocks:
+                                continue
+                            for i_idx, b_inst in enumerate(blk.instructions):
+                                no_be_pid = no_be_map.get((blk.label, i_idx))
+                                if no_be_pid is not None:
+                                    no_be_inst_phases[id(b_inst)] = no_be_pid
+                        cross_iter_loop_phis.append((list(loop_syms.values()), no_be_inst_phases))
+        barrierless_phi_syms = list(barrierless_phi_syms_map.values())
+
+        # Check all same-phase (W, W) and (R, W) pairs (including a == b for W).
+        for pid, accs in sorted(by_phase.items()):
+            n_acc = len(accs)
+            for i in range(n_acc):
+                a = accs[i]
+                for j in range(i, n_acc):
+                    b = accs[j]
+                    if a.rw != "W" and b.rw != "W":
+                        continue
+                    tid_x_a = a.tid_sym if a.tid_sym is not None else b.tid_sym
+                    tid_x_b = b.tid_sym if b.tid_sym is not None else a.tid_sym
+                    tid_y_a = a.tid_y_sym if a.tid_y_sym is not None else b.tid_y_sym
+                    tid_y_b = b.tid_y_sym if b.tid_y_sym is not None else a.tid_y_sym
+                    tid_z_a = a.tid_z_sym if a.tid_z_sym is not None else b.tid_z_sym
+                    tid_z_b = b.tid_z_sym if b.tid_z_sym is not None else a.tid_z_sym
+
+                    subs1: list[tuple[z3.ExprRef, z3.ExprRef]] = []
+                    subs2: list[tuple[z3.ExprRef, z3.ExprRef]] = []
+                    tid_sym_ids: set[int] = set()
+                    tid_axis_pairs: list[tuple[str, z3.BitVecRef, z3.BitVecRef]] = []
+                    for axis_name, ta, tb in (
+                        ("x", tid_x_a, tid_x_b),
+                        ("y", tid_y_a, tid_y_b),
+                        ("z", tid_z_a, tid_z_b),
+                    ):
+                        if ta is None or tb is None:
+                            continue
+                        t1_ax = z3.BitVec(f"race_tid1_{axis_name}_p{pid}_{i}_{j}", ta.size())
+                        t2_ax = z3.BitVec(f"race_tid2_{axis_name}_p{pid}_{i}_{j}", tb.size())
+                        subs1.append((ta, t1_ax))
+                        subs2.append((tb, t2_ax))
+                        tid_sym_ids.add(ta.get_id())
+                        tid_sym_ids.add(tb.get_id())
+                        cmp1, cmp2 = t1_ax, t2_ax
+                        if cmp1.size() != cmp2.size():
+                            max_bits = max(cmp1.size(), cmp2.size())
+                            if cmp1.size() < max_bits:
+                                cmp1 = z3.ZeroExt(max_bits - cmp1.size(), cmp1)
+                            if cmp2.size() < max_bits:
+                                cmp2 = z3.ZeroExt(max_bits - cmp2.size(), cmp2)
+                        tid_axis_pairs.append((axis_name, cmp1, cmp2))
+
+                    if not tid_axis_pairs:
+                        ob = ObligationResult(
+                            kind="prove",
+                            function=fn_disp,
+                            loc=loc,
+                            status="UNKNOWN",
+                            detail=detail,
+                            unknown_reason="missing_thread_id",
+                            hint=(
+                                "No GPU `thread_idx.x` (or `mover.gpu_launch_bounds(...)`) "
+                                "variable found in scope for `prove_race_free()`."
+                            ),
+                        )
+                        self._record_site_obligation(site_key, ob)
+                        return ob
+
+                    pair_phi_syms_map: dict[int, z3.ExprRef] = {
+                        s.get_id(): s for s in barrierless_phi_syms
+                    }
+                    for loop_phi_list, no_be_inst_phases in cross_iter_loop_phis:
+                        if no_be_inst_phases.get(id(a.inst)) != no_be_inst_phases.get(id(b.inst)):
+                            for s in loop_phi_list:
+                                pair_phi_syms_map[s.get_id()] = s
+                    pair_phi_syms = list(pair_phi_syms_map.values())
+
+                    if pair_phi_syms:
+                        a_const_ids = {
+                            c.get_id()
+                            for expr in (a.base, a.offset, *a.pc)
+                            for c in _collect_z3_uninterpreted_consts(expr)
+                        }
+                        b_const_ids = {
+                            c.get_id()
+                            for expr in (b.base, b.offset, *b.pc)
+                            for c in _collect_z3_uninterpreted_consts(expr)
+                        }
+                        for k_idx, phi_sym in enumerate(pair_phi_syms):
+                            phi_id = phi_sym.get_id()
+                            if phi_id in tid_sym_ids:
+                                continue
+                            if phi_id in a_const_ids:
+                                subs1.append(
+                                    (
+                                        phi_sym,
+                                        z3.Const(
+                                            f"race_phi1_p{pid}_{i}_{j}_{k_idx}",
+                                            phi_sym.sort(),
+                                        ),
+                                    )
+                                )
+                            if phi_id in b_const_ids:
+                                subs2.append(
+                                    (
+                                        phi_sym,
+                                        z3.Const(
+                                            f"race_phi2_p{pid}_{i}_{j}_{k_idx}",
+                                            phi_sym.sort(),
+                                        ),
+                                    )
+                                )
+
+                    base1 = cast(z3.BitVecRef, z3.substitute(a.base, *subs1))
+                    off1 = cast(z3.BitVecRef, z3.substitute(a.offset, *subs1))
+                    pc1 = [cast(z3.BoolRef, z3.substitute(c, *subs1)) for c in a.pc]
+
+                    base2 = cast(z3.BitVecRef, z3.substitute(b.base, *subs2))
+                    off2 = cast(z3.BitVecRef, z3.substitute(b.offset, *subs2))
+                    pc2 = [cast(z3.BoolRef, z3.substitute(c, *subs2)) for c in b.pc]
+
+                    a_sz = z3.BitVecVal(max(1, a.access_bytes), 64)
+                    b_sz = z3.BitVecVal(max(1, b.access_bytes), 64)
+                    end1 = off1 + a_sz
+                    end2 = off2 + b_sz
+
+                    solver = z3.SolverFor("QF_BV")
+                    solver.set("timeout", self.timeout_ms)
+                    solver.add(*pc1)
+                    solver.add(*pc2)
+                    if i == j:
+                        # Strict lexicographic order over active (x, y, z) thread axes.
+                        lex_disj: list[z3.BoolRef] = []
+                        eq_prefix: list[z3.BoolRef] = []
+                        for _, cmp1, cmp2 in reversed(tid_axis_pairs):
+                            clause = (
+                                z3.And(*eq_prefix, z3.ULT(cmp1, cmp2))
+                                if eq_prefix
+                                else z3.ULT(cmp1, cmp2)
+                            )
+                            lex_disj.append(clause)
+                            eq_prefix.append(cmp1 == cmp2)
+                        solver.add(lex_disj[0] if len(lex_disj) == 1 else z3.Or(*lex_disj))
+                    else:
+                        neq_clauses = [cmp1 != cmp2 for _, cmp1, cmp2 in tid_axis_pairs]
+                        solver.add(neq_clauses[0] if len(neq_clauses) == 1 else z3.Or(*neq_clauses))
+                    solver.add(base1 == base2)
+                    # Non-wrapping 64-bit byte-interval overlap:
+                    # [off1, off1 + a_sz) ∩ [off2, off2 + b_sz) != ∅
+                    solver.add(z3.UGT(end1, off1), z3.UGT(end2, off2))
+                    solver.add(z3.ULT(off1, end2), z3.ULT(off2, end1))
+
+                    res = solver.check()
+                    if res == z3.unsat:
+                        continue
+                    if res == z3.sat:
+                        model = solver.model()
+                        _, primary_t1, primary_t2 = tid_axis_pairs[0]
+                        t1_eval = model.eval(primary_t1, model_completion=True)
+                        t2_eval = model.eval(primary_t2, model_completion=True)
+                        off_eval = model.eval(off1, model_completion=True)
+                        v1 = t1_eval.as_long() if isinstance(t1_eval, z3.BitVecNumRef) else 0
+                        v2 = t2_eval.as_long() if isinstance(t2_eval, z3.BitVecNumRef) else 1
+                        off_v = off_eval.as_long() if isinstance(off_eval, z3.BitVecNumRef) else 0
+                        race_kind = "WAW" if (a.rw == "W" and b.rw == "W") else "RAW/WAR"
+                        ce: dict[str, int] = {"tid1": v1, "tid2": v2, "offset": off_v}
+                        for ax_name, ax_t1, ax_t2 in tid_axis_pairs[1:]:
+                            e1 = model.eval(ax_t1, model_completion=True)
+                            e2 = model.eval(ax_t2, model_completion=True)
+                            av1 = e1.as_long() if isinstance(e1, z3.BitVecNumRef) else 0
+                            av2 = e2.as_long() if isinstance(e2, z3.BitVecNumRef) else 0
+                            if av1 != 0 or av2 != 0:
+                                ce[f"tid1_{ax_name}"] = av1
+                                ce[f"tid2_{ax_name}"] = av2
+                        ob = ObligationResult(
+                            kind="prove",
+                            function=fn_disp,
+                            loc=loc,
+                            status="FAILED",
+                            detail=(
+                                f"[ERROR: SHARED_MEM_RACE] {race_kind} shared-memory data race "
+                                f"between threads tid1={v1} and tid2={v2} at byte offset {off_v} "
+                                f"in barrier phase {pid}"
+                            ),
+                            counterexample=ce,
+                            hint=(
+                                f"Threads tid1={v1} and tid2={v2} concurrently access shared "
+                                f"memory byte offset {off_v} without an intervening CTA "
+                                "`barrier()` (if inside a loop, ensure a trailing `barrier()` "
+                                "separates loop reads from the next iteration's writes)."
+                            ),
+                        )
+                        self._record_site_obligation(site_key, ob)
+                        return ob
+
+                    ob = ObligationResult(
+                        kind="prove",
+                        function=fn_disp,
+                        loc=loc,
+                        status="UNKNOWN",
+                        detail=detail,
+                        unknown_reason="solver_timeout",
+                    )
+                    self._record_site_obligation(site_key, ob)
+                    return ob
+
+        ob = ObligationResult(
+            kind="prove",
+            function=fn_disp,
+            loc=loc,
+            status="PROVEN",
+            detail=detail,
         )
         self._record_site_obligation(site_key, ob)
         return ob
@@ -6121,6 +6997,27 @@ class ModuleVerifier:
             for ns in used_ntid_syms[1:]:
                 prod = prod * z3.ZeroExt(32, ns)
             pcs.append(prod <= z3.BitVecVal(1024, 64))
+
+        if "llvm.nvvm.read.ptx.sreg.laneid" in used_callees:
+            # PTX ISA §9.7.13: %laneid = linear_tid mod 32, where
+            # linear_tid = tid.x + ntid.x * (tid.y + ntid.y * tid.z).
+            tx = _get_sreg("llvm.nvvm.read.ptx.sreg.tid.x")
+            nx = _get_sreg("llvm.nvvm.read.ptx.sreg.ntid.x")
+            linear_tid: z3.BitVecRef = tx
+            if (
+                "llvm.nvvm.read.ptx.sreg.tid.y" in used_callees
+                or "llvm.nvvm.read.ptx.sreg.tid.z" in used_callees
+            ):
+                ty = _get_sreg("llvm.nvvm.read.ptx.sreg.tid.y")
+                if "llvm.nvvm.read.ptx.sreg.tid.z" in used_callees:
+                    ny = _get_sreg("llvm.nvvm.read.ptx.sreg.ntid.y")
+                    tz = _get_sreg("llvm.nvvm.read.ptx.sreg.tid.z")
+                    linear_tid = tx + nx * (ty + ny * tz)
+                else:
+                    linear_tid = tx + nx * ty
+            lane_expr = linear_tid & z3.BitVecVal(31, 32)
+            env.values["__gpu_sreg__:llvm.nvvm.read.ptx.sreg.laneid"] = lane_expr
+            env.named_inputs["laneid"] = lane_expr
         return pcs
 
     def _make_initial_env(
@@ -7545,11 +8442,9 @@ class ModuleVerifier:
                 ):
                     seeds.add(blk.label)
                     break
-                if (
-                    want_mem
-                    and isinstance(inst, UnknownInst)
-                    and inst.ir_line > 0
-                    and _parse_load_store_raw(inst.raw) is not None
+                if isinstance(inst, UnknownInst) and (
+                    (want_mem and inst.ir_line > 0 and _parse_load_store_raw(inst.raw) is not None)
+                    or (self._fn_has_race_free and _parse_smem_rw_raw(inst.raw) is not None)
                 ):
                     seeds.add(blk.label)
                     break
@@ -7795,6 +8690,27 @@ class ModuleVerifier:
             for blk in fn.blocks
             for inst in blk.instructions
         )
+        self._fn_ptr_array_allocas = {
+            normalize_local_ssa_name(inst.dest)
+            for blk in fn.blocks
+            for inst in blk.instructions
+            if isinstance(inst, UnknownInst)
+            and inst.dest is not None
+            and _ALLOCA_PTR_ARRAY_RE.search(inst.raw) is not None
+        }
+        self._fn_has_race_free = any(
+            isinstance(inst, PtrContractInst) and inst.kind == "prove_race_free"
+            for blk in fn.blocks
+            for inst in blk.instructions
+        )
+        self._fn_smem_ssa_vars = (
+            _compute_smem_ssa_vars(fn, self.module.shared_globals)
+            if self._fn_has_race_free
+            else set()
+        )
+        self._fn_smem_accesses = []
+        self._fn_smem_seen_keys = set()
+        self._fn_loop_phi_syms = {}
         self._fn_select_nonzero_guard = {}
         if self._fn_has_div_rem:
             icmp_zero: dict[str, tuple[str, str]] = {}
@@ -7857,6 +8773,56 @@ class ModuleVerifier:
                 active_loops=set(),
                 path_counter=path_counter,
             )
+
+        if self._fn_has_race_free:
+            fn_disp_rf = _user_fn_display_name(fn.display_name)
+            fn_obs = self.report.obligations[obs_start:]
+            proven_unreach_rf = {
+                ob.loc
+                for ob in fn_obs
+                if ob.function == fn_disp_rf
+                and "verified_unreachable" in ob.detail
+                and ob.status == "PROVEN"
+            }
+            failed_unreach_rf = {
+                ob.loc
+                for ob in fn_obs
+                if ob.function == fn_disp_rf
+                and "verified_unreachable" in ob.detail
+                and ob.status != "PROVEN"
+            }
+            dead_blocks_rf = {
+                blk.label
+                for blk in fn.blocks
+                if any(
+                    isinstance(b_inst, ContractInst)
+                    and b_inst.kind == "unreachable"
+                    and self._norm_loc(b_inst.loc) in proven_unreach_rf
+                    and self._norm_loc(b_inst.loc) not in failed_unreach_rf
+                    for b_inst in blk.instructions
+                )
+            }
+            phase_map = extract_barrier_phases(fn, dead_blocks=dead_blocks_rf)
+            inst_id_phases: dict[int, int] = {}
+            race_free_insts: list[PtrContractInst] = []
+            for blk in fn.blocks:
+                if blk.label in dead_blocks_rf:
+                    continue
+                for i_idx, b_inst in enumerate(blk.instructions):
+                    pid = phase_map.get((blk.label, i_idx))
+                    if pid is not None:
+                        inst_id_phases[id(b_inst)] = pid
+                    if isinstance(b_inst, PtrContractInst) and b_inst.kind == "prove_race_free":
+                        race_free_insts.append(b_inst)
+            for rf_inst in race_free_insts:
+                self._prove_race_free(
+                    fn=fn,
+                    inst=rf_inst,
+                    inst_phases=inst_id_phases,
+                    loops=loops,
+                    dead_blocks=dead_blocks_rf,
+                    fn_obs=fn_obs,
+                )
 
         if _has_unparsed_reachable_terminator(fn):
             self._fn_facts_truncated = True
@@ -8261,6 +9227,57 @@ class ModuleVerifier:
             for cname, csum in self._summaries.items()
             if csum.ensures_verified and csum.fp_ensures is not None
         }
+        reach_for_nonuser_fp = _compute_reachable_blocks(fn)
+        for blk in fn.blocks:
+            if blk.label not in reach_for_nonuser_fp:
+                continue
+            for inst in blk.instructions:
+                if not isinstance(inst, CallInst):
+                    continue
+                cname = inst.callee
+                if cname in self._summaries or cname in callee_fp_ens:
+                    continue
+                nsum = self._get_nonuser_summary(cname)
+                if nsum is None:
+                    continue
+                if nsum.ensures_verified and nsum.fp_ensures is not None:
+                    callee_fp_ens[cname] = nsum.fp_ensures
+                    continue
+                cfn = nsum.fn
+                if (
+                    cfn.ret_ty.kind in ("float", "ptr", "struct")
+                    and not nsum.has_unreachable
+                    and not nsum.requires_formulas
+                    and not nsum.fp_requires
+                    and not nsum.entry_axiom_formulas
+                    and not _fn_has_any_axiom_or_requires(cfn)
+                    and self._is_tiny_pure_nonuser_helper(cfn)
+                ):
+                    fp_sub = analyze_function_fp(
+                        cfn,
+                        fn_display_name=cfn.display_name,
+                        disjoint_ptr_pairs=set(),
+                        callee_fp_requires={},
+                        callee_written_params=callee_written_params,
+                        norm_loc=self._norm_loc,
+                        infer_return_ensures=True,
+                    )
+                    if (
+                        not fp_sub.axioms
+                        and all(ob.status == "PROVEN" for ob in fp_sub.obligations)
+                        and fp_sub.fp_ensures is not None
+                    ):
+                        nsum.fp_ensures = fp_sub.fp_ensures
+                        nsum.ensures_verified = True
+                        callee_fp_ens[cname] = fp_sub.fp_ensures
+        for cname, nsum in self._nonuser_summaries.items():
+            if (
+                cname not in callee_fp_ens
+                and nsum is not None
+                and nsum.ensures_verified
+                and nsum.fp_ensures is not None
+            ):
+                callee_fp_ens[cname] = nsum.fp_ensures
         fp_res = analyze_function_fp(
             fn,
             fn_display_name=fp_fn_disp,
@@ -8405,6 +9422,54 @@ class ModuleVerifier:
                 return True
         return False
 
+    def _is_tiny_pure_nonuser_helper(
+        self,
+        callee_fn: VIRFunction,
+        _seen: frozenset[str] = frozenset(),
+    ) -> bool:
+        """Fail-closed purity, acyclicity, and size gate for stdlib/MAX helper summaries."""
+        if callee_fn.name in _seen or len(_seen) >= 4:
+            return False
+        if not callee_fn.blocks:
+            return False
+        if len(callee_fn.blocks) > 8:
+            return False
+        if sum(len(b.instructions) for b in callee_fn.blocks) > 64:
+            return False
+        if _find_natural_loops(callee_fn):
+            return False
+        reach = _compute_reachable_blocks(callee_fn)
+        if _has_unparsed_reachable_terminator(callee_fn, reach):
+            return False
+        if summarize_fn_write_params(callee_fn) != set():
+            return False
+        if _fn_has_any_axiom_or_requires(callee_fn):
+            return False
+        next_seen = _seen | {callee_fn.name}
+        for blk in callee_fn.blocks:
+            for inst in blk.instructions:
+                if isinstance(inst, UnknownInst):
+                    raw_s = inst.raw.strip()
+                    if any(
+                        tok in raw_s
+                        for tok in (
+                            "store ",
+                            "atomicrmw",
+                            "cmpxchg",
+                            "invoke ",
+                            "callbr ",
+                            "asm ",
+                        )
+                    ):
+                        return False
+                elif isinstance(inst, CallInst):
+                    if inst.callee.startswith(_PURE_LLVM_INTRINSIC_PREFIXES):
+                        continue
+                    sub_fn = self.module.functions.get(inst.callee)
+                    if sub_fn is None or not self._is_tiny_pure_nonuser_helper(sub_fn, next_seen):
+                        return False
+        return True
+
     def _get_nonuser_summary(self, callee_name: str) -> _FunctionSummary | None:
         if callee_name in self._nonuser_summaries:
             return self._nonuser_summaries[callee_name]
@@ -8414,14 +9479,16 @@ class ModuleVerifier:
         if (
             callee_fn is None
             or not callee_fn.blocks
-            or callee_fn.name.startswith(("std::", "KGEN_", "llvm.", "__mover_"))
-            or (
-                callee_fn.loc is not None
-                and (
-                    callee_fn.loc.file.startswith("Mojo/stdlib/")
-                    or "/stdlib/" in callee_fn.loc.file
-                )
-            )
+            or callee_fn.name.startswith(("llvm.", "__mover_"))
+        ):
+            self._nonuser_summaries[callee_name] = None
+            return None
+        is_stdlib_helper = callee_fn.name.startswith(("std::", "KGEN_")) or (
+            callee_fn.loc is not None
+            and (callee_fn.loc.file.startswith("Mojo/stdlib/") or "/stdlib/" in callee_fn.loc.file)
+        )
+        if is_stdlib_helper and (
+            len(self._building_nonuser) >= 4 or not self._is_tiny_pure_nonuser_helper(callee_fn)
         ):
             self._nonuser_summaries[callee_name] = None
             return None
@@ -8430,6 +9497,14 @@ class ModuleVerifier:
             nsum = self._build_summary(callee_fn)
         finally:
             self._building_nonuser.discard(callee_name)
+        if is_stdlib_helper and (
+            nsum.has_unreachable
+            or nsum.requires_formulas
+            or nsum.fp_requires
+            or nsum.entry_axiom_formulas
+        ):
+            self._nonuser_summaries[callee_name] = None
+            return None
         self._nonuser_summaries[callee_name] = nsum
         return nsum
 
@@ -8455,7 +9530,13 @@ class ModuleVerifier:
                     subs,
                     env,
                     tag=tag,
-                    trust_pure_struct_dataflow=not nsum.has_unreachable,
+                    trust_pure_struct_dataflow=(
+                        not nsum.has_unreachable
+                        and not nsum.entry_axiom_formulas
+                        and not nsum.requires_formulas
+                        and not nsum.fp_requires
+                        and not _fn_has_any_axiom_or_requires(nsum.fn)
+                    ),
                     pc=pc,
                 )
                 return
@@ -9128,6 +10209,45 @@ class ModuleVerifier:
                 env.ptr_bases[inst.dest] = acc_pb
                 env.ptr_offsets[inst.dest] = acc_po
                 ret_sym = acc_rv
+        elif (
+            post is None
+            and trust_pure_struct_dataflow
+            and inst.dest is not None
+            and inst.ret_ty.kind == "int"
+            and summary.return_summaries
+            and scalar_call_subs is not None
+        ):
+            int_entries: list[tuple[z3.BoolRef, Z3Val]] = []
+            int_ok = True
+            for path_f, ret_v, _ in summary.return_summaries:
+                if ret_v is None:
+                    int_ok = False
+                    break
+                if tainted_src_ids and self._exprs_mention_any_id([path_f, ret_v], tainted_src_ids):
+                    int_ok = False
+                    break
+                sub_pf = (
+                    cast(z3.BoolRef, z3.substitute(path_f, *scalar_call_subs))
+                    if scalar_call_subs
+                    else path_f
+                )
+                sub_rv_raw = (
+                    cast(Z3Val, z3.substitute(ret_v, *scalar_call_subs))
+                    if scalar_call_subs
+                    else ret_v
+                )
+                sub_rv_norm: Z3Val = (
+                    _as_bool(sub_rv_raw)
+                    if inst.ret_ty.bits == 1
+                    else _as_bv(sub_rv_raw, inst.ret_ty.bits)
+                )
+                int_entries.append((sub_pf, sub_rv_norm))
+            if int_ok and int_entries:
+                _, acc_rv_int = int_entries[-1]
+                for pf_i, rv_i in reversed(int_entries[:-1]):
+                    acc_rv_int = cast(Z3Val, z3.If(pf_i, rv_i, acc_rv_int))
+                env.values[inst.dest] = acc_rv_int
+                ret_sym = acc_rv_int
         return ret_sym, post
 
     def _call_violates_transitive_noundef(
@@ -9529,9 +10649,32 @@ class ModuleVerifier:
                     return True, True, False
                 if not inst.callee.startswith("llvm."):
                     has_runtime_call = True
+            elif isinstance(inst, GepInst):
+                if (
+                    self._fn_ptr_array_allocas
+                    and inst.base.var is not None
+                    and normalize_local_ssa_name(inst.base.var) in self._fn_ptr_array_allocas
+                    and inst.index.const_int is not None
+                    and inst.elem_bytes * inst.index.const_int >= 0
+                    and (inst.elem_bytes * inst.index.const_int) % 8 == 0
+                ):
+                    return True, False, False
             elif isinstance(inst, UnknownInst):
                 if inst.dest is not None and _GEP_PTR_ARRAY_SLOT_RE.search(inst.raw) is not None:
                     return True, False, False
+                if self._fn_has_race_free:
+                    parsed_smem = _parse_smem_rw_raw(inst.raw)
+                    if parsed_smem is not None:
+                        _, smem_ptr_op, _, smem_explicit_as3 = parsed_smem
+                        smem_p_var = smem_ptr_op.var
+                        if smem_explicit_as3 or (
+                            smem_p_var is not None
+                            and (
+                                smem_p_var in self._fn_smem_ssa_vars
+                                or normalize_local_ssa_name(smem_p_var) in self._fn_smem_ssa_vars
+                            )
+                        ):
+                            return True, False, False
                 raw_rhs = inst.raw.split("=", 1)[-1] if "=" in inst.raw else inst.raw
                 if _RAW_CALL_RE.search(raw_rhs) and "@llvm." not in raw_rhs:
                     has_runtime_call = True
@@ -9786,6 +10929,17 @@ class ModuleVerifier:
                         cur_pc=cur_pc,
                     )
                     continue
+                if inst.kind == "prove_mma_fragment_layout":
+                    if _ensure_pc_sat():
+                        self._prove_mma_fragment_layout(
+                            fn=fn,
+                            inst=inst,
+                            cur_env=cur_env,
+                            cur_pc=cur_pc,
+                        )
+                    continue
+                if inst.kind == "prove_race_free":
+                    continue
                 role = _ptr_contract_role(inst.kind)
                 cond_b = _ptr_contract_formula(inst, cur_env, self.fresh)
                 ptr_prove_ok = True
@@ -9852,8 +11006,13 @@ class ModuleVerifier:
             else:
                 if (
                     isinstance(inst, UnknownInst)
-                    and (self._fn_has_align_contracts or bool(self._fn_slice_meta))
-                    and inst.ir_line > 0
+                    and (
+                        (
+                            (self._fn_has_align_contracts or bool(self._fn_slice_meta))
+                            and inst.ir_line > 0
+                        )
+                        or self._fn_has_race_free
+                    )
                     and _ensure_pc_sat()
                 ):
                     self._observe_mem_inst(inst, cur_env, cur_pc)
@@ -10464,6 +11623,12 @@ class ModuleVerifier:
                 base_env.values[phi.dest] = e_val
             phi_havoc_syms[phi.dest] = h_sym
             entry_phi_vals[phi.dest] = base_env.values.get(phi.dest, e_val)
+            if (
+                self._fn_has_race_free
+                and z3.is_const(h_sym)
+                and h_sym.decl().kind() == z3.Z3_OP_UNINTERPRETED
+            ):
+                self._fn_loop_phi_syms.setdefault(loop.header, {})[h_sym.get_id()] = h_sym
 
         def _make_havoc_env_for_phis() -> _SymbolicEnv:
             h_env = entry_env.copy()
@@ -10481,14 +11646,21 @@ class ModuleVerifier:
                         if lp not in allowed_lps:
                             continue
                         l_tag = f"loop_{phi.dest.lstrip('%')}_f{'_'.join(str(x) for x in lp)}"
-                        h_env.struct_fields[(phi.dest, lp)] = self.fresh.for_type(lty, tag=l_tag)
+                        lf_sym = self.fresh.for_type(lty, tag=l_tag)
+                        h_env.struct_fields[(phi.dest, lp)] = lf_sym
+                        if self._fn_has_race_free and z3.is_const(lf_sym):
+                            self._fn_loop_phi_syms.setdefault(loop.header, {})[lf_sym.get_id()] = (
+                                lf_sym
+                            )
                         if lty.kind == "ptr":
-                            h_env.struct_ptr_bases[(phi.dest, lp)] = self.fresh.bv(
-                                64, tag=f"lsbase_{phi.dest.lstrip('%')}"
-                            )
-                            h_env.struct_ptr_offsets[(phi.dest, lp)] = self.fresh.bv(
-                                64, tag=f"lsoff_{phi.dest.lstrip('%')}"
-                            )
+                            lb_sym = self.fresh.bv(64, tag=f"lsbase_{phi.dest.lstrip('%')}")
+                            lo_sym = self.fresh.bv(64, tag=f"lsoff_{phi.dest.lstrip('%')}")
+                            h_env.struct_ptr_bases[(phi.dest, lp)] = lb_sym
+                            h_env.struct_ptr_offsets[(phi.dest, lp)] = lo_sym
+                            if self._fn_has_race_free:
+                                hdr_syms = self._fn_loop_phi_syms.setdefault(loop.header, {})
+                                hdr_syms[lb_sym.get_id()] = lb_sym
+                                hdr_syms[lo_sym.get_id()] = lo_sym
                     h_env.values[phi.dest] = phi_havoc_syms[phi.dest]
                 elif phi.dest in havoc_undef_scalar_phis:
                     h_env.values.pop(phi.dest, None)
@@ -10640,6 +11812,20 @@ class ModuleVerifier:
                                 cur_pc=apc,
                                 detail_suffix=" inside loop",
                             )
+                    return
+                if inst.kind == "prove_mma_fragment_layout":
+                    if check_obligations:
+                        apc = _active_pc()
+                        if self._is_sat(apc):
+                            self._prove_mma_fragment_layout(
+                                fn=fn,
+                                inst=inst,
+                                cur_env=target_env,
+                                cur_pc=apc,
+                                detail_suffix=" inside loop",
+                            )
+                    return
+                if inst.kind == "prove_race_free":
                     return
                 role = _ptr_contract_role(inst.kind)
                 cond_b = _ptr_contract_formula(inst, target_env, self.fresh)
@@ -11876,10 +13062,15 @@ class ModuleVerifier:
                         verified_hdr_step_facts.append(hpost_clause)
 
         # 3d) Observe facts in `header_non_phis` under pre-guard `hdr_pc` (no body facts!).
-        if self._fn_collect_body and len(header_region_order) == 1:
+        if (self._fn_collect_body or self._fn_has_race_free) and len(header_region_order) == 1:
             hdr_pc = [*entry_pc, *verified_auto_invs]
             if (
-                (self._fn_has_align_contracts or bool(self._fn_slice_meta) or self._fn_has_div_rem)
+                (
+                    self._fn_has_align_contracts
+                    or bool(self._fn_slice_meta)
+                    or self._fn_has_div_rem
+                    or self._fn_has_race_free
+                )
                 and header_non_phis
                 and self._is_sat(hdr_pc)
             ):
@@ -12158,6 +13349,17 @@ class ModuleVerifier:
                             cur_pc=pr_assumps,
                             detail_suffix=" inside loop",
                         )
+                    elif (
+                        isinstance(pr_inst, PtrContractInst)
+                        and pr_inst.kind == "prove_mma_fragment_layout"
+                    ):
+                        ob = self._prove_mma_fragment_layout(
+                            fn=fn,
+                            inst=pr_inst,
+                            cur_env=bpath.end_env,
+                            cur_pc=pr_assumps,
+                            detail_suffix=" inside loop",
+                        )
                     else:
                         if isinstance(pr_inst, PtrContractInst):
                             pr_detail = f"`{_ptr_contract_label(pr_inst)}` inside loop"
@@ -12243,6 +13445,15 @@ class ModuleVerifier:
                     else:
                         self._fn_failed_z3_call_sites.add(id(call_inst))
 
+            if self._fn_collect_body or self._fn_has_race_free:
+                for mem_inst, mem_env, mem_pc, mem_extra in bpath.mem_ops:
+                    mem_assumps = [*mem_pc, *loop_body_invs, *_filt_ex(mem_extra)]
+                    mq_key = (id(mem_inst), _pc_sig(mem_assumps))
+                    if mq_key in seen_obs_mem:
+                        continue
+                    seen_obs_mem.add(mq_key)
+                    if self._is_sat(mem_assumps):
+                        self._observe_mem_inst(mem_inst, mem_env, mem_assumps)
             if self._fn_collect_body:
                 for sm_gate, sm_line, sm_pc, sm_extra in bpath.slice_markers:
                     if sm_gate is not None and sm_gate not in proven_gates:
@@ -12260,14 +13471,6 @@ class ModuleVerifier:
                     seen_obs_branches.add(bq_key)
                     if self._is_sat(br_assumps):
                         self._observe_branch(br_term, br_cond, br_assumps, loops, br_lbl)
-                for mem_inst, mem_env, mem_pc, mem_extra in bpath.mem_ops:
-                    mem_assumps = [*mem_pc, *loop_body_invs, *_filt_ex(mem_extra)]
-                    mq_key = (id(mem_inst), _pc_sig(mem_assumps))
-                    if mq_key in seen_obs_mem:
-                        continue
-                    seen_obs_mem.add(mq_key)
-                    if self._is_sat(mem_assumps):
-                        self._observe_mem_inst(mem_inst, mem_env, mem_assumps)
                 for div_inst, div_env, div_pc, div_extra in bpath.div_ops:
                     div_assumps = [*div_pc, *loop_body_invs, *_filt_ex(div_extra)]
                     dq_key = (id(div_inst), _pc_sig(div_assumps))
@@ -12552,10 +13755,15 @@ class ModuleVerifier:
                     and inst.op in ("sdiv", "srem")
                     and inst.ir_line > 0
                 ) or (
-                    want_mem
-                    and isinstance(inst, UnknownInst)
-                    and inst.ir_line > 0
-                    and _parse_load_store_raw(inst.raw) is not None
+                    isinstance(inst, UnknownInst)
+                    and (
+                        (
+                            want_mem
+                            and inst.ir_line > 0
+                            and _parse_load_store_raw(inst.raw) is not None
+                        )
+                        or (self._fn_has_race_free and _parse_smem_rw_raw(inst.raw) is not None)
+                    )
                 ):
                     seeds.add(lbl)
             if self._fn_has_any_contracts and isinstance(blk.terminator, CondBrTerm):
@@ -12959,6 +14167,14 @@ class ModuleVerifier:
                     seq_idx = len(cur_proves) + len(cur_ens) + len(cur_calls)
                     cur_proves.append((inst, addr_bv, list(cur_pc), list(cur_extra), seq_idx))
                     continue
+                if inst.kind == "prove_mma_fragment_layout":
+                    seq_idx = len(cur_proves) + len(cur_ens) + len(cur_calls)
+                    cur_proves.append(
+                        (inst, z3.BoolVal(True), list(cur_pc), list(cur_extra), seq_idx)
+                    )
+                    continue
+                if inst.kind == "prove_race_free":
+                    continue
                 role = _ptr_contract_role(inst.kind)
                 cond_b = _ptr_contract_formula(inst, cur_env, self.fresh)
                 sm_gate: int | None = None
@@ -13051,12 +14267,14 @@ class ModuleVerifier:
                     if csum.ensures_verified and assume_body_contracts and post is not None:
                         cur_extra.append((id(inst), post))
             else:
-                if (
-                    self._fn_collect_body
-                    and want_mem
-                    and isinstance(inst, UnknownInst)
-                    and inst.ir_line > 0
-                    and _parse_load_store_raw(inst.raw) is not None
+                if isinstance(inst, UnknownInst) and (
+                    (
+                        self._fn_collect_body
+                        and want_mem
+                        and inst.ir_line > 0
+                        and _parse_load_store_raw(inst.raw) is not None
+                    )
+                    or (self._fn_has_race_free and _parse_smem_rw_raw(inst.raw) is not None)
                 ):
                     cur_mem_ops.append((inst, cur_env.copy(), list(cur_pc), list(cur_extra)))
                 elif (

@@ -12,7 +12,12 @@ Allows GPU kernels (NVPTX, AMDGPU, Metal, or CPU-simulated SPMD tests) to:
 from std.ffi import external_call
 from std.sys.defines import get_defined_string
 
-from .contracts import axiom
+from .contracts import (
+    axiom,
+    prove_mma_fragment_layout,
+    prove_race_free,
+    prove_tma_swizzle_box,
+)
 
 comptime _MOVER_MODE = get_defined_string["MOVER_MODE", "off"]()
 
