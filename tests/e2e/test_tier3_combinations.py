@@ -1,10 +1,12 @@
-"""Tier 3 Opaque-Box E2E Tests: Pairwise & 3-Way Cross-Feature Combinations (`18` tests).
+"""Tier 3 Opaque-Box E2E Tests: Pairwise & 3-Way Cross-Feature Combinations (`23` tests).
 
-Tests realistic multi-feature interactions (`F1`-`F16`) across symlinked toolchains,
+Tests realistic multi-feature interactions (`F1`-`F28`) across symlinked toolchains,
 `--comments` desugaring, `ptrtoint` + strided/nested loops, hybrid SMT, explainable
 counterexamples, per-instruction div/rem & aliasing lowering, native `.so`/`exe`
 emission, 3-way `mover diff --lower`, `--mcpu`, `--loop-unroll`, sound float fast-math,
-`mover suggest`, and upstream MAX CPU/GPU kernels.
+`mover suggest`, upstream MAX CPU/GPU kernels, Host->GPU zero-axiom launch + uniform
+barriers + bank-conflict-free smem, multi-versioning + `verified_inbounds_*`,
+interprocedural summaries + incremental Z3 cache, and `mover audit` + `candidate_preconditions`.
 Zero modules from `mover` or `src/mover/*` are imported.
 """
 
@@ -23,6 +25,8 @@ from e2e.conftest import (
     CachedArtifactFn,
     CachedMoverFn,
     RunMoverFn,
+    assert_audit_json_schema,
+    assert_candidate_preconditions_schema,
     assert_exit1_verification_or_policy,
     assert_zero_axiom_max_swiglu_report,
     extract_asm_fn,
@@ -778,3 +782,339 @@ def test_t3_c18_gpu_diff_lower_unroll_on_flash_attention_sm80(
     assert data.get("codegen_diff"), data
     stats = get_lower_stats(data)
     assert stats.get("loop_unroll_hints_added", 0) >= 1, stats
+
+
+def test_t3_c19_host_gpu_zero_axiom_with_uniform_barrier_and_bank_conflict_free(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T3-C19 (`F19 x F20 x F22`): Zero-axiom Host->GPU `DeviceContext` launch of a
+    shared-memory kernel combining uniform `barrier()` and `prove_bank_conflict_free`
+    verifies under `--forbid-axioms --deny-warnings` and lowers cleanly to `sm_80` PTX.
+    """
+    src = tmp_path / "c19_host_gpu_smem.mojo"
+    src.write_text(
+        "from std.memory import AddressSpace, Pointer, stack_allocation\n"
+        "from max.gpu import barrier, block_dim, block_idx, grid_dim, thread_idx\n"
+        "from max.gpu.host import DeviceContext\n"
+        "from mover import (\n"
+        "    prove_bank_conflict_free,\n"
+        "    requires,\n"
+        "    requires_aligned,\n"
+        "    requires_disjoint,\n"
+        "    verified_inbounds_load,\n"
+        "    verified_inbounds_store,\n"
+        ")\n\n"
+        "def c19_smem_kernel(\n"
+        "    out_ptr: Pointer[Float32, MutAnyOrigin],\n"
+        "    in_ptr: Pointer[Float32, MutAnyOrigin],\n"
+        "):\n"
+        "    requires_aligned[16](out_ptr)\n"
+        "    requires_aligned[16](in_ptr)\n"
+        "    requires_disjoint(out_ptr, in_ptr)\n"
+        "    var tid = Int(thread_idx.x)\n"
+        "    var bdim = Int(block_dim.x)\n"
+        "    var gdim = Int(grid_dim.x)\n"
+        "    requires(bdim == 32 and gdim == 1)\n"
+        "    var smem = stack_allocation[\n"
+        "        64, Float32, alignment=16, address_space=AddressSpace.shared\n"
+        "    ]()\n"
+        "    prove_bank_conflict_free(smem.unsafe_offset(tid))\n"
+        "    verified_inbounds_store(smem, 64, tid, in_ptr[tid])\n"
+        "    barrier()\n"
+        "    out_ptr[tid] = verified_inbounds_load(smem, 64, 31 - tid)\n\n"
+        "def main() raises:\n"
+        "    with DeviceContext() as ctx:\n"
+        "        var d_out = ctx.enqueue_create_buffer[DType.float32](32)\n"
+        "        var d_in = ctx.enqueue_create_buffer[DType.float32](32)\n"
+        "        ctx.enqueue_function[c19_smem_kernel](\n"
+        "            d_out.unsafe_ptr(),\n"
+        "            d_in.unsafe_ptr(),\n"
+        "            grid_dim=1,\n"
+        "            block_dim=32,\n"
+        "        )\n"
+        "        ctx.synchronize()\n",
+        encoding="utf-8",
+    )
+
+    v_res = run_mover(
+        "verify",
+        src,
+        "--target-accelerator",
+        "sm_80",
+        "--forbid-axioms",
+        "--deny-warnings",
+        "--json",
+    )
+    assert v_res.returncode == 0, f"{v_res.stdout}\n{v_res.stderr}"
+    v_data = v_res.json()
+    assert v_data.get("ok") is True
+    assert v_data["axioms"] == [], v_data
+    assert v_data["entrypoint_preconditions"] == [], v_data
+    assert v_data["warnings"] == [], v_data
+
+    ptx_base = tmp_path / "c19_out.ptx"
+    l_res = run_mover(
+        "lower",
+        src,
+        "--target-accelerator",
+        "sm_80",
+        "--forbid-axioms",
+        "--deny-warnings",
+        "--emit",
+        "asm",
+        "-o",
+        ptx_base,
+        "--json",
+    )
+    assert l_res.returncode == 0, f"{l_res.stdout}\n{l_res.stderr}"
+    ptx_text = find_ptx_artifact(ptx_base).read_text(encoding="utf-8")
+    assert ".entry" in ptx_text
+    assert "__mover_" not in ptx_text
+
+
+def test_t3_c20_multiversion_inbounds_lower_and_exe_parity(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T3-C20 (`F23 x F24 x F8`): Multi-versioned kernel combining runtime alignment guard,
+    `verified_inbounds_load`/`store`, and `mover lower --emit exe` achieves bit-exact
+    parity against stock `mojo build -O3`.
+    """
+    src = tmp_path / "c20_mv_inbounds.mojo"
+    src.write_text(
+        "from std.memory import Pointer, stack_allocation\n"
+        "from mover import (\n"
+        "    verified_div_pow2,\n"
+        "    verified_inbounds_load,\n"
+        "    verified_inbounds_store,\n"
+        "    verified_load,\n"
+        "    verified_store,\n"
+        ")\n\n"
+        "@no_inline\n"
+        "def c20_mv_copy(\n"
+        "    dst: Pointer[Float32, MutAnyOrigin],\n"
+        "    src: Pointer[Float32, MutAnyOrigin],\n"
+        "    n: Int,\n"
+        "):\n"
+        "    if n <= 0 or n > 1024:\n"
+        "        return\n"
+        "    if Int(dst) % 16 == 0 and Int(src) % 16 == 0 and n % 4 == 0:\n"
+        "        var vecs = verified_div_pow2[4](n)\n"
+        "        for v in range(vecs):\n"
+        "            var off = v * 4\n"
+        "            var x = verified_load[4, 16](src, off)\n"
+        "            verified_store[4, 16](dst, off, x + Float32(1.0))\n"
+        "    else:\n"
+        "        for i in range(n):\n"
+        "            var x = verified_inbounds_load(src, n, i)\n"
+        "            verified_inbounds_store(dst, n, i, x + Float32(1.0))\n\n"
+        "def main():\n"
+        "    var a = stack_allocation[16, Float32, alignment=16]()\n"
+        "    var b = stack_allocation[16, Float32, alignment=16]()\n"
+        "    for i in range(16):\n"
+        "        a[i] = Float32(i)\n"
+        "        b[i] = Float32(0.0)\n"
+        "    c20_mv_copy(b, a, 12)\n"
+        "    var s1 = Int(b[0] + b[11])\n"
+        "    c20_mv_copy(b.unsafe_offset(1), a.unsafe_offset(1), 7)\n"
+        "    var s2 = Int(b[1] + b[7])\n"
+        '    print("C20_OK", s1, s2)\n',
+        encoding="utf-8",
+    )
+
+    lower_exe = tmp_path / "c20_lower_exe"
+    l_res = run_mover(
+        "lower",
+        src,
+        "--forbid-axioms",
+        "--deny-warnings",
+        "--emit",
+        "exe",
+        "-o",
+        lower_exe,
+        "--json",
+    )
+    assert l_res.returncode == 0, f"{l_res.stdout}\n{l_res.stderr}"
+    assert l_res.json().get("ok") is True
+
+    stock_exe = tmp_path / "c20_stock_exe"
+    b_stk = run_mojo_build("-O3", "-I", str(REPO_ROOT / "mojo"), src, "-o", stock_exe)
+    assert b_stk.returncode == 0, b_stk.stderr
+
+    out_low = run_native_binary(lower_exe)
+    out_stk = run_native_binary(stock_exe)
+    assert out_low.returncode == 0, out_low.stderr
+    assert out_stk.returncode == 0, out_stk.stderr
+    assert out_low.stdout.strip() == "C20_OK 13 10"
+    assert out_low.stdout == out_stk.stdout
+
+
+def test_t3_c21_verified_intrinsics_failure_candidate_precondition_repair_and_cache(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T3-C21 (`F24 x F26 x F27`): Unguarded `verified_inbounds_load` emits non-axiom
+    `candidate_preconditions`; after repair, Z3 cache hits across a 3-line comment shift
+    with exact `+3` line remapping.
+    """
+    cdir = tmp_path / "c21_cache"
+    src = tmp_path / "c21_inbounds.mojo"
+    buggy = (
+        '"""c21 verified_inbounds_load fixture."""\n\n'
+        "from mover import requires, verified_inbounds_load\n\n"
+        "@no_inline\n"
+        "def c21_get(s: Span[Float32, MutAnyOrigin], idx: Int) -> Float32:\n"
+        "    return verified_inbounds_load(s, idx)\n\n"
+        "def main():\n"
+        "    var xs = List[Float32](length=8, fill=Float32(1.0))\n"
+        "    var sp = Span[Float32, MutAnyOrigin](unsafe_ptr=xs.unsafe_ptr(), length=8)\n"
+        "    _ = c21_get(sp, 2)\n"
+    )
+    src.write_text(buggy, encoding="utf-8")
+
+    r_fail = run_mover("verify", src, "--cache-dir", cdir, "--json")
+    assert_exit1_verification_or_policy(r_fail)
+    failed = [ob for ob in r_fail.obligations_for("c21_get") if ob.get("status") == "FAILED"]
+    assert failed, r_fail.json()
+    assert_candidate_preconditions_schema(failed[0], require_nonempty=True)
+
+    fixed = buggy.replace(
+        "    return verified_inbounds_load(s, idx)\n",
+        "    requires(idx >= 0 and idx < len(s))\n    return verified_inbounds_load(s, idx)\n",
+    )
+    src.write_text(fixed, encoding="utf-8")
+
+    r_ok1 = run_mover("verify", src, "--cache-dir", cdir, "--json")
+    assert r_ok1.returncode == 0, f"{r_ok1.stdout}\n{r_ok1.stderr}"
+    d_ok1 = r_ok1.json()
+    assert d_ok1["cache"]["misses"] >= 1, d_ok1
+    lines1 = [ob["loc"]["line"] for ob in d_ok1["obligations"]]
+
+    src.write_text("# shift 1\n# shift 2\n# shift 3\n" + fixed, encoding="utf-8")
+    r_ok2 = run_mover("verify", src, "--cache-dir", cdir, "--json")
+    assert r_ok2.returncode == 0, f"{r_ok2.stdout}\n{r_ok2.stderr}"
+    d_ok2 = r_ok2.json()
+    assert d_ok2["cache"]["hits"] >= 1, d_ok2
+    assert d_ok2["cache"]["misses"] == 0, d_ok2
+    lines2 = [ob["loc"]["line"] for ob in d_ok2["obligations"]]
+    assert lines2 == [ln + 3 for ln in lines1], (lines1, lines2)
+
+
+def test_t3_c22_interproc_float_summary_lower_nnan_preserved_on_cache_hit(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T3-C22 (`F25 x F13 x F26`): `mover lower --emit llvm` on interprocedural float
+    summaries emits `nnan` on cold miss AND replays identical `fp_fast_math_added >= 1`
+    on warm Z3 cache hit.
+    """
+    src = FIXTURES_DIR / "t1_f25_interproc_mojo.mojo"
+    cdir = tmp_path / "c22_cache"
+    out1 = tmp_path / "c22_cold.ll"
+    out2 = tmp_path / "c22_warm.ll"
+
+    r1 = run_mover(
+        "lower", src, "-O", "0", "--emit", "llvm", "-o", out1, "--cache-dir", cdir, "--json"
+    )
+    assert r1.returncode == 0, f"{r1.stdout}\n{r1.stderr}"
+    d1 = r1.json()
+    assert d1["cache"]["misses"] >= 1, d1
+    assert get_lower_stats(d1).get("fp_fast_math_added", 0) >= 1, d1
+
+    r2 = run_mover(
+        "lower", src, "-O", "0", "--emit", "llvm", "-o", out2, "--cache-dir", cdir, "--json"
+    )
+    assert r2.returncode == 0, f"{r2.stdout}\n{r2.stderr}"
+    d2 = r2.json()
+    assert d2["cache"]["hits"] >= 1, d2
+    assert d2["cache"]["misses"] == 0, d2
+    assert get_lower_stats(d2).get("fp_fast_math_added", 0) >= 1, d2
+    _, ir2 = extract_llvm_fn(out2.read_text(encoding="utf-8"), "fn_caller_uses_summaries")
+    assert "nnan" in ir2, ir2
+
+
+def test_t3_c23_audit_mixed_comments_and_candidate_preconditions_policy(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T3-C23 (`F25 x F27 x F28`): `mover audit` over a mixed pure-Mojo + `--comments`
+    interprocedural repo passes `--forbid-axioms --deny-warnings`, while a failing sibling
+    exposes `candidate_preconditions` via `mover verify --comments --json`.
+    """
+    repo = tmp_path / "c23_repo"
+    repo.mkdir()
+    cdir = tmp_path / "c23_cache"
+
+    (repo / "pure_interproc.mojo").write_text(
+        "from mover import ensures_nonneg, prove_nonneg, requires_isfinite\n\n"
+        "@no_inline\n"
+        "def m_nonneg(x: Float32) -> Float32:\n"
+        "    requires_isfinite(x)\n"
+        "    var y = abs(x)\n"
+        "    ensures_nonneg(y)\n"
+        "    return y\n\n"
+        "@no_inline\n"
+        "def m_caller(x: Float32) -> Float32:\n"
+        "    requires_isfinite(x)\n"
+        "    var y = m_nonneg(x)\n"
+        "    prove_nonneg(y)\n"
+        "    return y\n\n"
+        "def main():\n"
+        "    _ = m_caller(Float32(2.0))\n",
+        encoding="utf-8",
+    )
+    (repo / "comments_interproc.mojo").write_text(
+        "# @requires_isfinite(x)\n"
+        "# @ensures_nonneg(result)\n"
+        "@no_inline\n"
+        "def c_nonneg(x: Float32) -> Float32:\n"
+        "    return abs(x)\n\n"
+        "@no_inline\n"
+        "def c_caller(x: Float32) -> Float32:\n"
+        "    # @requires_isfinite(x)\n"
+        "    var y = c_nonneg(x)\n"
+        "    # @prove_nonneg(y)\n"
+        "    return y\n\n"
+        "def main():\n"
+        "    _ = c_caller(Float32(2.0))\n",
+        encoding="utf-8",
+    )
+
+    r_aud = run_mover(
+        "audit",
+        repo,
+        "--forbid-axioms",
+        "--deny-warnings",
+        "--cache-dir",
+        cdir,
+        "--json",
+    )
+    assert r_aud.returncode == 0, f"{r_aud.stdout}\n{r_aud.stderr}"
+    d_aud = r_aud.json()
+    assert_audit_json_schema(d_aud)
+    assert d_aud["ok"] is True
+    assert d_aud["files_passed"] == 2
+    assert d_aud["axioms_total"] == 0
+    assert d_aud["entrypoint_preconditions_total"] == 0
+    assert d_aud["warnings_total"] == 0
+
+    broken = repo / "needs_req.mojo"
+    broken.write_text(
+        "@no_inline\n"
+        "def c_missing_req(x: Float32) -> Float32:\n"
+        "    # @prove_isfinite(x)\n"
+        "    return x\n\n"
+        "def main():\n"
+        "    _ = c_missing_req(Float32(1.0))\n",
+        encoding="utf-8",
+    )
+    r_aud2 = run_mover("audit", repo, "--cache-dir", cdir, "--json")
+    assert r_aud2.returncode == 1, f"{r_aud2.stdout}\n{r_aud2.stderr}"
+    assert r_aud2.json()["files_failed"] == 1
+
+    r_ver = run_mover("verify", broken, "--comments", "--cache-dir", cdir, "--json")
+    assert_exit1_verification_or_policy(r_ver)
+    failed = [ob for ob in r_ver.obligations_for("c_missing_req") if ob.get("status") == "FAILED"]
+    assert failed, r_ver.json()
+    assert_candidate_preconditions_schema(failed[0], require_nonempty=True)

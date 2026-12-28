@@ -1,11 +1,13 @@
-"""Tier 4 Opaque-Box E2E Tests: Multi-Step Realistic Agent & Kernel-Author Workflows (`8` tests).
+"""Tier 4 Opaque-Box E2E Tests: Multi-Step Realistic Agent & Kernel-Author Workflows (`11` tests).
 
 Simulates complete end-to-end user and AI-agent lifecycles across diagnosis, repair,
 `--forbid-axioms` / `--deny-warnings` policy gates, 3-way `mover diff --lower`,
-native `.o` / `.so` (`ctypes.CDLL`) / `--emit exe` execution, offline `sm_80` GPU
+native `.o` / `.so` (`ctypes.CDLL`) / `--emit exe` execution, offline `sm_80`/`sm_90a` GPU
 verification & PTX vectorization, zero-import `--comments` fork maintenance,
 upstream MAX `max_swiglu_fused` deployment, `.agents/skills/mover-usage/SKILL.md`,
-`mover suggest` discovery-to-lowering loops, and Phase 4 LLM GPU kernels.
+`mover suggest` discovery-to-lowering loops, Phase 4 LLM GPU kernels, and Phase 5
+zero-axiom Host->GPU MAX pipelines, FlashAttention swizzle + deadlock + Hopper ping-pong
+audits, and multi-file repo `mover audit` + agent edit-loop Z3 cache workflows.
 Zero modules from `mover` or `src/mover/*` are imported.
 """
 
@@ -24,6 +26,8 @@ from e2e.conftest import (
     CachedArtifactFn,
     CachedMoverFn,
     RunMoverFn,
+    assert_audit_json_schema,
+    assert_candidate_preconditions_schema,
     assert_exit1_verification_or_policy,
     assert_exit2_json_error,
     assert_zero_axiom_max_swiglu_report,
@@ -500,7 +504,7 @@ def test_t4_w03_gpu_sm80_ptx_vectorization_and_divergent_sdiv_rewrite_workflow(
     )
     assert l_res.returncode == 0, f"{l_res.stdout}\n{l_res.stderr}"
     ptx_text = find_ptx_artifact(p2_out).read_text(encoding="utf-8")
-    assert "ld.global.v4" in ptx_text
+    assert "ld.global.v4" in ptx_text or "ld.global.nc.v4" in ptx_text
     assert "st.global.v4" in ptx_text
     assert "div.s64" not in ptx_text and "rem.s64" not in ptx_text
 
@@ -958,3 +962,267 @@ def test_t4_w08_phase4_gpu_llm_kernels_offline_sm80_pipeline(
         d_data = d_res.json()
         assert d_data.get("ok") is True
         assert d_data.get("codegen_diff"), d_data
+
+
+def test_t4_w09_zero_axiom_host_gpu_max_kernel_pipeline(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T4-W09: End-to-end zero-axiom Host->GPU MAX kernel lifecycle: detect mismatched
+    launch config (`rc == 1`) -> repair host launch -> pass `--forbid-axioms --deny-warnings`
+    with 0 axioms & 0 entrypoint preconditions -> 3-way `diff --lower` -> clean `sm_80` PTX.
+    """
+    src = tmp_path / "w09_host_gpu_kernel.mojo"
+    good_text = (FIXTURES_DIR / "t1_f22_host_gpu_zero_axiom.mojo").read_text(encoding="utf-8")
+    buggy_text = good_text.replace("block_dim=256,", "block_dim=128,")
+    assert buggy_text != good_text
+    src.write_text(buggy_text, encoding="utf-8")
+
+    # Step 1: Buggy host launch rejected at call_requires
+    r_bad = run_mover("verify", src, "--target-accelerator", "sm_80", "--json")
+    assert_exit1_verification_or_policy(r_bad)
+    assert any(
+        ob.get("kind") == "call_requires" and ob.get("status") == "FAILED"
+        for ob in r_bad.json().get("obligations", [])
+    ), r_bad.json()
+
+    # Step 2: Repair host launch -> 0 axioms, 0 entrypoint preconditions, 0 warnings
+    src.write_text(good_text, encoding="utf-8")
+    r_ok = run_mover(
+        "verify",
+        src,
+        "--target-accelerator",
+        "sm_80",
+        "--forbid-axioms",
+        "--deny-warnings",
+        "--json",
+    )
+    assert r_ok.returncode == 0, f"{r_ok.stdout}\n{r_ok.stderr}"
+    d_ok = r_ok.json()
+    assert d_ok.get("ok") is True
+    assert d_ok["axioms"] == [], d_ok
+    assert d_ok["entrypoint_preconditions"] == [], d_ok
+    assert d_ok["warnings"] == [], d_ok
+
+    # Step 3: 3-way diff --lower and clean sm_80 PTX emission
+    r_diff = run_mover(
+        "diff",
+        src,
+        "--lower",
+        "--target-accelerator",
+        "sm_80",
+        "--forbid-axioms",
+        "--deny-warnings",
+        "--json",
+    )
+    assert r_diff.returncode == 0, f"{r_diff.stdout}\n{r_diff.stderr}"
+    assert r_diff.json().get("codegen_diff"), r_diff.json()
+
+    ptx_base = tmp_path / "w09_out.ptx"
+    r_low = run_mover(
+        "lower",
+        src,
+        "--target-accelerator",
+        "sm_80",
+        "--forbid-axioms",
+        "--deny-warnings",
+        "--emit",
+        "asm",
+        "-o",
+        ptx_base,
+        "--json",
+    )
+    assert r_low.returncode == 0, f"{r_low.stdout}\n{r_low.stderr}"
+    ptx_text = find_ptx_artifact(ptx_base).read_text(encoding="utf-8")
+    assert ".entry" in ptx_text and "__mover_" not in ptx_text
+
+
+def test_t4_w10_flash_attention_swizzle_divergent_barrier_and_hopper_pingpong_audit(
+    run_mover: RunMoverFn,
+    cached_artifact: CachedArtifactFn,
+    tmp_path: Path,
+) -> None:
+    """T4-W10: GPU kernel authoring repair loop: diagnose divergent `barrier()` + `tid & 3`
+    bank conflict -> hoist `barrier()` & fix XOR swizzle to `tid & 7` -> verify & lower
+    Hopper `sm_90a` ping-pong TMA kernel to clean PTX.
+    """
+    src = tmp_path / "w10_smem_repair.mojo"
+    buggy = (
+        "from std.memory import AddressSpace, Pointer, stack_allocation\n"
+        "from max.gpu import barrier, block_dim, block_idx, grid_dim, thread_idx\n"
+        "from max.gpu.host import DeviceContext\n"
+        "from mover import gpu_launch_bounds, prove_bank_conflict_free, requires\n\n"
+        "def w10_attention_tile(out_ptr: Pointer[Float32, MutAnyOrigin]):\n"
+        "    var tid = Int(thread_idx.x)\n"
+        "    var bid = Int(block_idx.x)\n"
+        "    var bdim = Int(block_dim.x)\n"
+        "    var gdim = Int(grid_dim.x)\n"
+        "    gpu_launch_bounds(tid, bid, bdim, gdim)\n"
+        "    requires(bdim == 32)\n"
+        "    var smem = stack_allocation[\n"
+        "        32 * 64, Float32, alignment=16, address_space=AddressSpace.shared\n"
+        "    ]()\n"
+        "    var bank_swz = tid & 3\n"
+        "    var p16 = smem.unsafe_offset(tid * 64 + bank_swz * 4)\n"
+        "    prove_bank_conflict_free[16](p16)\n"
+        "    if tid < 16:\n"
+        "        smem[tid] = Float32(1.0)\n"
+        "        barrier()\n"
+        "    out_ptr[tid] = smem[tid]\n\n"
+        "def main() raises:\n"
+        "    with DeviceContext() as ctx:\n"
+        "        var d_out = ctx.enqueue_create_buffer[DType.float32](32)\n"
+        "        ctx.enqueue_function[w10_attention_tile](\n"
+        "            d_out.unsafe_ptr(), grid_dim=1, block_dim=32\n"
+        "        )\n"
+        "        ctx.synchronize()\n"
+    )
+    src.write_text(buggy, encoding="utf-8")
+
+    # Step 1: Diagnose both divergent barrier and bank-conflict counterexample
+    r_bad = run_mover("verify", src, "--target-accelerator", "sm_80", "--json")
+    assert_exit1_verification_or_policy(r_bad)
+    obs_bad = r_bad.obligations_for("w10_attention_tile")
+    assert any(
+        ob.get("kind") == "divergent_barrier" and ob.get("status") == "FAILED" for ob in obs_bad
+    ), obs_bad
+    assert any(
+        isinstance(ob.get("counterexample"), dict)
+        and {"tid1", "tid2", "bank"} <= set(ob["counterexample"].keys())
+        for ob in obs_bad
+    ), obs_bad
+
+    # Step 2: Repair swizzle to `tid & 7` and hoist `barrier()` out of divergent `if`
+    fixed = buggy.replace("var bank_swz = tid & 3", "var bank_swz = tid & 7").replace(
+        "    if tid < 16:\n        smem[tid] = Float32(1.0)\n        barrier()\n",
+        "    if tid < 16:\n        smem[tid] = Float32(1.0)\n    barrier()\n",
+    )
+    src.write_text(fixed, encoding="utf-8")
+    r_ok = run_mover("verify", src, "--target-accelerator", "sm_80", "--json")
+    assert r_ok.returncode == 0, f"{r_ok.stdout}\n{r_ok.stderr}"
+    assert r_ok.json().get("ok") is True
+
+    # Step 3: Verify & lower Hopper sm_90a ping-pong TMA kernel
+    l_res, out_base = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f21_hopper_tma_pingpong.mojo",
+        emit="asm",
+        extra_args=("--target-accelerator", "sm_90a", "--json"),
+        suffix="_w10_sm90a.ptx",
+    )
+    assert l_res.returncode == 0, f"{l_res.stdout}\n{l_res.stderr}"
+    ptx_text = find_ptx_artifact(out_base).read_text(encoding="utf-8")
+    assert ".target sm_90a" in ptx_text and "__mover_" not in ptx_text
+
+
+def test_t4_w11_repo_audit_candidate_repair_and_agent_edit_loop_cache(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T4-W11: Multi-file repo `mover audit` -> diagnose failing file via
+    `candidate_preconditions` -> inject repaired contracts -> re-audit hitting Z3 cache
+    for untouched sibling files -> lower & execute native parity.
+    """
+    repo = tmp_path / "agent_repo"
+    repo.mkdir()
+    cdir = tmp_path / "agent_cache"
+
+    kernel_ok = repo / "kernel_ok.mojo"
+    kernel_ok.write_text(
+        (FIXTURES_DIR / "t1_f24_verified_intrinsics.mojo").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (repo / "kernel_interproc.mojo").write_text(
+        "# @requires_isfinite(x)\n"
+        "# @ensures_nonneg(result)\n"
+        "@no_inline\n"
+        "def w11_nonneg(x: Float32) -> Float32:\n"
+        "    return abs(x)\n\n"
+        "@no_inline\n"
+        "def w11_caller(x: Float32) -> Float32:\n"
+        "    # @requires_isfinite(x)\n"
+        "    var y = w11_nonneg(x)\n"
+        "    # @prove_nonneg(y)\n"
+        "    return y\n\n"
+        "def main():\n"
+        "    _ = w11_caller(Float32(2.0))\n",
+        encoding="utf-8",
+    )
+    needs_fix = repo / "kernel_needs_fix.mojo"
+    needs_fix.write_text(
+        "@no_inline\n"
+        "def w11_scale_finite(x: Float32) -> Float32:\n"
+        "    # @prove_isfinite(x)\n"
+        "    return x * Float32(2.0)\n\n"
+        "def main():\n"
+        "    _ = w11_scale_finite(Float32(1.5))\n",
+        encoding="utf-8",
+    )
+
+    # Step 1: Initial repo audit catches the 1 failing file while passing 2 siblings
+    r_aud1 = run_mover("audit", repo, "--cache-dir", cdir, "--json")
+    assert r_aud1.returncode == 1, f"{r_aud1.stdout}\n{r_aud1.stderr}"
+    d_aud1 = r_aud1.json()
+    assert_audit_json_schema(d_aud1)
+    assert d_aud1["files_scanned"] == 3
+    assert d_aud1["files_passed"] == 2
+    assert d_aud1["files_failed"] == 1
+
+    # Step 2: Diagnose failing file via structured candidate_preconditions
+    r_diag = run_mover("verify", needs_fix, "--comments", "--cache-dir", cdir, "--json")
+    assert_exit1_verification_or_policy(r_diag)
+    failed = [
+        ob for ob in r_diag.obligations_for("w11_scale_finite") if ob.get("status") == "FAILED"
+    ]
+    assert failed, r_diag.json()
+    cands = assert_candidate_preconditions_schema(failed[0], require_nonempty=True)
+    fix_comment = cands[0]["contract_comment"]
+
+    # Step 3: Inject synthesized contract comment into kernel_needs_fix.mojo
+    needs_fix.write_text(
+        "@no_inline\n"
+        "def w11_scale_finite(x: Float32) -> Float32:\n"
+        f"    {fix_comment}\n"
+        "    # @prove_isfinite(x)\n"
+        "    return x * Float32(2.0)\n\n"
+        "def main():\n"
+        "    _ = w11_scale_finite(Float32(1.5))\n",
+        encoding="utf-8",
+    )
+
+    # Step 4: Re-audit passes 3/3 AND hits Z3 cache on untouched sibling files
+    r_aud2 = run_mover("audit", repo, "--cache-dir", cdir, "--json")
+    assert r_aud2.returncode == 0, f"{r_aud2.stdout}\n{r_aud2.stderr}"
+    d_aud2 = r_aud2.json()
+    assert_audit_json_schema(d_aud2)
+    assert d_aud2["ok"] is True
+    assert d_aud2["files_passed"] == 3
+    assert d_aud2["files_failed"] == 0
+    assert d_aud2["cache"]["hits"] >= 1, d_aud2
+
+    # Step 5: Native lowering & execution parity on kernel_ok.mojo
+    exe_low = tmp_path / "w11_ok_low"
+    r_low = run_mover(
+        "lower",
+        kernel_ok,
+        "--emit",
+        "exe",
+        "--cache-dir",
+        cdir,
+        "-o",
+        exe_low,
+        "--json",
+    )
+    assert r_low.returncode == 0, f"{r_low.stdout}\n{r_low.stderr}"
+    exe_stk = tmp_path / "w11_ok_stk"
+    b_stk = run_mojo_build(
+        "-O3", "-I", str(REPO_ROOT / "mojo"), "-D", "MOVER_MODE=off", kernel_ok, "-o", exe_stk
+    )
+    assert b_stk.returncode == 0, b_stk.stderr
+
+    out_low = run_native_binary(exe_low)
+    out_stk = run_native_binary(exe_stk)
+    assert out_low.returncode == 0, out_low.stderr
+    assert out_stk.returncode == 0, out_stk.stderr
+    assert out_low.stdout.strip() == "F24_OK 48 6 4 6"
+    assert out_low.stdout == out_stk.stdout

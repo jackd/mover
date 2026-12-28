@@ -617,3 +617,79 @@ def read_elf_e_type(path: Path) -> int:
     assert header[:4] == b"\x7fELF", f"Expected ELF magic b'\\x7fELF' in {path}, got {header[:4]!r}"
     (e_type,) = struct.unpack("<H", header[16:18])
     return int(e_type)
+
+
+EXPECTED_AUDIT_TOP_KEYS: frozenset[str] = frozenset(
+    {
+        "root",
+        "ok",
+        "files_scanned",
+        "files_passed",
+        "files_failed",
+        "files_errored",
+        "functions_checked",
+        "obligations",
+        "axioms_total",
+        "entrypoint_preconditions_total",
+        "warnings_total",
+        "cache",
+        "files",
+        "axioms_by_file",
+        "top_suggestions",
+    }
+)
+
+CANDIDATE_PRECONDITION_KEYS: frozenset[str] = frozenset(
+    {
+        "contract_mojo",
+        "contract_comment",
+        "category",
+        "confidence",
+        "rationale",
+    }
+)
+
+ALLOWED_CANDIDATE_CONFIDENCES: frozenset[str] = frozenset({"high", "medium", "low"})
+
+
+def assert_audit_json_schema(data: dict[str, Any]) -> None:
+    """Assert required top-level schema for `mover audit --json` output."""
+    missing = EXPECTED_AUDIT_TOP_KEYS - set(data.keys())
+    assert not missing, f"mover audit --json missing keys {sorted(missing)}: {data}"
+    assert isinstance(data["obligations"], dict), data["obligations"]
+    for key in ("proven", "failed", "unknown"):
+        assert isinstance(data["obligations"].get(key), int), data["obligations"]
+    cache = data["cache"]
+    assert isinstance(cache, dict), cache
+    assert isinstance(cache.get("enabled"), bool), cache
+    assert isinstance(cache.get("hits"), int), cache
+    assert isinstance(cache.get("misses"), int), cache
+    assert isinstance(data["files"], list), data["files"]
+    assert isinstance(data["axioms_by_file"], dict), data["axioms_by_file"]
+    assert isinstance(data["top_suggestions"], list), data["top_suggestions"]
+
+
+def assert_candidate_preconditions_schema(
+    ob: dict[str, Any],
+    *,
+    require_nonempty: bool = False,
+) -> list[dict[str, Any]]:
+    """Validate `candidate_preconditions` on an obligation object and enforce never-axiom."""
+    cands = ob.get("candidate_preconditions")
+    assert isinstance(cands, list), f"Missing candidate_preconditions list on {ob}"
+    if require_nonempty:
+        assert len(cands) >= 1, f"Expected >= 1 candidate_preconditions on {ob}"
+    for cand in cands:
+        assert isinstance(cand, dict), f"Candidate must be dict: {cand!r}"
+        missing = CANDIDATE_PRECONDITION_KEYS - set(cand.keys())
+        assert not missing, f"Candidate missing keys {sorted(missing)}: {cand}"
+        assert cand["confidence"] in ALLOWED_CANDIDATE_CONFIDENCES, cand
+        for field in ("contract_mojo", "contract_comment", "category", "rationale"):
+            assert isinstance(cand[field], str) and cand[field].strip(), cand
+        assert "axiom" not in cand["contract_mojo"].lower(), (
+            f"Candidate precondition must NEVER suggest axiom: {cand}"
+        )
+        assert "axiom" not in cand["contract_comment"].lower(), (
+            f"Candidate precondition must NEVER suggest axiom: {cand}"
+        )
+    return cands

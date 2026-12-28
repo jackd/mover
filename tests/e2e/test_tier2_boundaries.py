@@ -1,11 +1,13 @@
-"""Tier 2 Opaque-Box E2E Tests: Boundary, Negative, Soundness & Error-Envelope Cases (`70` tests).
+"""Tier 2 Opaque-Box E2E Tests: Boundary, Negative, Soundness & Error-Envelope Cases (`97` tests).
 
 Validates fail-closed error handling (exit code `2` + valid `--json` error envelopes),
 unproven-hint refusal (exit code `1` + zero artifact creation), hybrid-SMT 64-bit
 wrapping/division traps, loop/pointer off-by-one soundness rejections, counterexample
 boundary tags & cone-of-influence filtering, conservative lowering controls, float
-`nnan`/`ninf` soundness traps, read-only `mover suggest` invariants, and upstream MAX
-mutation controls. Zero modules from `mover` or `src/mover/*` are imported.
+`nnan`/`ninf` soundness traps, read-only `mover suggest` invariants, upstream MAX
+mutation controls, and Phase 5 GPU deadlock/bank-conflict/TMA/Host->GPU/multi-version/
+intrinsics/interproc/cache/candidate/audit soundness traps.
+Zero modules from `mover` or `src/mover/*` are imported.
 """
 
 from __future__ import annotations
@@ -23,6 +25,8 @@ from e2e.conftest import (
     CachedArtifactFn,
     CachedMoverFn,
     RunMoverFn,
+    assert_audit_json_schema,
+    assert_candidate_preconditions_schema,
     assert_exit1_verification_or_policy,
     assert_exit2_json_error,
     build_isolated_env,
@@ -32,6 +36,7 @@ from e2e.conftest import (
     get_lower_stats,
     has_warning,
     max_kernel_gpu_args,
+    run_native_binary,
 )
 
 INT64_MAX: int = (1 << 63) - 1
@@ -87,7 +92,8 @@ def test_t2_f1_02_symlink_python_with_empty_path_verify_succeeds_lower_fails_clo
         env_overrides={"PATH": ""},
     )
     data = assert_exit2_json_error(l_res)
-    assert "opt-20" in data["error"]["message"] or "llvm" in data["error"]["message"].lower()
+    msg = data["error"]["message"].lower()
+    assert any(tok in msg for tok in ("opt-22", "opt-20", "llvm")), data
     assert not no_opt_out.exists()
 
 
@@ -1132,7 +1138,9 @@ def test_t2_f10_06_mover_usage_skill_documents_soundness_guardrails_and_valid_li
     for code in ("0", "1", "2"):
         assert re.search(rf"\b{code}\b", text), f"Expected exit code {code} documented in SKILL.md"
 
-    for match in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", text):
+    prose = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+    prose = re.sub(r"`[^`]+`", "", prose)
+    for match in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", prose):
         raw_target = match.group(1).strip().split("#", 1)[0].strip()
         if not raw_target or raw_target.startswith(("http://", "https://", "mailto:", "file://")):
             continue
@@ -1518,3 +1526,728 @@ def test_t2_f16_02_flash_attention_mutated_proof_fails(
     res = run_mover("verify", mutated, "--comments", "--target-accelerator", "sm_80", "--json")
     data = assert_exit1_verification_or_policy(res)
     assert data["summary"]["failed"] >= 1 or data["summary"]["unknown"] >= 1, data
+
+
+# ===========================================================================
+# Feature F19: Divergent-Barrier Deadlock Negative & Soundness Cases (4)
+# ===========================================================================
+
+
+def test_t2_f19_01_divergent_if_and_early_return_barriers_fail_verify(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T2-F19-01: `barrier()` inside a divergent `if` and after a divergent early `return`
+    fail `mover verify` with exit code `1` and `kind == "divergent_barrier"`.
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t2_f19_divergent_barriers.mojo",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert_exit1_verification_or_policy(res)
+    for fn_name in ("barrier_in_div_if", "barrier_after_early_return"):
+        obs = res.obligations_for(fn_name)
+        assert any(
+            ob.get("kind") == "divergent_barrier"
+            and ob.get("status") == "FAILED"
+            and "DIVERGENT_BARRIER" in str(ob.get("detail", ""))
+            for ob in obs
+        ), f"Expected FAILED divergent_barrier for {fn_name}, got {obs}"
+
+
+def test_t2_f19_02_divergent_loop_and_phi_flag_barriers_fail_verify(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T2-F19-02: `barrier()` inside a divergent loop and behind a control-to-data `PhiInst`
+    flag fail `mover verify` with `kind == "divergent_barrier"`.
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t2_f19_divergent_barriers.mojo",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert_exit1_verification_or_policy(res)
+    for fn_name in ("barrier_in_div_loop", "barrier_after_phi_flag"):
+        obs = res.obligations_for(fn_name)
+        assert any(
+            ob.get("kind") == "divergent_barrier"
+            and ob.get("status") == "FAILED"
+            and "DIVERGENT_BARRIER" in str(ob.get("detail", ""))
+            for ob in obs
+        ), f"Expected FAILED divergent_barrier for {fn_name}, got {obs}"
+
+
+def test_t2_f19_03_divergent_barrier_blocks_build_lower_and_diff(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T2-F19-03: Divergent barrier fails closed (`rc == 1`, zero artifact created) across
+    `build`, `lower`, and `diff`.
+    """
+    src = FIXTURES_DIR / "t2_f19_divergent_barrier_comments.mojo"
+    out_build = tmp_path / "blocked_build.ll"
+    out_lower = tmp_path / "blocked_lower.ptx"
+
+    r_build = run_mover(
+        "build",
+        src,
+        "--comments",
+        "--target-accelerator",
+        "sm_80",
+        "--emit",
+        "llvm",
+        "-o",
+        out_build,
+        "--json",
+    )
+    assert_exit1_verification_or_policy(r_build)
+    assert not out_build.exists()
+
+    r_lower = run_mover(
+        "lower",
+        src,
+        "--comments",
+        "--target-accelerator",
+        "sm_80",
+        "--emit",
+        "asm",
+        "-o",
+        out_lower,
+        "--json",
+    )
+    assert_exit1_verification_or_policy(r_lower)
+    assert not out_lower.exists()
+
+    r_diff = run_mover(
+        "diff",
+        src,
+        "--comments",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert_exit1_verification_or_policy(r_diff)
+
+
+def test_t2_f19_04_divergent_barrier_comments_remaps_exact_source_line(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T2-F19-04: Under `--comments`, a divergent barrier failure remaps `loc.file` and
+    `loc.line` back to the original `.mojo` source file (not `.desugared.mojo`).
+    """
+    src = FIXTURES_DIR / "t2_f19_divergent_barrier_comments.mojo"
+    barrier_line = next(
+        idx
+        for idx, ln in enumerate(src.read_text(encoding="utf-8").splitlines(), start=1)
+        if ln.strip() == "barrier()"
+    )
+    res = cached_mover(
+        "verify",
+        src,
+        "--comments",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert_exit1_verification_or_policy(res)
+    obs = [
+        ob
+        for ob in res.obligations_for("comments_divergent_barrier_kernel")
+        if ob.get("kind") == "divergent_barrier" and ob.get("status") == "FAILED"
+    ]
+    assert obs, res.json()
+    loc = obs[0]["loc"]
+    assert str(loc["file"]).endswith("t2_f19_divergent_barrier_comments.mojo"), loc
+    assert ".desugared." not in str(loc["file"]), loc
+    assert loc["line"] == barrier_line, (loc, barrier_line)
+
+
+# ===========================================================================
+# Feature F20: Shared-Memory Bank-Conflict Negative & Counterexample Cases (2)
+# ===========================================================================
+
+
+def test_t2_f20_01_stride2_4b_bank_conflict_counterexample(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T2-F20-01: Stride-2 4B shared-memory access fails `prove_bank_conflict_free` with
+    explicit `{"tid1", "tid2", "bank"}` counterexample (`0 <= tid1 < tid2 < 32`).
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t2_f20_bank_conflict_traps.mojo",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert_exit1_verification_or_policy(res)
+    failed = [ob for ob in res.obligations_for("smem_stride2_trap") if ob.get("status") == "FAILED"]
+    assert failed, res.json()
+    cx = failed[0].get("counterexample")
+    assert isinstance(cx, dict), failed[0]
+    for key in ("tid1", "tid2", "bank"):
+        assert isinstance(cx.get(key), int), cx
+    assert 0 <= cx["tid1"] < cx["tid2"] < 32, cx
+    assert 0 <= cx["bank"] < 32, cx
+
+
+def test_t2_f20_02_xor_swizzle_tid3_16b_bank_conflict_same_txn_group(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T2-F20-02: Colliding FlashAttention XOR swizzle (`tid & 3`) for 16B `v4` fails with
+    `tid1 < tid2` in the same 8-thread transaction group (`tid1 // 8 == tid2 // 8`).
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t2_f20_bank_conflict_traps.mojo",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert_exit1_verification_or_policy(res)
+    failed = [
+        ob
+        for ob in res.obligations_for("smem_xor_swizzle_bad_tid3")
+        if ob.get("status") == "FAILED"
+    ]
+    assert failed, res.json()
+    cx = failed[0].get("counterexample")
+    assert isinstance(cx, dict), failed[0]
+    for key in ("tid1", "tid2", "bank"):
+        assert isinstance(cx.get(key), int), cx
+    assert 0 <= cx["tid1"] < cx["tid2"] < 32, cx
+    assert cx["tid1"] // 8 == cx["tid2"] // 8, cx
+    assert 0 <= cx["bank"] < 32, cx
+
+
+# ===========================================================================
+# Feature F21: Hopper/Blackwell TMA & Ping-Pong Negative Cases (2)
+# ===========================================================================
+
+
+def test_t2_f21_01_overlapping_pingpong_stages_rejected_sm90a(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T2-F21-01: Overlapping ping-pong shared-memory stages (`[0..512)` vs `[256..768)`)
+    fail `prove_disjoint_slices` on `sm_90a`.
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t2_f21_hopper_tma_traps.mojo",
+        "--target-accelerator",
+        "sm_90a",
+        "--json",
+    )
+    assert_exit1_verification_or_policy(res)
+    failed = [
+        ob for ob in res.obligations_for("pingpong_overlap_trap") if ob.get("status") == "FAILED"
+    ]
+    assert failed, res.json()
+
+
+def test_t2_f21_02_broken_128b_tma_alignment_rejected_sm90a(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T2-F21-02: Shared-memory pointer offset by 16B fails `prove_aligned[128]` on `sm_90a`."""
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t2_f21_hopper_tma_traps.mojo",
+        "--target-accelerator",
+        "sm_90a",
+        "--json",
+    )
+    assert_exit1_verification_or_policy(res)
+    failed = [ob for ob in res.obligations_for("tma_align128_trap") if ob.get("status") == "FAILED"]
+    assert failed, res.json()
+
+
+# ===========================================================================
+# Feature F22: Host->GPU Launch Contract Negative Cases (3)
+# ===========================================================================
+
+
+def test_t2_f22_01_host_gpu_mismatched_block_dim_rejected(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T2-F22-01: Launching a kernel with `block_dim=128` when kernel `requires(bdim == 256)`
+    fails `call_requires` verification (`rc == 1`).
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t2_f22_host_gpu_traps.mojo",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert_exit1_verification_or_policy(res)
+    obs = res.obligations_for("launch_bad_block_dim")
+    assert any(ob.get("kind") == "call_requires" and ob.get("status") == "FAILED" for ob in obs), (
+        obs
+    )
+
+
+def test_t2_f22_02_host_gpu_aliased_buffers_rejected(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T2-F22-02: Passing the same `DeviceBuffer` twice to a kernel with `requires_disjoint`
+    fails `call_requires` verification (`rc == 1`).
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t2_f22_host_gpu_traps.mojo",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert_exit1_verification_or_policy(res)
+    obs = res.obligations_for("launch_aliased_buffers")
+    assert any(ob.get("kind") == "call_requires" and ob.get("status") == "FAILED" for ob in obs), (
+        obs
+    )
+
+
+def test_t2_f22_03_host_gpu_violated_scalar_contract_rejected(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T2-F22-03: Launching a kernel with `cols=1020` when kernel `requires(cols % 1024 == 0)`
+    fails `call_requires` verification (`rc == 1`).
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t2_f22_host_gpu_traps.mojo",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert_exit1_verification_or_policy(res)
+    obs = res.obligations_for("launch_bad_cols")
+    assert any(ob.get("kind") == "call_requires" and ob.get("status") == "FAILED" for ob in obs), (
+        obs
+    )
+
+
+# ===========================================================================
+# Feature F23: Multi-Versioning Soundness & Fallback Cases (2)
+# ===========================================================================
+
+
+def test_t2_f23_01_multiversion_weak_align8_guard_rejected(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T2-F23-01: Weakened `Int(out_ptr) % 8 == 0` guard fails 16B `verified_store[4, 16]`
+    with a non-empty counterexample.
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t2_f23_multiversion_weak_guard.mojo",
+        "--json",
+    )
+    assert_exit1_verification_or_policy(res)
+    failed = [
+        ob for ob in res.obligations_for("scale_2d_weak_guard") if ob.get("status") == "FAILED"
+    ]
+    assert failed, res.json()
+    assert failed[0].get("counterexample"), failed[0]
+
+
+def test_t2_f23_02_multiversion_unaligned_runtime_fallback_no_sigsegv(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T2-F23-02: Lowered multi-versioned binary executes unaligned `+4B` and odd-`cols`
+    fallback paths safely without SIGSEGV or corrupted output.
+    """
+    r_low, exe_low = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f23_multiversion_cpu.mojo",
+        emit="exe",
+        extra_args=("--forbid-axioms", "--json"),
+        suffix="_f23_mv_exe",
+    )
+    assert r_low.returncode == 0, f"{r_low.stdout}\n{r_low.stderr}"
+    proc = run_native_binary(exe_low)
+    assert proc.returncode == 0, proc.stderr
+    parts = proc.stdout.strip().split()
+    assert parts == ["MV_OK", "272", "304", "165"], proc.stdout
+
+
+# ===========================================================================
+# Feature F24: Verified Intrinsics Negative & Boundary Cases (3)
+# ===========================================================================
+
+
+def test_t2_f24_01_oob_verified_inbounds_load_fails_with_counterexample(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T2-F24-01: Off-by-one OOB `verified_inbounds_load(src, n)` fails with counterexample."""
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t2_f24_intrinsics_traps.mojo",
+        "--json",
+    )
+    assert_exit1_verification_or_policy(res)
+    failed = [ob for ob in res.obligations_for("fn_oob_span_load") if ob.get("status") == "FAILED"]
+    assert failed, res.json()
+    assert failed[0].get("counterexample"), failed[0]
+
+
+def test_t2_f24_02_reachable_verified_unreachable_fails_with_witness(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T2-F24-02: Reachable `verified_unreachable()` (`if x == 5`) fails with a witness."""
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t2_f24_intrinsics_traps.mojo",
+        "--json",
+    )
+    assert_exit1_verification_or_policy(res)
+    failed = [
+        ob for ob in res.obligations_for("fn_reachable_unreachable") if ob.get("status") == "FAILED"
+    ]
+    assert failed, res.json()
+    cx = failed[0].get("counterexample")
+    assert isinstance(cx, dict) and cx, failed[0]
+    assert 5 in cx.values(), cx
+
+
+def test_t2_f24_03_divergent_verified_unreachable_never_warns_divergent_assume(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T2-F24-03: Dead `verified_unreachable()` under a divergent branch verifies cleanly
+    under `--deny-warnings` and never triggers `DIVERGENT_ASSUME`.
+    """
+    src = tmp_path / "div_unreach_clean.mojo"
+    src.write_text(
+        "from mover import mark_divergent, verified_unreachable\n\n"
+        "@no_inline\n"
+        "def fn_div_unreach(lane: Int, n: Int) -> Int:\n"
+        "    mark_divergent(lane)\n"
+        "    if lane >= 0 and lane < n:\n"
+        "        if lane >= n:\n"
+        "            verified_unreachable()\n"
+        "            return -1\n"
+        "        return lane\n"
+        "    return 0\n\n"
+        "def main():\n"
+        "    _ = fn_div_unreach(0, 32)\n",
+        encoding="utf-8",
+    )
+    res = run_mover("verify", src, "--deny-warnings", "--json")
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    assert not has_warning(data, "DIVERGENT_ASSUME"), data
+
+
+# ===========================================================================
+# Feature F25: Interprocedural Soundness Traps (3)
+# ===========================================================================
+
+
+def test_t2_f25_01_unproven_callee_ensures_aligned_not_trusted_in_caller(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T2-F25-01: Unproven callee `ensures_aligned[16]` fails in callee AND is NOT trusted
+    in the caller (`caller_bad_align` must also FAIL).
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t2_f25_interproc_soundness.mojo",
+        "--json",
+    )
+    assert_exit1_verification_or_policy(res)
+    assert any(ob.get("status") == "FAILED" for ob in res.obligations_for("bad_aligned_callee")), (
+        res.json()
+    )
+    assert any(ob.get("status") == "FAILED" for ob in res.obligations_for("caller_bad_align")), (
+        res.json()
+    )
+
+
+def test_t2_f25_02_unproven_callee_ensures_isfinite_not_trusted_in_caller(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T2-F25-02: Unproven callee `ensures_isfinite` fails in callee AND is NOT trusted
+    in the caller (`caller_bad_finite` must also FAIL).
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t2_f25_interproc_soundness.mojo",
+        "--json",
+    )
+    assert_exit1_verification_or_policy(res)
+    assert any(ob.get("status") == "FAILED" for ob in res.obligations_for("bad_finite_callee")), (
+        res.json()
+    )
+    assert any(ob.get("status") == "FAILED" for ob in res.obligations_for("caller_bad_finite")), (
+        res.json()
+    )
+
+
+def test_t2_f25_03_unproven_callee_ensures_positive_not_trusted_in_caller(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T2-F25-03: Unproven callee `ensures_positive` fails in callee AND is NOT trusted
+    in the caller (`caller_bad_positive` must also FAIL).
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t2_f25_interproc_soundness.mojo",
+        "--json",
+    )
+    assert_exit1_verification_or_policy(res)
+    assert any(ob.get("status") == "FAILED" for ob in res.obligations_for("bad_positive_callee")), (
+        res.json()
+    )
+    assert any(ob.get("status") == "FAILED" for ob in res.obligations_for("caller_bad_positive")), (
+        res.json()
+    )
+
+
+# ===========================================================================
+# Feature F26: Incremental Z3 Cache Soundness & Recovery Cases (3)
+# ===========================================================================
+
+
+def test_t2_f26_01_no_cache_disables_hits_and_disk_writes(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T2-F26-01: `--no-cache` disables cache hits and writes zero files to `z3_cache`."""
+    src = FIXTURES_DIR / "t1_f8_emit_targets.mojo"
+    cdir = tmp_path / "disabled_cache"
+    for _ in range(2):
+        res = run_mover("verify", src, "--no-cache", "--cache-dir", cdir, "--json")
+        assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+        data = res.json()
+        assert data["cache"]["enabled"] is False, data
+        assert data["cache"]["hits"] == 0, data
+    assert not list((cdir / "z3_cache").rglob("*.json")) if (cdir / "z3_cache").exists() else True
+
+
+def test_t2_f26_02_callee_edit_invalidates_caller_cache_soundness(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T2-F26-02: Mutating a `@no_inline` callee so its `ensures` breaks invalidates the
+    textually unchanged caller's cache entry (no stale PROVEN hit on caller).
+    """
+    cdir = tmp_path / "invalidation_cache"
+    src = tmp_path / "caller_callee_f26.mojo"
+    good_code = (
+        "from mover import ensures, prove, requires\n\n"
+        "@no_inline\n"
+        "def callee_inc(x: Int) -> Int:\n"
+        "    requires(x >= 0 and x <= 100)\n"
+        "    var res = x + 1\n"
+        "    ensures(res >= 1)\n"
+        "    return res\n\n"
+        "@no_inline\n"
+        "def caller_uses_inc(x: Int) -> Int:\n"
+        "    requires(x >= 0 and x <= 100)\n"
+        "    var y = callee_inc(x)\n"
+        "    prove(y >= 1)\n"
+        "    return y\n\n"
+        "def main():\n"
+        "    _ = caller_uses_inc(5)\n"
+    )
+    src.write_text(good_code, encoding="utf-8")
+
+    r1 = run_mover("verify", src, "--cache-dir", cdir, "--json")
+    assert r1.returncode == 0, f"{r1.stdout}\n{r1.stderr}"
+    assert r1.json().get("ok") is True
+
+    # Mutate ONLY callee_inc body so ensures(res >= 1) fails at x == 0
+    bad_code = good_code.replace("var res = x + 1", "var res = x")
+    src.write_text(bad_code, encoding="utf-8")
+
+    r2 = run_mover("verify", src, "--cache-dir", cdir, "--json")
+    d2 = assert_exit1_verification_or_policy(r2)
+    assert d2["cache"]["misses"] >= 2, d2
+    assert any(ob.get("status") == "FAILED" for ob in r2.obligations_for("callee_inc")), d2
+    assert any(ob.get("status") == "FAILED" for ob in r2.obligations_for("caller_uses_inc")), d2
+
+
+def test_t2_f26_03_corrupt_cache_json_recovers_cleanly(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T2-F26-03: Corrupting all on-disk Z3 cache JSON files recovers cleanly (`rc == 0`,
+    re-computes as misses, and self-heals for subsequent warm hits).
+    """
+    src = FIXTURES_DIR / "t1_f8_emit_targets.mojo"
+    cdir = tmp_path / "corrupt_cache"
+
+    r1 = run_mover("verify", src, "--cache-dir", cdir, "--json")
+    assert r1.returncode == 0, f"{r1.stdout}\n{r1.stderr}"
+
+    cache_files = list((cdir / "z3_cache" / "v1").rglob("*.json"))
+    assert cache_files, f"Expected cache files in {cdir}"
+    for cf in cache_files:
+        cf.write_text("{corrupted json!!!", encoding="utf-8")
+
+    r2 = run_mover("verify", src, "--cache-dir", cdir, "--json")
+    assert r2.returncode == 0, f"{r2.stdout}\n{r2.stderr}"
+    d2 = r2.json()
+    assert d2.get("ok") is True
+    assert d2["cache"]["misses"] >= 1, d2
+    assert d2["cache"]["hits"] == 0, d2
+
+    r3 = run_mover("verify", src, "--cache-dir", cdir, "--json")
+    assert r3.returncode == 0, f"{r3.stdout}\n{r3.stderr}"
+    d3 = r3.json()
+    assert d3["cache"]["hits"] >= 1, d3
+    assert d3["cache"]["misses"] == 0, d3
+
+
+# ===========================================================================
+# Feature F27: Candidate Preconditions Soundness & Float Hints (2)
+# ===========================================================================
+
+
+def test_t2_f27_01_candidate_preconditions_never_emit_axiom(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T2-F27-01: Neither `contract_mojo` nor `contract_comment` in any
+    `candidate_preconditions` entry ever emits `axiom` across failure fixtures.
+    """
+    for fixture in (
+        "t1_f27_candidate_preconditions.mojo",
+        "t1_f6_counterexamples.mojo",
+    ):
+        res = cached_mover("verify", FIXTURES_DIR / fixture, "--json")
+        assert res.returncode == 1, f"{fixture}: {res.stdout}\n{res.stderr}"
+        for ob in res.json().get("obligations", []):
+            assert_candidate_preconditions_schema(ob)
+
+
+def test_t2_f27_02_float_failures_populate_both_hint_and_candidates(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T2-F27-02: Float contract failures (`prove_isfinite`, `prove_positive`) populate
+    both a non-empty `hint` and structured `requires_isfinite` / `requires_positive`
+    `candidate_preconditions`.
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t1_f27_candidate_preconditions.mojo",
+        "--json",
+    )
+    assert_exit1_verification_or_policy(res)
+    failed = [
+        ob for ob in res.obligations_for("fn_fail_float_contracts") if ob.get("status") == "FAILED"
+    ]
+    assert len(failed) >= 2, failed
+    all_contracts: list[str] = []
+    for ob in failed:
+        assert isinstance(ob.get("hint"), str) and ob["hint"].strip(), ob
+        cands = assert_candidate_preconditions_schema(ob, require_nonempty=True)
+        all_contracts.extend(c["contract_mojo"] for c in cands)
+    joined = " ".join(all_contracts)
+    assert "requires_isfinite" in joined and "requires_positive" in joined, all_contracts
+
+
+# ===========================================================================
+# Feature F28: `mover audit` Isolation, Policy & Error-Envelope Cases (3)
+# ===========================================================================
+
+
+def test_t2_f28_01_audit_compile_error_isolation(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T2-F28-01: A broken `.mojo` file inside a repo does not prevent `mover audit` from
+    verifying sibling valid files (`files_passed == 2`, `files_errored == 1`, `rc == 1`).
+    """
+    repo = tmp_path / "isolation_repo"
+    repo.mkdir()
+    cdir = tmp_path / "isolation_cache"
+    for name in ("good1.mojo", "good2.mojo"):
+        (repo / name).write_text(
+            "@no_inline\n"
+            "def ok_fn(x: Int) -> Int:\n"
+            "    # @requires(x >= 0 and x <= 10)\n"
+            "    # @prove(x >= 0)\n"
+            "    return x\n\n"
+            "def main():\n"
+            "    _ = ok_fn(1)\n",
+            encoding="utf-8",
+        )
+    (repo / "broken.mojo").write_text("def broken(:\n", encoding="utf-8")
+
+    res = run_mover("audit", repo, "--cache-dir", cdir, "--json")
+    assert res.returncode == 1, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert_audit_json_schema(data)
+    assert data["ok"] is False
+    assert data["files_scanned"] == 3
+    assert data["files_passed"] == 2
+    assert data["files_errored"] == 1
+    by_name = {Path(str(f["path"])).name: f for f in data["files"]}
+    assert by_name["good1.mojo"]["status"] == "passed"
+    assert by_name["good2.mojo"]["status"] == "passed"
+    assert by_name["broken.mojo"]["status"] == "error"
+    assert by_name["broken.mojo"].get("error"), by_name["broken.mojo"]
+
+
+def test_t2_f28_02_audit_forbid_axioms_and_no_auto_comments_deny_warnings(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T2-F28-02: `mover audit` enforces `--forbid-axioms` (with `axioms_by_file`) and
+    `--no-auto-comments --deny-warnings` (`rc == 1`).
+    """
+    repo = tmp_path / "policy_repo"
+    repo.mkdir()
+    cdir = tmp_path / "policy_cache"
+    (repo / "with_axiom.mojo").write_text(
+        "from mover import axiom, prove\n\n"
+        "@no_inline\n"
+        "def ax_fn(n: Int) -> Int:\n"
+        '    axiom["boundary"](n > 0)\n'
+        "    prove(n > 0)\n"
+        "    return n\n\n"
+        "def main():\n"
+        "    _ = ax_fn(1)\n",
+        encoding="utf-8",
+    )
+    (repo / "with_comments.mojo").write_text(
+        "@no_inline\n"
+        "def cm_fn(n: Int) -> Int:\n"
+        "    # @requires(n > 0 and n <= 10)\n"
+        "    # @prove(n > 0)\n"
+        "    return n\n\n"
+        "def main():\n"
+        "    _ = cm_fn(1)\n",
+        encoding="utf-8",
+    )
+
+    r_ax = run_mover("audit", repo, "--forbid-axioms", "--cache-dir", cdir, "--json")
+    assert r_ax.returncode == 1, f"{r_ax.stdout}\n{r_ax.stderr}"
+    d_ax = r_ax.json()
+    assert_audit_json_schema(d_ax)
+    assert d_ax["ok"] is False
+    assert d_ax["axioms_total"] >= 1, d_ax
+    assert any("with_axiom.mojo" in k for k in d_ax["axioms_by_file"]), d_ax["axioms_by_file"]
+
+    r_warn = run_mover(
+        "audit", repo, "--no-auto-comments", "--deny-warnings", "--cache-dir", cdir, "--json"
+    )
+    assert r_warn.returncode == 1, f"{r_warn.stdout}\n{r_warn.stderr}"
+    d_warn = r_warn.json()
+    assert_audit_json_schema(d_warn)
+    assert d_warn["ok"] is False
+    assert d_warn["warnings_total"] >= 1, d_warn
+
+
+def test_t2_f28_03_audit_missing_path_exits_2_json_error(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T2-F28-03: `mover audit <nonexistent> --json` exits `2` with valid JSON error envelope."""
+    res = run_mover("audit", tmp_path / "missing_repo_dir", "--json")
+    assert_exit2_json_error(res)

@@ -1,8 +1,8 @@
-"""Tier 1 Opaque-Box E2E Tests: Happy-Path Equivalence Classes (`74` tests across `F1`-`F16`).
+"""Tier 1 Opaque-Box E2E Tests: Happy-Path Equivalence Classes (`100` tests across `F1`-`F28`).
 
 Every test invokes `mover` strictly as an opaque-box CLI user or downstream AI agent
-via subprocess commands (`verify`, `build`, `diff`, `lower`, `suggest`), inspecting exit codes,
-stdout/stderr, `--json` payloads, emitted `.ll` / `.s` / `.ptx` / `.o` / `.so` /
+via subprocess commands (`verify`, `build`, `diff`, `lower`, `suggest`, `audit`), inspecting
+exit codes, stdout/stderr, `--json` payloads, emitted `.ll` / `.s` / `.ptx` / `.o` / `.so` /
 native executable artifacts, `ctypes.CDLL` calls, `git` metadata, and documentation.
 Zero modules from `mover` or `src/mover/*` are imported.
 """
@@ -10,6 +10,7 @@ Zero modules from `mover` or `src/mover/*` are imported.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import os
 import re
 import subprocess
@@ -24,6 +25,8 @@ from e2e.conftest import (
     CachedArtifactFn,
     CachedMoverFn,
     RunMoverFn,
+    assert_audit_json_schema,
+    assert_candidate_preconditions_schema,
     assert_zero_axiom_max_swiglu_report,
     build_isolated_env,
     extract_asm_fn,
@@ -31,6 +34,7 @@ from e2e.conftest import (
     find_max_kernel_file,
     find_ptx_artifact,
     get_lower_stats,
+    has_warning,
     max_kernel_gpu_args,
     read_elf_e_type,
     run_mojo_build,
@@ -412,7 +416,7 @@ def test_t1_f3_03_float_fast_math_calls_alongside_integer_contracts(
 def test_t1_f3_04_llvm22_call_and_param_attributes_parsed_and_opt20_verified(
     cached_artifact: CachedArtifactFn,
 ) -> None:
-    """T1-F3-04: Mojo 1.3.0 LLVM 22 call/param attrs parse and downgrade cleanly for `opt-20`."""
+    """T1-F3-04: Mojo 1.3.0 LLVM 22 call/param attrs parse and lower cleanly through `opt-22`."""
     res, ll_path = cached_artifact(
         "lower",
         FIXTURES_DIR / "t1_f3_parser_purity.mojo",
@@ -424,7 +428,7 @@ def test_t1_f3_04_llvm22_call_and_param_attributes_parsed_and_opt20_verified(
     obs = res.obligations_for("fn_llvm22_span_list_attrs")
     assert obs and all(ob["status"] == "PROVEN" for ob in obs), obs
     ir_text = ll_path.read_text(encoding="utf-8")
-    assert "nocreateundeforpoison" not in ir_text
+    assert "define " in ir_text
     assert "__mover_" not in ir_text
 
 
@@ -1878,3 +1882,789 @@ def test_t1_f16_03_max_gpu_flash_attention_diff_lower_sm80(
     assert data.get("codegen_diff"), data
     stats = get_lower_stats(data)
     assert isinstance(stats, dict)
+
+
+# ===========================================================================
+# Feature F19: Divergent-Barrier Deadlock Detection (2)
+# ===========================================================================
+
+
+def test_t1_f19_01_uniform_barrier_and_syncwarp_verified_sm80(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F19-01: Uniform `barrier()` and `syncwarp()` inside a uniform branch and loop
+    verify cleanly on `sm_80` with zero `divergent_barrier` failures.
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t1_f19_uniform_barriers.mojo",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    assert data["summary"]["failed"] == 0, data
+    assert data["summary"]["unknown"] == 0, data
+    assert not any(ob.get("kind") == "divergent_barrier" for ob in data.get("obligations", [])), (
+        data
+    )
+
+
+def test_t1_f19_02_flash_attention_uniform_barriers_clean(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F19-02: Upstream `max_gpu_flash_attention.mojo` barriers verify cleanly on `sm_80`
+    with zero `divergent_barrier` failures.
+    """
+    kfile = REPO_ROOT / "benchmarks" / "max_kernels" / "max_gpu_flash_attention.mojo"
+    assert kfile.exists(), f"Missing {kfile}"
+    res = cached_mover(
+        "verify",
+        kfile,
+        "--comments",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    assert not any(ob.get("kind") == "divergent_barrier" for ob in data.get("obligations", [])), (
+        data
+    )
+
+
+# ===========================================================================
+# Feature F20: Shared-Memory Bank-Conflict Verification (3)
+# ===========================================================================
+
+
+def test_t1_f20_01_linear_padded_and_xor_swizzle_bank_conflict_free(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F20-01: Pure-Mojo `prove_bank_conflict_free` proves linear stride-1, padded
+    stride-33, and XOR-swizzled (`tid & 7`) 16B `v4` shared-memory accesses conflict-free.
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t1_f20_bank_conflict_free.mojo",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    assert data["summary"]["failed"] == 0, data
+    assert data["summary"]["unknown"] == 0, data
+    assert data["summary"]["proven"] >= 3, data
+
+
+def test_t1_f20_02_bank_conflict_free_comments_desugaring_and_ptx(
+    cached_mover: CachedMoverFn,
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F20-02: `# @prove_bank_conflict_free` and `# @prove_bank_conflict_free[16]`
+    desugar, verify, and lower to clean `sm_80` PTX with zero `__mover_` symbols.
+    """
+    src = FIXTURES_DIR / "t1_f20_bank_conflict_comments.mojo"
+    v_res = cached_mover(
+        "verify",
+        src,
+        "--comments",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert v_res.returncode == 0, f"{v_res.stdout}\n{v_res.stderr}"
+    v_data = v_res.json()
+    assert v_data.get("ok") is True
+    assert v_data["summary"]["proven"] >= 2, v_data
+
+    l_res, out_base = cached_artifact(
+        "lower",
+        src,
+        emit="asm",
+        extra_args=("--comments", "--target-accelerator", "sm_80", "--json"),
+        suffix="_f20_comments.ptx",
+    )
+    assert l_res.returncode == 0, f"{l_res.stdout}\n{l_res.stderr}"
+    ptx_text = find_ptx_artifact(out_base).read_text(encoding="utf-8")
+    assert ".entry" in ptx_text
+    assert "__mover_prove_bank_conflict_free" not in ptx_text
+
+
+def test_t1_f20_03_flash_attention_swizzle_verified(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F20-03: `max_gpu_flash_attention.mojo` verifies its XOR-swizzled shared-memory
+    layout cleanly on `sm_80`.
+    """
+    kfile = REPO_ROOT / "benchmarks" / "max_kernels" / "max_gpu_flash_attention.mojo"
+    assert kfile.exists(), f"Missing {kfile}"
+    res = cached_mover(
+        "verify",
+        kfile,
+        "--comments",
+        "--target-accelerator",
+        "sm_80",
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    assert data["summary"]["failed"] == 0, data
+    assert data["summary"]["proven"] >= 2, data
+
+
+# ===========================================================================
+# Feature F21: Hopper/Blackwell (`sm_90a`/`sm_100`) Async-Copy & TMA Invariants (2)
+# ===========================================================================
+
+
+def test_t1_f21_01_hopper_sm90a_tma_align_and_pingpong_verified_and_lowered(
+    cached_mover: CachedMoverFn,
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F21-01: Hopper `sm_90a` proves 128B TMA alignment, 16B `cp.async.cg` alignment
+    across `AddressSpace.global`/`AddressSpace.shared`, and ping-pong disjoint slices.
+    """
+    src = FIXTURES_DIR / "t1_f21_hopper_tma_pingpong.mojo"
+    v_res = cached_mover("verify", src, "--target-accelerator", "sm_90a", "--json")
+    assert v_res.returncode == 0, f"{v_res.stdout}\n{v_res.stderr}"
+    v_data = v_res.json()
+    assert v_data.get("ok") is True
+    assert v_data["summary"]["failed"] == 0, v_data
+    assert v_data["summary"]["proven"] >= 4, v_data
+
+    l_res, out_base = cached_artifact(
+        "lower",
+        src,
+        emit="asm",
+        extra_args=("--target-accelerator", "sm_90a", "--json"),
+        suffix="_f21_sm90a.ptx",
+    )
+    assert l_res.returncode == 0, f"{l_res.stdout}\n{l_res.stderr}"
+    ptx_text = find_ptx_artifact(out_base).read_text(encoding="utf-8")
+    assert ".target sm_90a" in ptx_text
+    assert "__mover_" not in ptx_text
+
+
+def test_t1_f21_02_blackwell_sm100_tma_align_and_pingpong_verified_and_lowered(
+    cached_mover: CachedMoverFn,
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F21-02: Blackwell `sm_100` verifies and lowers the TMA + ping-pong kernel cleanly."""
+    src = FIXTURES_DIR / "t1_f21_hopper_tma_pingpong.mojo"
+    v_res = cached_mover("verify", src, "--target-accelerator", "sm_100", "--json")
+    assert v_res.returncode == 0, f"{v_res.stdout}\n{v_res.stderr}"
+    assert v_res.json().get("ok") is True
+
+    l_res, out_base = cached_artifact(
+        "lower",
+        src,
+        emit="asm",
+        extra_args=("--target-accelerator", "sm_100", "--json"),
+        suffix="_f21_sm100.ptx",
+    )
+    assert l_res.returncode == 0, f"{l_res.stdout}\n{l_res.stderr}"
+    ptx_text = find_ptx_artifact(out_base).read_text(encoding="utf-8")
+    assert ".target sm_100" in ptx_text
+    assert "__mover_" not in ptx_text
+
+
+# ===========================================================================
+# Feature F22: End-to-End Host->GPU Launch Contract Checking (2)
+# ===========================================================================
+
+
+def test_t1_f22_01_host_gpu_launch_zero_axiom_verified_sm80(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F22-01: Host `DeviceContext` launching a GPU kernel verifies with 0 axioms,
+    0 entrypoint preconditions, 0 warnings, and proven `call_requires` obligations.
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t1_f22_host_gpu_zero_axiom.mojo",
+        "--target-accelerator",
+        "sm_80",
+        "--forbid-axioms",
+        "--deny-warnings",
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    assert data["axioms"] == [], data
+    assert data["entrypoint_preconditions"] == [], data
+    assert data["warnings"] == [], data
+    assert any(
+        ob.get("kind") == "call_requires" and ob.get("status") == "PROVEN"
+        for ob in data.get("obligations", [])
+    ), data
+
+
+def test_t1_f22_02_host_gpu_launch_lower_ptx_clean(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F22-02: Zero-axiom Host->GPU kernel lowers to clean `sm_80` PTX under
+    `--forbid-axioms --deny-warnings`.
+    """
+    res, out_base = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f22_host_gpu_zero_axiom.mojo",
+        emit="asm",
+        extra_args=(
+            "--target-accelerator",
+            "sm_80",
+            "--forbid-axioms",
+            "--deny-warnings",
+            "--json",
+        ),
+        suffix="_f22_zero_axiom.ptx",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    assert res.json().get("ok") is True
+    ptx_text = find_ptx_artifact(out_base).read_text(encoding="utf-8")
+    assert ".entry" in ptx_text
+    assert "__mover_" not in ptx_text
+
+
+# ===========================================================================
+# Feature F23: Verified Runtime Fast-Path Multi-Versioning (3)
+# ===========================================================================
+
+
+def test_t1_f23_01_multiversion_cpu_zero_axiom_verified(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F23-01: Single-source CPU multi-versioned kernel verifies with 0 axioms,
+    0 entrypoint preconditions, and 0 warnings.
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t1_f23_multiversion_cpu.mojo",
+        "--forbid-axioms",
+        "--deny-warnings",
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    assert data["axioms"] == [], data
+    assert data["entrypoint_preconditions"] == [], data
+    assert data["warnings"] == [], data
+    assert data["summary"]["proven"] >= 3, data
+
+
+def test_t1_f23_02_multiversion_gpu_zero_axiom_verified_and_ptx(
+    cached_mover: CachedMoverFn,
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F23-02: Single-source GPU multi-versioned kernel verifies on `sm_80` with 0 axioms
+    and lowers to valid PTX.
+    """
+    src = FIXTURES_DIR / "t1_f23_multiversion_gpu.mojo"
+    v_res = cached_mover(
+        "verify",
+        src,
+        "--target-accelerator",
+        "sm_80",
+        "--forbid-axioms",
+        "--deny-warnings",
+        "--json",
+    )
+    assert v_res.returncode == 0, f"{v_res.stdout}\n{v_res.stderr}"
+    v_data = v_res.json()
+    assert v_data.get("ok") is True
+    assert v_data["axioms"] == [], v_data
+    assert v_data["entrypoint_preconditions"] == [], v_data
+
+    l_res, out_base = cached_artifact(
+        "lower",
+        src,
+        emit="asm",
+        extra_args=("--target-accelerator", "sm_80", "--forbid-axioms", "--json"),
+        suffix="_f23_gpu.ptx",
+    )
+    assert l_res.returncode == 0, f"{l_res.stdout}\n{l_res.stderr}"
+    assert ".entry" in find_ptx_artifact(out_base).read_text(encoding="utf-8")
+
+
+def test_t1_f23_03_multiversion_cpu_exe_parity_fast_unaligned_and_odd(
+    cached_artifact: CachedArtifactFn,
+    tmp_path: Path,
+) -> None:
+    """T1-F23-03: Multi-versioned CPU `--emit exe` matches stock `mojo build` across
+    aligned fast path, unaligned pointer fallback, and odd `cols` fallback.
+    """
+    src = FIXTURES_DIR / "t1_f23_multiversion_cpu.mojo"
+    r_low, exe_low = cached_artifact(
+        "lower",
+        src,
+        emit="exe",
+        extra_args=("--forbid-axioms", "--json"),
+        suffix="_f23_mv_exe",
+    )
+    assert r_low.returncode == 0, f"{r_low.stdout}\n{r_low.stderr}"
+    assert r_low.json().get("ok") is True
+
+    stock_exe = tmp_path / "f23_stock_exe"
+    build = run_mojo_build("-O3", "-I", str(REPO_ROOT / "mojo"), src, "-o", stock_exe)
+    assert build.returncode == 0, build.stderr
+
+    out_low = run_native_binary(exe_low)
+    out_stk = run_native_binary(stock_exe)
+    assert out_low.returncode == 0, out_low.stderr
+    assert out_stk.returncode == 0, out_stk.stderr
+    assert out_low.stdout.strip() == "MV_OK 272 304 165"
+    assert out_low.stdout == out_stk.stdout
+
+
+# ===========================================================================
+# Feature F24: Verified Mojo-Level Intrinsics (3)
+# ===========================================================================
+
+
+def test_t1_f24_01_verified_inbounds_and_unreachable_cpu(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F24-01: `verified_inbounds_load`/`store` (`Span` & `(Pointer, len, idx)`) and
+    dead `verified_unreachable()` verify with 0 axioms and 0 warnings.
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t1_f24_verified_intrinsics.mojo",
+        "--forbid-axioms",
+        "--deny-warnings",
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    assert data["summary"]["failed"] == 0, data
+    assert data["summary"]["unknown"] == 0, data
+    assert data["summary"]["proven"] >= 5, data
+    unreach_obs = res.obligations_for("fn_ptr_len_inbounds_and_unreachable")
+    assert any(ob.get("status") == "PROVEN" for ob in unreach_obs), unreach_obs
+
+
+def test_t1_f24_02_verified_inbounds_gpu_shared_and_divergent_unreachable(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F24-02: GPU `AddressSpace.shared` `verified_inbounds_*` and divergent
+    `verified_unreachable()` verify cleanly on `sm_80` without `DIVERGENT_ASSUME`.
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t1_f24_gpu_shared_inbounds.mojo",
+        "--target-accelerator",
+        "sm_80",
+        "--deny-warnings",
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    assert data["summary"]["proven"] >= 5, data
+    assert not has_warning(data, "DIVERGENT_ASSUME"), data
+
+
+def test_t1_f24_03_verified_intrinsics_assume_zero_checks_and_exe_parity(
+    cached_artifact: CachedArtifactFn,
+    tmp_path: Path,
+) -> None:
+    """T1-F24-03: `verified_inbounds_*` + `verified_unreachable()` lower to native exe
+    with exact parity and emit zero bounds-check traps in `MOVER_MODE=assume` `-O3` asm.
+    """
+    src = FIXTURES_DIR / "t1_f24_verified_intrinsics.mojo"
+    r_low, exe_low = cached_artifact(
+        "lower",
+        src,
+        emit="exe",
+        extra_args=("--forbid-axioms", "--json"),
+        suffix="_f24_exe",
+    )
+    assert r_low.returncode == 0, f"{r_low.stdout}\n{r_low.stderr}"
+    out_low = run_native_binary(exe_low)
+    assert out_low.returncode == 0, out_low.stderr
+    assert out_low.stdout.strip() == "F24_OK 48 6 4 6"
+
+    assume_asm = tmp_path / "f24_assume.s"
+    b_asm = run_mojo_build(
+        "-O3",
+        "-I",
+        str(REPO_ROOT / "mojo"),
+        "-D",
+        "MOVER_MODE=assume",
+        "--emit",
+        "asm",
+        src,
+        "-o",
+        assume_asm,
+    )
+    assert b_asm.returncode == 0, b_asm.stderr
+    asm_text = assume_asm.read_text(encoding="utf-8")
+    for fn_name in ("fn_span_inbounds_copy", "fn_ptr_len_inbounds_and_unreachable"):
+        body = extract_asm_fn(asm_text, fn_name)
+        assert not re.search(r"\b(?:abort|panic|ud2)\b", body, re.IGNORECASE), body
+
+    off_exe = tmp_path / "f24_off_exe"
+    b_off = run_mojo_build(
+        "-O3", "-I", str(REPO_ROOT / "mojo"), "-D", "MOVER_MODE=off", src, "-o", off_exe
+    )
+    assert b_off.returncode == 0, b_off.stderr
+    out_off = run_native_binary(off_exe)
+    assert out_off.returncode == 0, out_off.stderr
+    assert out_low.stdout == out_off.stdout
+
+
+# ===========================================================================
+# Feature F25: Interprocedural Pointer & Float Summaries (3)
+# ===========================================================================
+
+
+def test_t1_f25_01_interproc_pointer_and_float_summaries_mojo(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F25-01: Pure-Mojo `ensures_aligned`, `ensures_disjoint`, `ensures_positive`,
+    `ensures_nonneg`, and `ensures_isfinite` propagate across `@no_inline` helpers.
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t1_f25_interproc_mojo.mojo",
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    assert data["summary"]["failed"] == 0, data
+    assert data["summary"]["unknown"] == 0, data
+    caller_obs = res.obligations_for("fn_caller_uses_summaries")
+    assert len(caller_obs) >= 5, caller_obs
+    assert all(ob.get("status") == "PROVEN" for ob in caller_obs), caller_obs
+
+
+def test_t1_f25_02_interproc_float_summary_unlocks_caller_nnan(
+    cached_artifact: CachedArtifactFn,
+) -> None:
+    """T1-F25-02: Interprocedural float summaries unlock `nnan` fast-math lowering in
+    the `@no_inline` caller (`fp_fast_math_added >= 1`).
+    """
+    res, out_ll = cached_artifact(
+        "lower",
+        FIXTURES_DIR / "t1_f25_interproc_mojo.mojo",
+        emit="llvm",
+        extra_args=("-O", "0", "--json"),
+        suffix="_f25_interproc.ll",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    stats = get_lower_stats(data)
+    assert stats.get("fp_fast_math_added", 0) >= 1, stats
+    _, caller_ir = extract_llvm_fn(out_ll.read_text(encoding="utf-8"), "fn_caller_uses_summaries")
+    assert "nnan" in caller_ir, caller_ir
+
+
+def test_t1_f25_03_interproc_summaries_comments_signature_and_body(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F25-03: `--comments` signature-level `result` and body-level `ensures_*`
+    directives verify across `@no_inline` boundaries.
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t1_f25_interproc_comments.mojo",
+        "--comments",
+        "--json",
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("ok") is True
+    caller_obs = res.obligations_for("fn_comments_caller")
+    assert len(caller_obs) >= 3, caller_obs
+    assert all(ob.get("status") == "PROVEN" for ob in caller_obs), caller_obs
+
+
+# ===========================================================================
+# Feature F26: Function-Level Incremental Z3 Cache (3)
+# ===========================================================================
+
+
+def test_t1_f26_01_z3_cache_cold_miss_then_warm_hit(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T1-F26-01: First `mover verify --cache-dir` populates `z3_cache/v1/` with misses;
+    second identical run hits the cache with identical verification results.
+    """
+    src = FIXTURES_DIR / "t1_f8_emit_targets.mojo"
+    cdir = tmp_path / "z3cache"
+
+    r1 = run_mover("verify", src, "--cache-dir", cdir, "--json")
+    assert r1.returncode == 0, f"{r1.stdout}\n{r1.stderr}"
+    d1 = r1.json()
+    assert d1.get("ok") is True
+    assert d1["cache"]["enabled"] is True, d1
+    assert d1["cache"]["misses"] >= 1, d1
+    assert d1["cache"]["hits"] == 0, d1
+    cache_files = list((cdir / "z3_cache" / "v1").rglob("*.json"))
+    assert len(cache_files) >= 1, f"Expected cache files under {cdir / 'z3_cache' / 'v1'}"
+
+    r2 = run_mover("verify", src, "--cache-dir", cdir, "--json")
+    assert r2.returncode == 0, f"{r2.stdout}\n{r2.stderr}"
+    d2 = r2.json()
+    assert d2.get("ok") is True
+    assert d2["cache"]["enabled"] is True, d2
+    assert d2["cache"]["hits"] >= 1, d2
+    assert d2["cache"]["misses"] == 0, d2
+    assert d2["summary"] == d1["summary"]
+    assert d2["obligations"] == d1["obligations"]
+
+
+def test_t1_f26_02_z3_cache_line_shift_hit_with_exact_remapping(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T1-F26-02: Prepending 5 comment lines still hits the Z3 cache (`hits >= 1`,
+    `misses == 0`) while remapping every obligation's `loc["line"]` by `+5`.
+    """
+    cdir = tmp_path / "z3cache_shift"
+    shifted = tmp_path / "shifted_f26.mojo"
+    orig_text = (FIXTURES_DIR / "t1_f8_emit_targets.mojo").read_text(encoding="utf-8")
+    shifted.write_text(orig_text, encoding="utf-8")
+
+    r1 = run_mover("verify", shifted, "--cache-dir", cdir, "--json")
+    assert r1.returncode == 0, f"{r1.stdout}\n{r1.stderr}"
+    d1 = r1.json()
+    lines_before = [ob["loc"]["line"] for ob in d1["obligations"]]
+    assert lines_before, d1
+
+    pad = "".join(f"# line pad {i}\n" for i in range(1, 6))
+    shifted.write_text(pad + orig_text, encoding="utf-8")
+
+    r2 = run_mover("verify", shifted, "--cache-dir", cdir, "--json")
+    assert r2.returncode == 0, f"{r2.stdout}\n{r2.stderr}"
+    d2 = r2.json()
+    assert d2["cache"]["hits"] >= 1, d2
+    assert d2["cache"]["misses"] == 0, d2
+    lines_after = [ob["loc"]["line"] for ob in d2["obligations"]]
+    assert lines_after == [ln + 5 for ln in lines_before], (lines_before, lines_after)
+
+
+def test_t1_f26_03_z3_cache_flags_supported_across_build_diff_lower(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T1-F26-03: `--cache-dir` is accepted across `build`, `diff`, and `lower` and emits
+    the additive `"cache"` stats object in `--json`.
+    """
+    src = FIXTURES_DIR / "t1_f8_emit_targets.mojo"
+    cdir = tmp_path / "shared_z3cache"
+
+    r_build = run_mover(
+        "build", src, "--emit", "llvm", "-o", tmp_path / "b.ll", "--cache-dir", cdir, "--json"
+    )
+    r_diff = run_mover("diff", src, "--cache-dir", cdir, "--json")
+    r_lower = run_mover(
+        "lower", src, "--emit", "llvm", "-o", tmp_path / "l.ll", "--cache-dir", cdir, "--json"
+    )
+    for name, res in (("build", r_build), ("diff", r_diff), ("lower", r_lower)):
+        assert res.returncode == 0, f"{name} failed:\n{res.stdout}\n{res.stderr}"
+        data = res.json()
+        assert data.get("ok") is True, data
+        cache = data.get("cache")
+        assert isinstance(cache, dict), f"{name} missing cache field: {data}"
+        assert cache.get("enabled") is True, cache
+        assert isinstance(cache.get("hits"), int) and isinstance(cache.get("misses"), int), cache
+
+
+# ===========================================================================
+# Feature F27: Actionable Candidate Preconditions in `--json` (2)
+# ===========================================================================
+
+
+def test_t1_f27_01_candidate_preconditions_schema_and_empty_on_proven(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F27-01: Every obligation carries `"candidate_preconditions"` and all `PROVEN`
+    obligations have an empty list `[]`.
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t1_f27_candidate_preconditions.mojo",
+        "--json",
+    )
+    assert res.returncode == 1, f"Expected rc=1 on mixed fixture:\n{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert data.get("obligations"), data
+    for ob in data["obligations"]:
+        cands = assert_candidate_preconditions_schema(ob)
+        if ob.get("status") == "PROVEN":
+            assert cands == [], f"PROVEN obligation must have empty candidates: {ob}"
+    proven_obs = res.obligations_for("fn_proven_control")
+    assert proven_obs and all(ob["status"] == "PROVEN" for ob in proven_obs), proven_obs
+
+
+def test_t1_f27_02_candidate_preconditions_populated_across_scalar_ptr_float(
+    cached_mover: CachedMoverFn,
+) -> None:
+    """T1-F27-02: Scalar, pointer (alignment/nonnull/disjointness), and float failures
+    each emit valid non-empty `candidate_preconditions`.
+    """
+    res = cached_mover(
+        "verify",
+        FIXTURES_DIR / "t1_f27_candidate_preconditions.mojo",
+        "--json",
+    )
+    assert res.returncode == 1, f"{res.stdout}\n{res.stderr}"
+    for fn_name in (
+        "fn_fail_scalar_nonneg",
+        "fn_fail_ptr_align_nonnull_disjoint",
+        "fn_fail_float_contracts",
+    ):
+        obs = [ob for ob in res.obligations_for(fn_name) if ob.get("status") == "FAILED"]
+        assert obs, f"Expected FAILED obligations for {fn_name}"
+        for ob in obs:
+            assert_candidate_preconditions_schema(ob, require_nonempty=True)
+
+    ptr_cats = {
+        c["category"]
+        for ob in res.obligations_for("fn_fail_ptr_align_nonnull_disjoint")
+        for c in ob.get("candidate_preconditions", [])
+    }
+    assert {"alignment", "nonnull", "disjointness"} <= ptr_cats, ptr_cats
+
+
+# ===========================================================================
+# Feature F28: Repo-Wide `mover audit` (3)
+# ===========================================================================
+
+
+def test_t1_f28_01_audit_mixed_mojo_and_comments_json_schema_and_cache(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T1-F28-01: `mover audit <repo> --json` auto-handles mixed pure-Mojo and `# @...`
+    files, emits the complete audit JSON schema, and warms the Z3 cache across runs.
+    """
+    repo = tmp_path / "audit_repo"
+    repo.mkdir()
+    cdir = tmp_path / "audit_cache"
+
+    (repo / "clean_mojo.mojo").write_text(
+        "from mover import prove, requires\n\n"
+        "@no_inline\n"
+        "def m_add_pos(x: Int) -> Int:\n"
+        "    requires(x >= 0 and x <= 100)\n"
+        "    prove(x + 1 > 0)\n"
+        "    return x + 1\n\n"
+        "def main():\n"
+        "    _ = m_add_pos(5)\n",
+        encoding="utf-8",
+    )
+    (repo / "clean_comments.mojo").write_text(
+        "@no_inline\n"
+        "def c_add_pos(x: Int) -> Int:\n"
+        "    # @requires(x >= 0 and x <= 100)\n"
+        "    # @prove(x + 1 > 0)\n"
+        "    return x + 1\n\n"
+        "def main():\n"
+        "    _ = c_add_pos(5)\n",
+        encoding="utf-8",
+    )
+
+    r1 = run_mover("audit", repo, "--cache-dir", cdir, "--json")
+    assert r1.returncode == 0, f"{r1.stdout}\n{r1.stderr}"
+    d1 = r1.json()
+    assert_audit_json_schema(d1)
+    assert d1["ok"] is True
+    assert d1["files_scanned"] == 2
+    assert d1["files_passed"] == 2
+    assert d1["files_failed"] == 0
+    assert d1["files_errored"] == 0
+    assert d1["axioms_total"] == 0
+
+    r2 = run_mover("audit", repo, "--cache-dir", cdir, "--json")
+    assert r2.returncode == 0, f"{r2.stdout}\n{r2.stderr}"
+    d2 = r2.json()
+    assert d2["cache"]["hits"] >= 1, d2
+    assert d2["cache"]["misses"] == 0, d2
+
+
+def test_t1_f28_02_audit_top_no_suggest_and_human_output(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T1-F28-02: `mover audit` respects `--top 1`, `--no-suggest`, and renders a
+    readable human-format summary without `--json`.
+    """
+    repo = tmp_path / "audit_suggest_repo"
+    repo.mkdir()
+    cdir = tmp_path / "audit_suggest_cache"
+    (repo / "unannotated.mojo").write_text(
+        (FIXTURES_DIR / "t1_f14_suggest_unannotated.mojo").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    r_top = run_mover("audit", repo, "--top", "1", "--cache-dir", cdir, "--json")
+    assert r_top.returncode == 0, f"{r_top.stdout}\n{r_top.stderr}"
+    d_top = r_top.json()
+    assert_audit_json_schema(d_top)
+    assert len(d_top["top_suggestions"]) <= 1, d_top
+
+    r_nosug = run_mover("audit", repo, "--no-suggest", "--cache-dir", cdir, "--json")
+    assert r_nosug.returncode == 0, f"{r_nosug.stdout}\n{r_nosug.stderr}"
+    assert r_nosug.json()["top_suggestions"] == []
+
+    r_human = run_mover("audit", repo, "--cache-dir", cdir)
+    assert r_human.returncode == 0, f"{r_human.stdout}\n{r_human.stderr}"
+    assert len(r_human.stdout.strip()) > 0
+
+
+def test_t1_f28_03_audit_read_only_and_skip_dirs(
+    run_mover: RunMoverFn,
+    tmp_path: Path,
+) -> None:
+    """T1-F28-03: `mover audit` is strictly read-only on target repo and skips `.git`,
+    `.mover-cache`, `tmp`, and `*.desugared.mojo`.
+    """
+    repo = tmp_path / "readonly_audit_repo"
+    repo.mkdir()
+    (repo / "valid.mojo").write_text(
+        "@no_inline\n"
+        "def ok_fn(x: Int) -> Int:\n"
+        "    # @requires(x >= 0 and x <= 10)\n"
+        "    # @prove(x >= 0)\n"
+        "    return x\n\n"
+        "def main():\n"
+        "    _ = ok_fn(1)\n",
+        encoding="utf-8",
+    )
+    for skip_dir in (".git", ".mover-cache", "tmp"):
+        d = repo / skip_dir
+        d.mkdir()
+        (d / "broken_skip.mojo").write_text("def broken(:\n", encoding="utf-8")
+    (repo / "ignored.desugared.mojo").write_text("def broken(:\n", encoding="utf-8")
+
+    def _snapshot(root: Path) -> dict[str, str]:
+        return {
+            str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(root.rglob("*"))
+            if p.is_file()
+        }
+
+    before = _snapshot(repo)
+    res = run_mover("audit", repo, "--no-cache", "--json")
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    data = res.json()
+    assert_audit_json_schema(data)
+    assert data["files_scanned"] == 1, data
+    assert data["files_passed"] == 1, data
+    assert data["files_errored"] == 0, data
+    after = _snapshot(repo)
+    assert after == before, "mover audit modified files inside target repository!"

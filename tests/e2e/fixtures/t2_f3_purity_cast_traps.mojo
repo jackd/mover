@@ -14,7 +14,9 @@ def pure_helper_warns(x: Int) abi("C") -> Int:
 @export("fn_opaque_ptr_unaligned")
 @no_inline
 def fn_opaque_ptr_unaligned(raw_addr: Int) abi("C") -> Int:
-    var p = Pointer[Float32, MutAnyOrigin](unsafe_from_address=raw_addr)
+    var p = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=1).unsafe_offset(
+        raw_addr
+    )
     prove_aligned[16](p)
     prove_nonnull(p)
     return raw_addr
