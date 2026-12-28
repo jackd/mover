@@ -103,10 +103,18 @@ def analyze_pure_fn_assumes(fn: VIRFunction) -> list[DivergenceWarning]:
     for blk in fn.blocks:
         for inst in blk.instructions:
             if isinstance(inst, ContractInst):
+                if inst.kind == "unreachable" or not inst.emits_assume:
+                    continue
                 if first_assume_inst is None:
                     first_assume_inst = inst
             elif isinstance(inst, PtrContractInst):
-                if inst.kind in ("requires_disjoint_slices", "prove_disjoint_slices"):
+                if not inst.emits_assume or inst.kind in (
+                    "ensures_aligned",
+                    "ensures_disjoint",
+                    "requires_disjoint_slices",
+                    "prove_disjoint_slices",
+                    "prove_bank_conflict_free",
+                ):
                     continue
                 if first_assume_inst is None:
                     first_assume_inst = inst

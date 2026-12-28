@@ -416,19 +416,28 @@ def _rewrite_mover_marker_call(
         "__mover_divergent",
         "__mover_ensures",
         "__mover_invariant",
-        "__mover_requires_disjoint_slices",
-        "__mover_prove_disjoint_slices",
+        "__mover_unreachable",
+        "__mover_prove_noassume",
     ) or callee.startswith(
         (
             _GPU_HW_AXIOM_HEX_PREFIX,
+            "__mover_prove_aligned_noassume",
+            "__mover_ensures_aligned",
+            "__mover_ensures_disjoint",
+            "__mover_requires_disjoint_slices",
+            "__mover_prove_disjoint_slices",
+            "__mover_prove_bank_conflict_free",
             "__mover_requires_isfinite",
             "__mover_prove_isfinite",
+            "__mover_ensures_isfinite",
             "__mover_axiom_isfinite",
             "__mover_requires_positive",
             "__mover_prove_positive",
+            "__mover_ensures_positive",
             "__mover_axiom_positive",
             "__mover_requires_nonneg",
             "__mover_prove_nonneg",
+            "__mover_ensures_nonneg",
             "__mover_axiom_nonneg",
         )
     ):
@@ -466,6 +475,7 @@ def _rewrite_mover_marker_call(
     # On host modules, skip if the parameter already carries an equal-or-stronger `align` attr.
     if (
         callee in ("__mover_requires_aligned", "__mover_prove_aligned")
+        or callee.startswith("__mover_requires_aligned_as")
         or callee.startswith("__mover_prove_aligned_as")
         or callee.startswith("__mover_axiom_aligned")
     ) and len(args) == 2:

@@ -24,6 +24,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
+from mover.diagnostics import (
+    build_candidate_preconditions,
+    extract_mojo_param_names,
+    read_source_line,
+)
 from mover.llvm_parser import _parse_float_literal, normalize_local_ssa_name
 from mover.vir import (
     BasicBlock,
@@ -39,12 +44,14 @@ from mover.vir import (
     FPContractInst,
     FPUnaryInst,
     GepInst,
+    InsertValueInst,
     Instruction,
     IntrinsicInst,
     ObligationResult,
     Operand,
     PhiInst,
     PtrContractInst,
+    RetTerm,
     SelectInst,
     SourceLoc,
     UnknownInst,
@@ -177,11 +184,13 @@ def fp_contract_req_kind(kind: str) -> FPReqKind:
     return "nonneg"
 
 
-def fp_contract_role(kind: str) -> Literal["requires", "prove", "axiom"]:
+def fp_contract_role(kind: str) -> Literal["requires", "prove", "axiom", "ensures"]:
     if kind.startswith("requires_"):
         return "requires"
     if kind.startswith("prove_"):
         return "prove"
+    if kind.startswith("ensures_"):
+        return "ensures"
     return "axiom"
 
 
@@ -196,6 +205,16 @@ class FPRequiresSummary:
     loc: SourceLoc | None = None
 
 
+@dataclass(frozen=True)
+class FPEnsuresSummary:
+    """Verified floating-point postconditions for interprocedural propagation."""
+
+    return_val_state: FPState = TOP
+    return_ptr_state: FPState = TOP
+    return_ptr_ty: str | None = None
+    param_ptr_ensures: tuple[tuple[int, FPState, str | None], ...] = ()
+
+
 @dataclass
 class FPAnalysisResult:
     """Result of running the IEEE-754 abstract-interpretation pass on a function."""
@@ -203,6 +222,7 @@ class FPAnalysisResult:
     obligations: list[ObligationResult] = field(default_factory=list)
     axioms: list[tuple[str, SourceLoc | None, str]] = field(default_factory=list)
     fp_fast_math_flags: dict[int, tuple[str, ...]] = field(default_factory=dict)
+    fp_ensures: FPEnsuresSummary | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -314,6 +334,13 @@ def _trace_ptr_root(ssa: str, def_map: dict[str, Instruction], *, max_depth: int
         if isinstance(inst, ExtractValueInst) and inst.indices == (0,) and inst.agg.var:
             cur = normalize_local_ssa_name(inst.agg.var)
             continue
+        if isinstance(inst, InsertValueInst):
+            if inst.indices == (0,) and inst.val.var:
+                cur = normalize_local_ssa_name(inst.val.var)
+                continue
+            if inst.indices != (0,) and inst.agg.var:
+                cur = normalize_local_ssa_name(inst.agg.var)
+                continue
         if isinstance(inst, PhiInst) and inst.incoming:
             roots: set[str] = set()
             ok = True
@@ -928,23 +955,74 @@ def analyze_function_fp(
     disjoint_ptr_pairs: set[tuple[str, str]],
     callee_fp_requires: dict[str, list[FPRequiresSummary]],
     callee_written_params: dict[str, set[int] | None] | None = None,
+    callee_fp_ensures: dict[str, FPEnsuresSummary] | None = None,
+    failed_z3_call_sites: set[int] | None = None,
+    gpu_launch_sites: dict[int, list[tuple[str, tuple[Operand, ...]]]] | None = None,
     query_int_sign: IntSignQuery | None = None,
     norm_loc: Callable[[SourceLoc | None], SourceLoc | None] | None = None,
 ) -> FPAnalysisResult:
     """Run sound IEEE-754 abstract interpretation on `fn`.
 
-    Returns obligations (`prove_*` and `call_requires`), `axiom_*` records, and
-    proven per-instruction `fp_fast_math_flags` (`ir_line -> ("nnan", ...)`).
+    Returns obligations (`prove_*`, `ensures_*`, and `call_requires`), `axiom_*` records,
+    proven per-instruction `fp_fast_math_flags` (`ir_line -> ("nnan", ...)`), and
+    verified interprocedural `fp_ensures` summary.
     """
     result = FPAnalysisResult()
     if not fn.blocks:
         return result
+
+    param_to_idx: dict[str, int] = {
+        normalize_local_ssa_name(p.name): idx for idx, p in enumerate(fn.params)
+    }
+    fn_norm_loc = norm_loc(fn.loc) if norm_loc else fn.loc
+    mojo_param_names = extract_mojo_param_names(fn_norm_loc)
+    param_ssa_to_mojo: dict[str, str] = {
+        normalize_local_ssa_name(p.name): mojo_param_names[idx]
+        for idx, p in enumerate(fn.params)
+        if idx < len(mojo_param_names)
+    }
+    has_val_ensures = False
+    ensured_param_ptrs: set[int] = set()
+    ensured_ptr_roots: set[str] = set()
+    saw_any_ensures = False
 
     bmap = fn.block_map()
     def_map = _build_def_map(fn)
     rpo, preds = _compute_rpo(fn)
     if not rpo:
         return result
+
+    def _resolve_fp_var_name(op: Operand, *, is_ptr: bool, loc: SourceLoc | None) -> str | None:
+        if op.var:
+            if is_ptr:
+                root = _trace_ptr_root(op.var, def_map)
+                if root in param_ssa_to_mojo:
+                    return param_ssa_to_mojo[root]
+            else:
+                ssa = normalize_local_ssa_name(op.var)
+                if ssa in param_ssa_to_mojo:
+                    return param_ssa_to_mojo[ssa]
+                def_inst = def_map.get(ssa)
+                if isinstance(def_inst, CastInst) and def_inst.op in ("fpext", "fptrunc"):
+                    if def_inst.val.var:
+                        inner = normalize_local_ssa_name(def_inst.val.var)
+                        if inner in param_ssa_to_mojo:
+                            return param_ssa_to_mojo[inner]
+                elif isinstance(def_inst, UnknownInst):
+                    m_ld = _FP_LOAD_PTR_RE.search(def_inst.raw)
+                    if m_ld:
+                        root = _trace_ptr_root(m_ld.group(1), def_map)
+                        if root in param_ssa_to_mojo:
+                            return param_ssa_to_mojo[root]
+        snip = read_source_line(loc)
+        if snip:
+            m_sn = re.search(
+                r"(?:prove|ensures)_(?:isfinite|positive|nonneg)\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)",
+                snip,
+            )
+            if m_sn:
+                return m_sn.group(1)
+        return None
 
     # Entry-proven disjoint pairs (e.g., from `param_noalias`). Local
     # `requires_disjoint`/`axiom_disjoint` contracts are tracked flow-sensitively
@@ -1044,30 +1122,64 @@ def analyze_function_fp(
                         var = normalize_local_ssa_name(inst.val.var)
                         cur = val_env.get(var, TOP)
                         val_env[var] = meet_fp_state(cur, req_state)
-                elif role == "prove" and emit_outputs:
+                elif role in ("prove", "ensures") and emit_outputs:
+                    nonlocal has_val_ensures, saw_any_ensures
                     if inst.is_ptr_elems:
-                        actual = (
-                            ptr_env.get(_trace_ptr_root(inst.val.var, def_map), TOP)
-                            if inst.val.var
-                            else TOP
-                        )
+                        ptr_root = _trace_ptr_root(inst.val.var, def_map) if inst.val.var else None
+                        actual = ptr_env.get(ptr_root, TOP) if ptr_root is not None else TOP
                     else:
+                        ptr_root = None
                         actual = _eval_operand(inst.val, val_env)
                     ok = fp_state_satisfies(actual, req_state)
+                    ob_kind: Literal["prove", "ensures"] = (
+                        "ensures" if role == "ensures" else "prove"
+                    )
+                    detail = (
+                        f"{inst.kind}({inst.val}) proven"
+                        if ok
+                        else f"{inst.kind}({inst.val}) failed: "
+                        f"abstract state {actual} does not satisfy {req}"
+                    )
+                    if ok:
+                        fp_hint = None
+                        fp_cands = ()
+                    else:
+                        var_name = _resolve_fp_var_name(inst.val, is_ptr=inst.is_ptr_elems, loc=loc)
+                        target_lbl = f"`{var_name}`" if var_name else f"`{inst.val}`"
+                        fp_hint = (
+                            f"Floating-point value {target_lbl} could not be proven `{req}` "
+                            f"(state: {actual}); add `requires_{req}({var_name or 'x'})` "
+                            "or guard against NaN/Inf/sign before use."
+                        )
+                        fp_cands = build_candidate_preconditions(
+                            status="FAILED",
+                            kind=ob_kind,
+                            detail=detail,
+                            counterexample={},
+                            source_snippet=read_source_line(loc),
+                            fp_req_kind=req,
+                            fp_var_name=var_name,
+                        )
                     result.obligations.append(
                         ObligationResult(
-                            kind="prove",
+                            kind=ob_kind,
                             function=fn_display_name,
                             loc=loc,
                             status="PROVEN" if ok else "FAILED",
-                            detail=(
-                                f"{inst.kind}({inst.val}) proven"
-                                if ok
-                                else f"{inst.kind}({inst.val}) failed: "
-                                f"abstract state {actual} does not satisfy {req}"
-                            ),
+                            detail=detail,
+                            hint=fp_hint,
+                            candidate_preconditions=fp_cands,
                         )
                     )
+                    if role == "ensures":
+                        saw_any_ensures = True
+                        if not inst.is_ptr_elems:
+                            has_val_ensures = True
+                        elif ptr_root is not None:
+                            ensured_ptr_roots.add(ptr_root)
+                            p_idx = param_to_idx.get(ptr_root)
+                            if p_idx is not None:
+                                ensured_param_ptrs.add(p_idx)
                 continue
 
             if isinstance(inst, ContractInst) and inst.kind in ("requires", "axiom"):
@@ -1147,36 +1259,96 @@ def analyze_function_fp(
 
             if isinstance(inst, CallInst):
                 # 1) Interprocedural float precondition checks (`call_requires`).
-                if emit_outputs and inst.callee in callee_fp_requires:
+                #    Evaluate in both fixed-point and final passes so `fp_reqs_ok`
+                #    gates `callee_fp_ensures` propagation monotonically.
+                fp_reqs_ok = True
+                fp_targets: list[tuple[str, tuple[Operand, ...]]] = (
+                    list(gpu_launch_sites[id(inst)])
+                    if (gpu_launch_sites is not None and id(inst) in gpu_launch_sites)
+                    else [(inst.callee, inst.args)]
+                )
+                for target_callee, call_args in fp_targets:
+                    if target_callee not in callee_fp_requires:
+                        continue
                     loc = norm_loc(inst.loc) if norm_loc else inst.loc
-                    for req_sum in callee_fp_requires[inst.callee]:
-                        if req_sum.param_idx >= len(inst.args):
-                            continue
-                        arg = inst.args[req_sum.param_idx]
-                        if req_sum.is_ptr_elems:
-                            actual = (
-                                ptr_env.get(_trace_ptr_root(arg.var, def_map), TOP)
-                                if arg.var
-                                else TOP
-                            )
+                    for req_sum in callee_fp_requires[target_callee]:
+                        if req_sum.param_idx >= len(call_args):
+                            arg: Operand | None = None
+                            arg_str = f"param#{req_sum.param_idx}"
+                            actual = TOP
+                            ok = False
+                            fp_reqs_ok = False
                         else:
-                            actual = _eval_operand(arg, val_env)
-                        ok = fp_state_satisfies(actual, req_sum.required_state)
-                        result.obligations.append(
-                            ObligationResult(
-                                kind="call_requires",
-                                function=fn_display_name,
-                                loc=loc,
-                                status="PROVEN" if ok else "FAILED",
-                                detail=(
-                                    f"call to {inst.callee}: {req_sum.label}({arg}) proven"
-                                    if ok
-                                    else f"call to {inst.callee}: {req_sum.label}({arg}) failed "
-                                    f"(caller state {actual})"
-                                ),
-                                callee_loc=(norm_loc(req_sum.loc) if norm_loc else req_sum.loc),
+                            arg = call_args[req_sum.param_idx]
+                            arg_str = str(arg)
+                            if req_sum.is_ptr_elems:
+                                actual = (
+                                    ptr_env.get(_trace_ptr_root(arg.var, def_map), TOP)
+                                    if arg.var
+                                    else TOP
+                                )
+                            else:
+                                actual = _eval_operand(arg, val_env)
+                            ok = fp_state_satisfies(actual, req_sum.required_state)
+                            if not ok:
+                                fp_reqs_ok = False
+                        if emit_outputs:
+                            c_loc = norm_loc(req_sum.loc) if norm_loc else req_sum.loc
+                            c_snip = read_source_line(c_loc) if c_loc is not None else None
+                            if arg is None:
+                                detail = (
+                                    f"call to {target_callee}: {req_sum.label}({arg_str})"
+                                    f" failed (missing argument at index {req_sum.param_idx})"
+                                )
+                            elif ok:
+                                detail = (
+                                    f"call to {target_callee}: {req_sum.label}({arg_str}) proven"
+                                )
+                            else:
+                                detail = (
+                                    f"call to {target_callee}: {req_sum.label}({arg_str})"
+                                    f" failed (caller state {actual})"
+                                )
+                            if ok:
+                                fp_call_hint = None
+                                fp_call_cands = ()
+                            else:
+                                var_name = (
+                                    _resolve_fp_var_name(arg, is_ptr=req_sum.is_ptr_elems, loc=None)
+                                    if arg is not None
+                                    else None
+                                )
+                                req_kind = fp_contract_req_kind(req_sum.label)
+                                fp_call_hint = (
+                                    f"Caller does not establish `{target_callee}` float "
+                                    f"precondition `{req_sum.label}` (state: {actual}); "
+                                    f"add `requires_{req_kind}({var_name or 'x'})` or guard "
+                                    "before calling."
+                                )
+                                fp_call_cands = build_candidate_preconditions(
+                                    status="FAILED",
+                                    kind="call_requires",
+                                    detail=detail,
+                                    counterexample={},
+                                    callee_name=target_callee,
+                                    callee_snippet=c_snip,
+                                    source_snippet=read_source_line(loc),
+                                    fp_req_kind=req_kind,
+                                    fp_var_name=var_name,
+                                )
+                            result.obligations.append(
+                                ObligationResult(
+                                    kind="call_requires",
+                                    function=fn_display_name,
+                                    loc=loc,
+                                    status="PROVEN" if ok else "FAILED",
+                                    detail=detail,
+                                    callee_loc=c_loc,
+                                    callee_snippet=c_snip,
+                                    hint=fp_call_hint,
+                                    candidate_preconditions=fp_call_cands,
+                                )
                             )
-                        )
                 # 2) Aliasing soundness: a call that may mutate memory invalidates tracked
                 #    pointer element states unless it is a known pure/read-only LLVM
                 #    intrinsic or a memory intrinsic writing only to a proven-disjoint dst.
@@ -1221,6 +1393,34 @@ def analyze_function_fp(
                         # Any other call (including calls taking struct/Span args or
                         # opaque 0-arg mutators) may mutate aliased/escaped memory.
                         _clear_ptr_env()
+
+                # 3) Interprocedural verified FP postcondition propagation (`callee_fp_ensures`).
+                #    Applied strictly AFTER Step 2 write-param invalidation and gated on
+                #    callee verification (enforced by caller passing only verified summaries),
+                #    satisfied FP `call_requires`, AND satisfied Z3 `call_requires`.
+                ens_sum = callee_fp_ensures.get(inst.callee) if callee_fp_ensures else None
+                z3_reqs_ok = failed_z3_call_sites is None or id(inst) not in failed_z3_call_sites
+                if ens_sum is not None and fp_reqs_ok and z3_reqs_ok:
+                    if inst.dest is not None and ens_sum.return_val_state != TOP:
+                        dest = normalize_local_ssa_name(inst.dest)
+                        val_env[dest] = meet_fp_state(
+                            val_env.get(dest, TOP), ens_sum.return_val_state
+                        )
+                    if inst.dest is not None and ens_sum.return_ptr_state != TOP:
+                        dest = normalize_local_ssa_name(inst.dest)
+                        ptr_env[dest] = meet_fp_state(
+                            ptr_env.get(dest, TOP), ens_sum.return_ptr_state
+                        )
+                        if ens_sum.return_ptr_ty is not None:
+                            ptr_ty[dest] = ens_sum.return_ptr_ty
+                    for p_idx, p_state, p_ty in ens_sum.param_ptr_ensures:
+                        if p_idx < len(inst.args):
+                            arg_var = inst.args[p_idx].var
+                            if arg_var:
+                                root = _trace_ptr_root(arg_var, def_map)
+                                ptr_env[root] = meet_fp_state(ptr_env.get(root, TOP), p_state)
+                                if p_ty is not None:
+                                    ptr_ty[root] = p_ty
                 continue
 
             if isinstance(inst, UnknownInst):
@@ -1403,38 +1603,100 @@ def analyze_function_fp(
                         result.axioms.append(
                             (inst.reason or inst.kind, loc, f"{inst.kind}({inst.val})")
                         )
-                    elif role == "prove":
+                    elif role in ("prove", "ensures"):
+                        ob_kind_u: Literal["prove", "ensures"] = (
+                            "ensures" if role == "ensures" else "prove"
+                        )
+                        req_u = fp_contract_req_kind(inst.kind)
+                        var_u = _resolve_fp_var_name(inst.val, is_ptr=inst.is_ptr_elems, loc=loc)
+                        detail_u = (
+                            f"{inst.kind}({inst.val}) unknown: "
+                            "FP abstract interpretation did not converge"
+                        )
                         result.obligations.append(
                             ObligationResult(
-                                kind="prove",
+                                kind=ob_kind_u,
                                 function=fn_display_name,
                                 loc=loc,
                                 status="UNKNOWN",
-                                detail=(
-                                    f"{inst.kind}({inst.val}) unknown: "
-                                    "FP abstract interpretation did not converge"
+                                detail=detail_u,
+                                unknown_reason="fp_non_convergence",
+                                hint=(
+                                    "Floating-point abstract interpretation exceeded its "
+                                    "fixed-point iteration limit; add explicit "
+                                    f"`requires_{req_u}({var_u or 'x'})` or simplify loop "
+                                    "float control flow."
+                                ),
+                                candidate_preconditions=build_candidate_preconditions(
+                                    status="UNKNOWN",
+                                    kind=ob_kind_u,
+                                    detail=detail_u,
+                                    counterexample={},
+                                    unknown_reason="fp_non_convergence",
+                                    source_snippet=read_source_line(loc),
+                                    fp_req_kind=req_u,
+                                    fp_var_name=var_u,
                                 ),
                             )
                         )
-                elif isinstance(inst, CallInst) and inst.callee in callee_fp_requires:
-                    loc = norm_loc(inst.loc) if norm_loc else inst.loc
-                    for req_sum in callee_fp_requires[inst.callee]:
-                        if req_sum.param_idx >= len(inst.args):
+                elif isinstance(inst, CallInst):
+                    fp_targets_u: list[tuple[str, tuple[Operand, ...]]] = (
+                        list(gpu_launch_sites[id(inst)])
+                        if (gpu_launch_sites is not None and id(inst) in gpu_launch_sites)
+                        else [(inst.callee, inst.args)]
+                    )
+                    for target_callee, call_args in fp_targets_u:
+                        if target_callee not in callee_fp_requires:
                             continue
-                        arg = inst.args[req_sum.param_idx]
-                        result.obligations.append(
-                            ObligationResult(
-                                kind="call_requires",
-                                function=fn_display_name,
-                                loc=loc,
-                                status="UNKNOWN",
-                                detail=(
-                                    f"call to {inst.callee}: {req_sum.label}({arg}) unknown "
-                                    "(FP abstract interpretation did not converge)"
-                                ),
-                                callee_loc=(norm_loc(req_sum.loc) if norm_loc else req_sum.loc),
+                        loc = norm_loc(inst.loc) if norm_loc else inst.loc
+                        for req_sum in callee_fp_requires[target_callee]:
+                            if req_sum.param_idx >= len(call_args):
+                                arg_u: Operand | None = None
+                                arg_u_str = f"param#{req_sum.param_idx}"
+                            else:
+                                arg_u = call_args[req_sum.param_idx]
+                                arg_u_str = str(arg_u)
+                            c_loc_u = norm_loc(req_sum.loc) if norm_loc else req_sum.loc
+                            c_snip_u = read_source_line(c_loc_u) if c_loc_u is not None else None
+                            req_k_u = fp_contract_req_kind(req_sum.label)
+                            var_cu = (
+                                _resolve_fp_var_name(arg_u, is_ptr=req_sum.is_ptr_elems, loc=None)
+                                if arg_u is not None
+                                else None
                             )
-                        )
+                            detail_cu = (
+                                f"call to {target_callee}: {req_sum.label}({arg_u_str}) unknown "
+                                "(FP abstract interpretation did not converge)"
+                            )
+                            result.obligations.append(
+                                ObligationResult(
+                                    kind="call_requires",
+                                    function=fn_display_name,
+                                    loc=loc,
+                                    status="UNKNOWN",
+                                    detail=detail_cu,
+                                    callee_loc=c_loc_u,
+                                    callee_snippet=c_snip_u,
+                                    unknown_reason="fp_non_convergence",
+                                    hint=(
+                                        f"FP abstract interpretation did not converge before "
+                                        f"calling `{target_callee}`; add explicit "
+                                        f"`requires_{req_k_u}({var_cu or 'x'})`."
+                                    ),
+                                    candidate_preconditions=build_candidate_preconditions(
+                                        status="UNKNOWN",
+                                        kind="call_requires",
+                                        detail=detail_cu,
+                                        counterexample={},
+                                        unknown_reason="fp_non_convergence",
+                                        callee_name=target_callee,
+                                        callee_snippet=c_snip_u,
+                                        source_snippet=read_source_line(loc),
+                                        fp_req_kind=req_k_u,
+                                        fp_var_name=var_cu,
+                                    ),
+                                )
+                            )
         return result
 
     # Final pass on converged fixed-point state to emit obligations, axioms, and FMF flags.
@@ -1442,5 +1704,77 @@ def analyze_function_fp(
         blk = bmap[lbl]
         in_val, in_ptr, in_ptr_ty, in_disjoint = _merge_preds(lbl)
         _step_block(blk, in_val, in_ptr, in_ptr_ty, in_disjoint, block_out_val, emit_outputs=True)
+
+    # Extract verified interprocedural FP postcondition summary by joining across
+    # EVERY reachable `RetTerm` block (fail-closed if any return path lacks the fact
+    # or any FP obligation in `fn` failed).
+    if saw_any_ensures and all(ob.status == "PROVEN" for ob in result.obligations):
+        ret_blocks = [lbl for lbl in rpo if isinstance(bmap[lbl].terminator, RetTerm)]
+        if ret_blocks:
+            ret_val_state: FPState = TOP
+            if has_val_ensures and fn.ret_ty.kind == "float":
+                val_states: list[FPState] = []
+                for lbl in ret_blocks:
+                    term = bmap[lbl].terminator
+                    assert isinstance(term, RetTerm)
+                    if term.val is None:
+                        val_states.append(TOP)
+                    else:
+                        val_states.append(_eval_operand(term.val, block_out_val.get(lbl, {})))
+                if val_states:
+                    merged_v = val_states[0]
+                    for st in val_states[1:]:
+                        merged_v = join_fp_state(merged_v, st)
+                    ret_val_state = merged_v
+
+            ret_ptr_state: FPState = TOP
+            ret_ptr_ty: str | None = None
+            if ensured_ptr_roots and fn.ret_ty.kind in ("ptr", "struct"):
+                ptr_states: list[FPState] = []
+                ptr_tys: set[str | None] = set()
+                for lbl in ret_blocks:
+                    term = bmap[lbl].terminator
+                    assert isinstance(term, RetTerm)
+                    if term.val is None or not term.val.var:
+                        ptr_states.append(TOP)
+                        ptr_tys.add(None)
+                        continue
+                    r_root = _trace_ptr_root(term.val.var, def_map)
+                    if r_root not in ensured_ptr_roots:
+                        ptr_states.append(TOP)
+                        ptr_tys.add(None)
+                        continue
+                    ptr_states.append(block_out_ptr.get(lbl, {}).get(r_root, TOP))
+                    ptr_tys.add(block_out_ptr_ty.get(lbl, {}).get(r_root))
+                if ptr_states:
+                    merged_p = ptr_states[0]
+                    for st in ptr_states[1:]:
+                        merged_p = join_fp_state(merged_p, st)
+                    ret_ptr_state = merged_p
+                    if len(ptr_tys) == 1:
+                        ret_ptr_ty = next(iter(ptr_tys))
+
+            param_ens_list: list[tuple[int, FPState, str | None]] = []
+            for p_idx in sorted(ensured_param_ptrs):
+                p_name = normalize_local_ssa_name(fn.params[p_idx].name)
+                p_states = [block_out_ptr.get(lbl, {}).get(p_name, TOP) for lbl in ret_blocks]
+                if not p_states:
+                    continue
+                merged_pp = p_states[0]
+                for st in p_states[1:]:
+                    merged_pp = join_fp_state(merged_pp, st)
+                if merged_pp == TOP:
+                    continue
+                p_tys = {block_out_ptr_ty.get(lbl, {}).get(p_name) for lbl in ret_blocks}
+                p_ty_out = next(iter(p_tys)) if len(p_tys) == 1 else None
+                param_ens_list.append((p_idx, merged_pp, p_ty_out))
+
+            if ret_val_state != TOP or ret_ptr_state != TOP or param_ens_list:
+                result.fp_ensures = FPEnsuresSummary(
+                    return_val_state=ret_val_state,
+                    return_ptr_state=ret_ptr_state,
+                    return_ptr_ty=ret_ptr_ty,
+                    param_ptr_ensures=tuple(param_ens_list),
+                )
 
     return result

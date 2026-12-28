@@ -32,7 +32,33 @@ ObligationKind = Literal[
     "invariant_entry",
     "invariant_step",
     "loop_unsupported",
+    "divergent_barrier",
 ]
+
+
+CandidatePreconditionCategory = Literal[
+    "bounds",
+    "overflow",
+    "alignment",
+    "nonnull",
+    "disjointness",
+    "div_mod",
+    "float",
+    "callee_precondition",
+    "bank_conflict",
+    "loop",
+]
+
+
+@dataclass(frozen=True)
+class CandidatePrecondition:
+    """Structured, machine-actionable missing precondition (never an axiom)."""
+
+    contract_mojo: str
+    contract_comment: str
+    category: CandidatePreconditionCategory
+    confidence: Literal["high", "medium", "low"]
+    rationale: str
 
 
 @dataclass(frozen=True)
@@ -49,6 +75,7 @@ class ObligationResult:
     callee_snippet: str | None = None
     unknown_reason: str | None = None
     hint: str | None = None
+    candidate_preconditions: tuple[CandidatePrecondition, ...] = ()
 
 
 ProofObligation = ObligationResult
@@ -222,12 +249,15 @@ class FPContractInst:
         "requires_isfinite",
         "prove_isfinite",
         "axiom_isfinite",
+        "ensures_isfinite",
         "requires_positive",
         "prove_positive",
         "axiom_positive",
+        "ensures_positive",
         "requires_nonneg",
         "prove_nonneg",
         "axiom_nonneg",
+        "ensures_nonneg",
     ]
     val: Operand
     is_ptr_elems: bool = False
@@ -249,20 +279,23 @@ class GepInst:
 
 @dataclass(frozen=True)
 class PtrContractInst:
-    """A `mover` pointer contract marker (`aligned`, `nonnull`, `disjoint`, `disjoint_slices`)."""
+    """A `mover` pointer contract marker (aligned, nonnull, disjoint, slices, bank_conflict)."""
 
     kind: Literal[
         "requires_aligned",
         "prove_aligned",
         "axiom_aligned",
+        "ensures_aligned",
         "requires_nonnull",
         "prove_nonnull",
         "axiom_nonnull",
         "requires_disjoint",
         "prove_disjoint",
         "axiom_disjoint",
+        "ensures_disjoint",
         "requires_disjoint_slices",
         "prove_disjoint_slices",
+        "prove_bank_conflict_free",
     ]
     ptr_a: Operand
     ptr_b: Operand | None = None  # Used by *_disjoint / *_disjoint_slices
@@ -271,9 +304,13 @@ class PtrContractInst:
     elem_bytes_a: int = 1  # Used by *_disjoint_slices
     elem_bytes_b: int = 1  # Used by *_disjoint_slices
     align: int = 0  # Used by *_aligned
+    access_bytes: int = 4  # Used by prove_bank_conflict_free
+    num_banks: int = 32  # Used by prove_bank_conflict_free
+    warp_size: int = 32  # Used by prove_bank_conflict_free
     reason: str = ""
     loc: SourceLoc | None = None
     ir_line: int = 0
+    emits_assume: bool = True
 
 
 @dataclass(frozen=True)
@@ -289,11 +326,12 @@ class DivergentMarkInst:
 class ContractInst:
     """A `mover` contract marker call."""
 
-    kind: Literal["requires", "ensures", "prove", "invariant", "axiom"]
+    kind: Literal["requires", "ensures", "prove", "invariant", "axiom", "unreachable"]
     cond: Operand
     reason: str = ""
     loc: SourceLoc | None = None
     ir_line: int = 0
+    emits_assume: bool = True
 
 
 @dataclass(frozen=True)
@@ -392,6 +430,7 @@ class VIRFunction:
     blocks: list[BasicBlock]
     loc: SourceLoc | None = None
     is_user_defined: bool = False
+    is_gpu_kernel: bool = False
     ir_define_line: int = 0
     ir_end_line: int = 0
 
@@ -406,3 +445,4 @@ class VIRModule:
     global_aligns: dict[str, int] = field(default_factory=dict)
     shared_globals: frozenset[str] = frozenset()
     external_shared_globals: frozenset[str] = frozenset()
+    global_strings: dict[str, str] = field(default_factory=dict)

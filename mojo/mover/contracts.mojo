@@ -13,6 +13,7 @@ Controlled at compile time via `-D MOVER_MODE=<mode>`:
 
 from std.ffi import external_call
 from std.memory import AddressSpace, Pointer
+from std.os import abort
 from std.sys.defines import get_defined_string
 from std.sys.info import size_of
 from std.sys.intrinsics import assume
@@ -40,7 +41,9 @@ def _ptx_safe_axiom_symbol(prefix: String, reason: String) -> String:
 
 
 @always_inline
-def _to_llvm_ptr[T: AnyType, origin: Origin](p: Pointer[T, origin]) -> __mlir_type.`!llvm.ptr`:
+def _to_llvm_ptr[
+    T: AnyType, origin: Origin, address_space: AddressSpace = AddressSpace.generic
+](p: Pointer[T, origin, address_space=address_space]) -> __mlir_type.`!llvm.ptr`:
     return __mlir_op.`builtin.unrealized_conversion_cast`[
         _type=__mlir_type.`!llvm.ptr`
     ](__mlir_op.`lit.ref.to_pointer`(p._mlir_value))
@@ -48,22 +51,26 @@ def _to_llvm_ptr[T: AnyType, origin: Origin](p: Pointer[T, origin]) -> __mlir_ty
 
 @always_inline
 def _emit_llvm_assume_align[
-    align: Int, T: AnyType, origin: Origin
-](p: Pointer[T, origin]):
+    align: Int,
+    T: AnyType,
+    origin: Origin,
+    address_space: AddressSpace = AddressSpace.generic,
+](p: Pointer[T, origin, address_space=address_space]):
     comptime assert (
         align > 0 and (align & (align - 1)) == 0
     ), "alignment must be a positive power of two"
-    var raw = _to_llvm_ptr(p)
-    var ctrue = __mlir_op.`llvm.mlir.constant`[
-        _type=__mlir_type.i1, value=__mlir_attr.true
-    ]()
-    var calign = __mlir_op.`pop.cast_to_builtin`[_type=__mlir_type.i32](
-        Int32(align)._mlir_value
-    )
-    __mlir_op.`llvm.intr.assume`[
-        op_bundle_tags=__mlir_attr.`["align"]`,
-        op_bundle_sizes=__mlir_attr.`array<i32: 2>`,
-    ](ctrue, raw, calign)
+    comptime if address_space == AddressSpace.generic:
+        var raw = _to_llvm_ptr(p)
+        var ctrue = __mlir_op.`llvm.mlir.constant`[
+            _type=__mlir_type.i1, value=__mlir_attr.true
+        ]()
+        var calign = __mlir_op.`pop.cast_to_builtin`[_type=__mlir_type.i32](
+            Int32(align)._mlir_value
+        )
+        __mlir_op.`llvm.intr.assume`[
+            op_bundle_tags=__mlir_attr.`["align"]`,
+            op_bundle_sizes=__mlir_attr.`array<i32: 2>`,
+        ](ctrue, raw, calign)
 
 
 @always_inline
@@ -169,19 +176,51 @@ def axiom[reason: StringLiteral](cond: Bool):
 
 
 @always_inline
+def _addrspace_sym[base: String, addr_space: AddressSpace]() -> String:
+    comptime if addr_space == AddressSpace.generic:
+        return base
+    elif addr_space == AddressSpace.global:
+        return base + "_as1"
+    elif addr_space == AddressSpace.shared:
+        return base + "_as3"
+    elif addr_space == AddressSpace.constant:
+        return base + "_as4"
+    elif addr_space == AddressSpace.local:
+        return base + "_as5"
+    else:
+        return base + "_as_other"
+
+
+@always_inline
+def _addrspace_pair_sym[
+    base: String, as1: AddressSpace, as2: AddressSpace
+]() -> String:
+    comptime if as1 == AddressSpace.generic and as2 == AddressSpace.generic:
+        return base
+    return _addrspace_sym[base, as1]() + _addrspace_sym["", as2]()
+
+
+@always_inline
 def requires_aligned[
-    align: Int, T: AnyType, origin: Origin
-](p: Pointer[T, origin]):
+    align: Int,
+    T: AnyType,
+    origin: Origin,
+    address_space: AddressSpace = AddressSpace.generic,
+](p: Pointer[T, origin, address_space=address_space]):
     """Precondition: pointer `p` is aligned to `align` bytes."""
     comptime assert (
         align > 0 and (align & (align - 1)) == 0
     ), "alignment must be a positive power of two"
     comptime if _MOVER_MODE == "verify":
-        external_call["__mover_requires_aligned", NoneType](p, Int64(align))
+        comptime sym = _addrspace_sym["__mover_requires_aligned", address_space]()
+        external_call[sym, NoneType](p, Int64(align))
     elif _MOVER_MODE == "assume":
         _emit_llvm_assume_align[align](p)
     elif _MOVER_MODE == "debug_assert":
-        debug_assert((Int(p) & (align - 1)) == 0, "mover.requires_aligned violated")
+        comptime if address_space == AddressSpace.generic:
+            debug_assert(
+                (Int(p) & (align - 1)) == 0, "mover.requires_aligned violated"
+            )
 
 
 @always_inline
@@ -194,37 +233,79 @@ def requires_aligned[
 
 @always_inline
 def prove_aligned[
-    align: Int, T: AnyType, origin: Origin
-](p: Pointer[T, origin]):
+    align: Int,
+    T: AnyType,
+    origin: Origin,
+    address_space: AddressSpace = AddressSpace.generic,
+](p: Pointer[T, origin, address_space=address_space]):
     """Obligation: prove pointer `p` is aligned to `align` bytes at this point."""
     comptime assert (
         align > 0 and (align & (align - 1)) == 0
     ), "alignment must be a positive power of two"
     comptime if _MOVER_MODE == "verify":
-        external_call["__mover_prove_aligned", NoneType](p, Int64(align))
+        comptime sym = _addrspace_sym["__mover_prove_aligned", address_space]()
+        external_call[sym, NoneType](p, Int64(align))
     elif _MOVER_MODE == "assume":
         _emit_llvm_assume_align[align](p)
     elif _MOVER_MODE == "debug_assert":
-        debug_assert((Int(p) & (align - 1)) == 0, "mover.prove_aligned violated")
+        comptime if address_space == AddressSpace.generic:
+            debug_assert(
+                (Int(p) & (align - 1)) == 0, "mover.prove_aligned violated"
+            )
+
+
+@always_inline
+def ensures_aligned[
+    align: Int,
+    T: AnyType,
+    origin: Origin,
+    address_space: AddressSpace = AddressSpace.generic,
+](p: Pointer[T, origin, address_space=address_space]):
+    """Postcondition: pointer `p` is aligned to `align` bytes."""
+    comptime assert (
+        align > 0 and (align & (align - 1)) == 0
+    ), "alignment must be a positive power of two"
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = _addrspace_sym["__mover_ensures_aligned", address_space]()
+        external_call[sym, NoneType](p, Int64(align))
+    elif _MOVER_MODE == "debug_assert":
+        comptime if address_space == AddressSpace.generic:
+            debug_assert(
+                (Int(p) & (align - 1)) == 0, "mover.ensures_aligned violated"
+            )
+
+
+@always_inline
+def ensures_aligned[
+    align: Int, T: AnyType, origin: Origin
+](s: Span[T, origin]):
+    """Postcondition: underlying pointer of Span `s` is aligned to `align` bytes."""
+    ensures_aligned[align](s.unsafe_ptr())
 
 
 @always_inline
 def axiom_aligned[
-    align: Int, reason: StringLiteral, T: AnyType, origin: Origin
-](p: Pointer[T, origin]):
+    align: Int,
+    reason: StringLiteral,
+    T: AnyType,
+    origin: Origin,
+    address_space: AddressSpace = AddressSpace.generic,
+](p: Pointer[T, origin, address_space=address_space]):
     """Audited trust-boundary axiom: pointer `p` is aligned to `align` bytes."""
     comptime assert (
         align > 0 and (align & (align - 1)) == 0
     ), "alignment must be a positive power of two"
     comptime if _MOVER_MODE == "verify":
-        comptime sym = _ptx_safe_axiom_symbol(
-            "__mover_axiom_aligned_hex_", String(reason)
-        )
+        comptime base = _addrspace_sym["__mover_axiom_aligned", address_space]()
+        comptime sym = _ptx_safe_axiom_symbol(base + "_hex_", String(reason))
         external_call[sym, NoneType](p, Int64(align))
     elif _MOVER_MODE == "assume":
         _emit_llvm_assume_align[align](p)
     elif _MOVER_MODE == "debug_assert":
-        debug_assert((Int(p) & (align - 1)) == 0, "mover.axiom_aligned violated")
+        comptime if address_space == AddressSpace.generic:
+            debug_assert(
+                (Int(p) & (align - 1)) == 0, "mover.axiom_aligned violated"
+            )
 
 
 @always_inline
@@ -321,6 +402,35 @@ def prove_disjoint[
         _emit_llvm_assume_separate(p1, p2)
     elif _MOVER_MODE == "debug_assert":
         debug_assert(Int(p1) != Int(p2), "mover.prove_disjoint violated")
+
+
+@always_inline
+def ensures_disjoint[
+    T1: AnyType,
+    o1: Origin,
+    T2: AnyType,
+    o2: Origin,
+    as1: AddressSpace = AddressSpace.generic,
+    as2: AddressSpace = AddressSpace.generic,
+](
+    p1: Pointer[T1, o1, address_space=as1],
+    p2: Pointer[T2, o2, address_space=as2],
+):
+    """Postcondition: `p1` and `p2` point to separate, non-aliasing storage."""
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = _addrspace_pair_sym["__mover_ensures_disjoint", as1, as2]()
+        external_call[sym, NoneType](p1, p2)
+    elif _MOVER_MODE == "debug_assert":
+        comptime if as1 == AddressSpace.generic and as2 == AddressSpace.generic:
+            debug_assert(Int(p1) != Int(p2), "mover.ensures_disjoint violated")
+
+
+@always_inline
+def ensures_disjoint[
+    T1: AnyType, o1: Origin, T2: AnyType, o2: Origin
+](s1: Span[T1, o1], s2: Span[T2, o2]):
+    """Postcondition: Spans `s1` and `s2` refer to separate storage allocations."""
+    ensures_disjoint(s1.unsafe_ptr(), s2.unsafe_ptr())
 
 
 @always_inline
@@ -422,6 +532,122 @@ def prove_disjoint_slices[
         )
 
 
+@always_inline
+def requires_disjoint_slices[
+    T1: AnyType,
+    o1: Origin,
+    as1: AddressSpace,
+    T2: AnyType,
+    o2: Origin,
+    as2: AddressSpace,
+](
+    p1: Pointer[T1, o1, address_space=as1],
+    len1: Int,
+    p2: Pointer[T2, o2, address_space=as2],
+    len2: Int,
+):
+    """Precondition: pointer intervals `[p1, p1 + len1)` and `[p2, p2 + len2)` do not overlap."""
+    comptime sz1 = size_of[T1]()
+    comptime sz2 = size_of[T2]()
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = _addrspace_pair_sym[
+            "__mover_requires_disjoint_slices", as1, as2
+        ]()
+        external_call[sym, NoneType](
+            p1,
+            Int64(len1),
+            Int64(sz1),
+            p2,
+            Int64(len2),
+            Int64(sz2),
+        )
+    elif _MOVER_MODE == "debug_assert":
+        comptime if as1 == AddressSpace.generic and as2 == AddressSpace.generic:
+            var a0 = UInt(Int(p1))
+            var a1 = a0 + UInt(len1 * sz1)
+            var b0 = UInt(Int(p2))
+            var b1 = b0 + UInt(len2 * sz2)
+            debug_assert(
+                len1 == 0 or len2 == 0 or a1 <= b0 or b1 <= a0,
+                "mover.requires_disjoint_slices violated",
+            )
+
+
+@always_inline
+def prove_disjoint_slices[
+    T1: AnyType,
+    o1: Origin,
+    as1: AddressSpace,
+    T2: AnyType,
+    o2: Origin,
+    as2: AddressSpace,
+](
+    p1: Pointer[T1, o1, address_space=as1],
+    len1: Int,
+    p2: Pointer[T2, o2, address_space=as2],
+    len2: Int,
+):
+    """Obligation: prove pointer intervals `[p1, p1 + len1)` and `[p2, p2 + len2)` do not overlap."""
+    comptime sz1 = size_of[T1]()
+    comptime sz2 = size_of[T2]()
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = _addrspace_pair_sym[
+            "__mover_prove_disjoint_slices", as1, as2
+        ]()
+        external_call[sym, NoneType](
+            p1,
+            Int64(len1),
+            Int64(sz1),
+            p2,
+            Int64(len2),
+            Int64(sz2),
+        )
+    elif _MOVER_MODE == "debug_assert":
+        comptime if as1 == AddressSpace.generic and as2 == AddressSpace.generic:
+            var a0 = UInt(Int(p1))
+            var a1 = a0 + UInt(len1 * sz1)
+            var b0 = UInt(Int(p2))
+            var b1 = b0 + UInt(len2 * sz2)
+            debug_assert(
+                len1 == 0 or len2 == 0 or a1 <= b0 or b1 <= a0,
+                "mover.prove_disjoint_slices violated",
+            )
+
+
+# ---------------------------------------------------------------------------
+# GPU Shared-Memory Bank-Conflict Verification
+# ---------------------------------------------------------------------------
+
+
+@always_inline
+def prove_bank_conflict_free[
+    T: AnyType,
+    origin: Origin,
+    address_space: AddressSpace,
+    //,
+    access_bytes: Int = 4,
+    num_banks: Int = 32,
+    warp_size: Int = 32,
+](p: Pointer[T, origin, address_space=address_space]):
+    """Obligation: prove pointer `p` is bank-conflict-free across threads in a warp."""
+    comptime assert (
+        access_bytes > 0 and (access_bytes & (access_bytes - 1)) == 0
+    ), "access_bytes must be a positive power of two"
+    comptime assert (
+        num_banks > 0 and (num_banks & (num_banks - 1)) == 0
+    ), "num_banks must be a positive power of two"
+    comptime assert (
+        warp_size > 0 and (warp_size & (warp_size - 1)) == 0
+    ), "warp_size must be a positive power of two"
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = _addrspace_sym[
+            "__mover_prove_bank_conflict_free", address_space
+        ]()
+        external_call[sym, NoneType](
+            p, Int64(access_bytes), Int64(num_banks), Int64(warp_size)
+        )
+
+
 # ---------------------------------------------------------------------------
 # Floating-Point Value & Buffer Contracts (lowered to per-instruction `nnan`/`ninf`)
 # ---------------------------------------------------------------------------
@@ -476,6 +702,29 @@ def prove_isfinite[T: AnyType, origin: Origin](p: Pointer[T, origin]):
 def prove_isfinite[T: AnyType, origin: Origin](s: Span[T, origin]):
     """Obligation: prove floating-point elements in Span `s` are finite."""
     prove_isfinite(s.unsafe_ptr())
+
+
+@always_inline
+def ensures_isfinite(x: SIMD):
+    """Postcondition: floating-point value/vector `x` is finite (not NaN, not +/-Inf)."""
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = "__mover_ensures_isfinite" + _fp_simd_suffix[x.dtype, x.length]()
+        external_call[sym, NoneType](x)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert((x - x).eq(0).reduce_and(), "mover.ensures_isfinite violated")
+
+
+@always_inline
+def ensures_isfinite[T: AnyType, origin: Origin](p: Pointer[T, origin]):
+    """Postcondition: floating-point elements loaded through `p` are finite."""
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_ensures_isfinite_ptr", NoneType](p)
+
+
+@always_inline
+def ensures_isfinite[T: AnyType, origin: Origin](s: Span[T, origin]):
+    """Postcondition: floating-point elements in Span `s` are finite."""
+    ensures_isfinite(s.unsafe_ptr())
 
 
 @always_inline
@@ -559,6 +808,31 @@ def prove_positive[T: AnyType, origin: Origin](p: Pointer[T, origin]):
 def prove_positive[T: AnyType, origin: Origin](s: Span[T, origin]):
     """Obligation: prove floating-point elements in Span `s` are finite and > 0.0."""
     prove_positive(s.unsafe_ptr())
+
+
+@always_inline
+def ensures_positive(x: SIMD):
+    """Postcondition: floating-point value/vector `x` is finite and strictly > 0.0."""
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = "__mover_ensures_positive" + _fp_simd_suffix[x.dtype, x.length]()
+        external_call[sym, NoneType](x)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(
+            ((x - x).eq(0) & x.gt(0)).reduce_and(), "mover.ensures_positive violated"
+        )
+
+
+@always_inline
+def ensures_positive[T: AnyType, origin: Origin](p: Pointer[T, origin]):
+    """Postcondition: floating-point elements loaded through `p` are finite and > 0.0."""
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_ensures_positive_ptr", NoneType](p)
+
+
+@always_inline
+def ensures_positive[T: AnyType, origin: Origin](s: Span[T, origin]):
+    """Postcondition: floating-point elements in Span `s` are finite and > 0.0."""
+    ensures_positive(s.unsafe_ptr())
 
 
 @always_inline
@@ -647,6 +921,31 @@ def prove_nonneg[T: AnyType, origin: Origin](s: Span[T, origin]):
 
 
 @always_inline
+def ensures_nonneg(x: SIMD):
+    """Postcondition: floating-point value/vector `x` is finite and >= 0.0."""
+    comptime if _MOVER_MODE == "verify":
+        comptime sym = "__mover_ensures_nonneg" + _fp_simd_suffix[x.dtype, x.length]()
+        external_call[sym, NoneType](x)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(
+            ((x - x).eq(0) & x.ge(0)).reduce_and(), "mover.ensures_nonneg violated"
+        )
+
+
+@always_inline
+def ensures_nonneg[T: AnyType, origin: Origin](p: Pointer[T, origin]):
+    """Postcondition: floating-point elements loaded through `p` are finite and >= 0.0."""
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_ensures_nonneg_ptr", NoneType](p)
+
+
+@always_inline
+def ensures_nonneg[T: AnyType, origin: Origin](s: Span[T, origin]):
+    """Postcondition: floating-point elements in Span `s` are finite and >= 0.0."""
+    ensures_nonneg(s.unsafe_ptr())
+
+
+@always_inline
 def axiom_nonneg[reason: StringLiteral](x: SIMD):
     """Audited trust-boundary axiom: floating-point value/vector `x` is finite and >= 0.0."""
     comptime if _MOVER_MODE == "verify":
@@ -703,14 +1002,7 @@ def _log2_pow2[n: Int]() -> Int:
 
 @always_inline
 def _prove_aligned_sym[addr_space: AddressSpace]() -> String:
-    comptime if addr_space == AddressSpace.generic:
-        return "__mover_prove_aligned"
-    elif addr_space == AddressSpace.shared:
-        return "__mover_prove_aligned_as3"
-    elif addr_space == AddressSpace.local:
-        return "__mover_prove_aligned_as5"
-    else:
-        return "__mover_prove_aligned_as_other"
+    return _addrspace_sym["__mover_prove_aligned", addr_space]()
 
 
 @always_inline
@@ -735,7 +1027,9 @@ def verified_load[
         align > 0 and (align & (align - 1)) == 0
     ), "alignment must be a positive power of two"
     comptime if _MOVER_MODE == "verify":
-        comptime sym = _prove_aligned_sym[address_space]()
+        comptime sym = _addrspace_sym[
+            "__mover_prove_aligned_noassume", address_space
+        ]()
         external_call[sym, NoneType](p.unsafe_offset(offset), Int64(align))
         return p.unsafe_load[width=width, alignment=1](offset)
     elif _MOVER_MODE == "assume":
@@ -774,7 +1068,9 @@ def verified_store[
         align > 0 and (align & (align - 1)) == 0
     ), "alignment must be a positive power of two"
     comptime if _MOVER_MODE == "verify":
-        comptime sym = _prove_aligned_sym[address_space]()
+        comptime sym = _addrspace_sym[
+            "__mover_prove_aligned_noassume", address_space
+        ]()
         external_call[sym, NoneType](p.unsafe_offset(offset), Int64(align))
         p.unsafe_store[width=width, alignment=1](offset, val)
     elif _MOVER_MODE == "assume":
@@ -804,7 +1100,7 @@ def verified_div_pow2[divisor: Int](x: Int) -> Int:
     ), "divisor must be a positive power of two"
     comptime shift = _log2_pow2[divisor]()
     comptime if _MOVER_MODE == "verify":
-        prove(x >= 0)
+        external_call["__mover_prove_noassume", NoneType](x >= 0)
         return x >> shift
     elif _MOVER_MODE == "assume":
         return x >> shift
@@ -829,7 +1125,7 @@ def verified_mod_pow2[divisor: Int](x: Int) -> Int:
     ), "divisor must be a positive power of two"
     comptime mask = divisor - 1
     comptime if _MOVER_MODE == "verify":
-        prove(x >= 0)
+        external_call["__mover_prove_noassume", NoneType](x >= 0)
         return x & mask
     elif _MOVER_MODE == "assume":
         return x & mask
@@ -838,3 +1134,242 @@ def verified_mod_pow2[divisor: Int](x: Int) -> Int:
         return x & mask
     else:
         return x % divisor
+
+
+@always_inline
+def verified_unreachable():
+    """Assert that this program point is statically unreachable.
+
+    - `off`: safe trap/abort (`std.os.abort`, lowers to PTX `trap; exit;` on GPU)
+    - `debug_assert`: runtime `debug_assert(False, ...)`
+    - `verify`: emits `__mover_unreachable` marker (PROVEN if path-UNSAT, FAILED with counterexample if reachable)
+    - `assume`: lowers to `assume(False)` so LLVM eliminates the dead branch completely
+    """
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_unreachable", NoneType]()
+    elif _MOVER_MODE == "assume":
+        assume(False)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(False, "mover.verified_unreachable reached")
+    else:
+        abort("mover.verified_unreachable reached")
+
+
+@always_inline
+def verified_inbounds_load[
+    T: Copyable, origin: Origin
+](s: Span[T, origin], idx: Int) -> T:
+    """Bounds-verified scalar load from `Span[T, origin]` at index `idx`."""
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_prove_noassume", NoneType](
+            idx >= 0 and idx < len(s)
+        )
+        return s.unsafe_get(idx).copy()
+    elif _MOVER_MODE == "assume":
+        return s.unsafe_get(idx).copy()
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(
+            idx >= 0 and idx < len(s), "mover.verified_inbounds_load out of bounds"
+        )
+        return s.unsafe_get(idx).copy()
+    else:
+        if idx < 0 or idx >= len(s):
+            abort("mover.verified_inbounds_load out of bounds")
+        return s.unsafe_get(idx).copy()
+
+
+@always_inline
+def verified_inbounds_load[
+    width: Int,
+    align: Int = 1,
+    dtype: DType = DType.float32,
+    origin: Origin = ImmAnyOrigin,
+](s: Span[Scalar[dtype], origin], idx: Int) -> SIMD[dtype, width]:
+    """Bounds- and optionally alignment-verified SIMD load from `Span[Scalar[dtype]]`."""
+    comptime assert width > 0, "SIMD width must be positive"
+    comptime assert (
+        align > 0 and (align & (align - 1)) == 0
+    ), "alignment must be a positive power of two"
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_prove_noassume", NoneType](
+            idx >= 0 and len(s) >= width and idx <= len(s) - width
+        )
+        comptime if align > 1:
+            external_call["__mover_prove_aligned_noassume", NoneType](
+                s.unsafe_ptr().unsafe_offset(idx), Int64(align)
+            )
+        return s.unsafe_ptr().unsafe_load[width=width, alignment=1](idx)
+    elif _MOVER_MODE == "assume":
+        return s.unsafe_ptr().unsafe_load[width=width, alignment=align](idx)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(
+            idx >= 0 and len(s) >= width and idx <= len(s) - width,
+            "mover.verified_inbounds_load out of bounds",
+        )
+        comptime if align > 1:
+            debug_assert(
+                (Int(s.unsafe_ptr().unsafe_offset(idx)) & (align - 1)) == 0,
+                "mover.verified_inbounds_load alignment violated",
+            )
+        return s.unsafe_ptr().unsafe_load[width=width, alignment=align](idx)
+    else:
+        if idx < 0 or len(s) < width or idx > len(s) - width:
+            abort("mover.verified_inbounds_load out of bounds")
+        return s.unsafe_ptr().unsafe_load[width=width, alignment=1](idx)
+
+
+@always_inline
+def verified_inbounds_load[
+    width: Int = 1,
+    align: Int = 1,
+    dtype: DType = DType.float32,
+    origin: Origin = ImmAnyOrigin,
+    address_space: AddressSpace = AddressSpace.generic,
+](
+    p: Pointer[Scalar[dtype], origin, address_space=address_space],
+    length: Int,
+    idx: Int,
+) -> SIMD[dtype, width]:
+    """Bounds- and optionally alignment-verified load from `(Pointer, length, idx)`."""
+    comptime assert width > 0, "SIMD width must be positive"
+    comptime assert (
+        align > 0 and (align & (align - 1)) == 0
+    ), "alignment must be a positive power of two"
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_prove_noassume", NoneType](
+            idx >= 0 and length >= width and idx <= length - width
+        )
+        comptime if align > 1:
+            comptime sym = _addrspace_sym[
+                "__mover_prove_aligned_noassume", address_space
+            ]()
+            external_call[sym, NoneType](p.unsafe_offset(idx), Int64(align))
+        return p.unsafe_load[width=width, alignment=1](idx)
+    elif _MOVER_MODE == "assume":
+        return p.unsafe_load[width=width, alignment=align](idx)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(
+            idx >= 0 and length >= width and idx <= length - width,
+            "mover.verified_inbounds_load out of bounds",
+        )
+        comptime if align > 1 and address_space == AddressSpace.generic:
+            debug_assert(
+                (Int(p.unsafe_offset(idx)) & (align - 1)) == 0,
+                "mover.verified_inbounds_load alignment violated",
+            )
+        return p.unsafe_load[width=width, alignment=align](idx)
+    else:
+        if idx < 0 or length < width or idx > length - width:
+            abort("mover.verified_inbounds_load out of bounds")
+        return p.unsafe_load[width=width, alignment=1](idx)
+
+
+@always_inline
+def verified_inbounds_store[
+    T: Copyable & Deinitable, origin: MutOrigin
+](s: Span[T, origin], idx: Int, val: T):
+    """Bounds-verified scalar store into `Span[T, origin]` at index `idx`."""
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_prove_noassume", NoneType](
+            idx >= 0 and idx < len(s)
+        )
+        s.unsafe_get(idx) = val.copy()
+    elif _MOVER_MODE == "assume":
+        s.unsafe_get(idx) = val.copy()
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(
+            idx >= 0 and idx < len(s),
+            "mover.verified_inbounds_store out of bounds",
+        )
+        s.unsafe_get(idx) = val.copy()
+    else:
+        if idx < 0 or idx >= len(s):
+            abort("mover.verified_inbounds_store out of bounds")
+        s.unsafe_get(idx) = val.copy()
+
+
+@always_inline
+def verified_inbounds_store[
+    width: Int,
+    align: Int = 1,
+    dtype: DType = DType.float32,
+    origin: MutOrigin = MutAnyOrigin,
+](s: Span[Scalar[dtype], origin], idx: Int, val: SIMD[dtype, width]):
+    """Bounds- and optionally alignment-verified SIMD store into `Span[Scalar[dtype]]`."""
+    comptime assert width > 0, "SIMD width must be positive"
+    comptime assert (
+        align > 0 and (align & (align - 1)) == 0
+    ), "alignment must be a positive power of two"
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_prove_noassume", NoneType](
+            idx >= 0 and len(s) >= width and idx <= len(s) - width
+        )
+        comptime if align > 1:
+            external_call["__mover_prove_aligned_noassume", NoneType](
+                s.unsafe_ptr().unsafe_offset(idx), Int64(align)
+            )
+        s.unsafe_ptr().unsafe_store[width=width, alignment=1](idx, val)
+    elif _MOVER_MODE == "assume":
+        s.unsafe_ptr().unsafe_store[width=width, alignment=align](idx, val)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(
+            idx >= 0 and len(s) >= width and idx <= len(s) - width,
+            "mover.verified_inbounds_store out of bounds",
+        )
+        comptime if align > 1:
+            debug_assert(
+                (Int(s.unsafe_ptr().unsafe_offset(idx)) & (align - 1)) == 0,
+                "mover.verified_inbounds_store alignment violated",
+            )
+        s.unsafe_ptr().unsafe_store[width=width, alignment=align](idx, val)
+    else:
+        if idx < 0 or len(s) < width or idx > len(s) - width:
+            abort("mover.verified_inbounds_store out of bounds")
+        s.unsafe_ptr().unsafe_store[width=width, alignment=1](idx, val)
+
+
+@always_inline
+def verified_inbounds_store[
+    width: Int = 1,
+    align: Int = 1,
+    dtype: DType = DType.float32,
+    origin: MutOrigin = MutAnyOrigin,
+    address_space: AddressSpace = AddressSpace.generic,
+](
+    p: Pointer[Scalar[dtype], origin, address_space=address_space],
+    length: Int,
+    idx: Int,
+    val: SIMD[dtype, width],
+):
+    """Bounds- and optionally alignment-verified store into `(Pointer, length, idx, val)`."""
+    comptime assert width > 0, "SIMD width must be positive"
+    comptime assert (
+        align > 0 and (align & (align - 1)) == 0
+    ), "alignment must be a positive power of two"
+    comptime if _MOVER_MODE == "verify":
+        external_call["__mover_prove_noassume", NoneType](
+            idx >= 0 and length >= width and idx <= length - width
+        )
+        comptime if align > 1:
+            comptime sym = _addrspace_sym[
+                "__mover_prove_aligned_noassume", address_space
+            ]()
+            external_call[sym, NoneType](p.unsafe_offset(idx), Int64(align))
+        p.unsafe_store[width=width, alignment=1](idx, val)
+    elif _MOVER_MODE == "assume":
+        p.unsafe_store[width=width, alignment=align](idx, val)
+    elif _MOVER_MODE == "debug_assert":
+        debug_assert(
+            idx >= 0 and length >= width and idx <= length - width,
+            "mover.verified_inbounds_store out of bounds",
+        )
+        comptime if align > 1 and address_space == AddressSpace.generic:
+            debug_assert(
+                (Int(p.unsafe_offset(idx)) & (align - 1)) == 0,
+                "mover.verified_inbounds_store alignment violated",
+            )
+        p.unsafe_store[width=width, alignment=align](idx, val)
+    else:
+        if idx < 0 or length < width or idx > length - width:
+            abort("mover.verified_inbounds_store out of bounds")
+        p.unsafe_store[width=width, alignment=1](idx, val)

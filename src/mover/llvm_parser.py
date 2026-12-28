@@ -99,7 +99,7 @@ class _DebugTables:
         return None
 
     def resolve_loc(self, dbg_id: int) -> SourceLoc | None:
-        """Follow `inlinedAt` chains out of `mover/contracts.mojo` to the user call site."""
+        """Follow `inlinedAt` chains out of mover/stdlib/max wrappers to the user call site."""
         visited: set[int] = set()
         cur: int | None = dbg_id
         fallback: SourceLoc | None = None
@@ -114,11 +114,13 @@ class _DebugTables:
             loc = SourceLoc(file=file_path, line=line, column=col)
             if fallback is None:
                 fallback = loc
-            # Prefer the outermost caller location once we leave mover's own wrapper modules.
-            if (
-                not norm_fp.endswith(("mover/contracts.mojo", "mover/gpu.mojo"))
-                and file_path != "<unknown>"
-            ):
+            is_wrapper = (
+                norm_fp.endswith(("mover/contracts.mojo", "mover/gpu.mojo"))
+                or norm_fp.startswith(("max/mojo/", "stdlib/"))
+                or "/max/mojo/" in norm_fp
+            )
+            # Prefer the outermost caller location once we leave mover/stdlib wrapper modules.
+            if not is_wrapper and file_path != "<unknown>":
                 if inlined_at is None:
                     return loc
                 # Check if inlinedAt is still user code (e.g. `ensuring` -> user fn).
@@ -2702,18 +2704,29 @@ def _llvm_type_byte_size(ty_str: str) -> int | None:
     return None
 
 
+_ADDRSPACE_HEX_RE = re.compile(r"^_as(?:[0-9]+|_other)_hex_([0-9a-fA-F]*)$")
+
+
 def _extract_axiom_reason(callee: str, base: str) -> str | None:
-    """Decode `<base>_hex_<hex>` (PTX-safe) or legacy `<base>::<reason>`."""
-    hex_prefix = f"{base}_hex_"
-    if callee.startswith(hex_prefix):
-        raw_hex = callee[len(hex_prefix) :]
+    """Decode `<base>[_as*]_hex_<hex>` (PTX-safe) or legacy `<base>::<reason>`."""
+    if not callee.startswith(base):
+        return None
+    rest = callee[len(base) :]
+    if rest.startswith("_hex_"):
+        raw_hex = rest[5:]
         try:
             return bytes.fromhex(raw_hex).decode("utf-8")
         except ValueError:
             return raw_hex
-    legacy_prefix = f"{base}::"
-    if callee.startswith(legacy_prefix):
-        return callee[len(legacy_prefix) :]
+    m = _ADDRSPACE_HEX_RE.match(rest)
+    if m is not None:
+        raw_hex = m.group(1)
+        try:
+            return bytes.fromhex(raw_hex).decode("utf-8")
+        except ValueError:
+            return raw_hex
+    if rest.startswith("::"):
+        return rest[2:]
     return None
 
 
@@ -3501,11 +3514,30 @@ def _parse_instruction(
                     return ContractInst(
                         kind="ensures", cond=args[0], loc=loc, ir_line=ir_line
                     ), None
-                if callee == "__mover_prove" and len(args) == 1:
-                    return ContractInst(kind="prove", cond=args[0], loc=loc, ir_line=ir_line), None
+                if callee in ("__mover_prove", "__mover_prove_noassume") and len(args) == 1:
+                    return (
+                        ContractInst(
+                            kind="prove",
+                            cond=args[0],
+                            loc=loc,
+                            ir_line=ir_line,
+                            emits_assume=(callee == "__mover_prove"),
+                        ),
+                        None,
+                    )
                 if callee == "__mover_invariant" and len(args) == 1:
                     return (
                         ContractInst(kind="invariant", cond=args[0], loc=loc, ir_line=ir_line),
+                        None,
+                    )
+                if callee == "__mover_unreachable" and len(args) == 0:
+                    return (
+                        ContractInst(
+                            kind="unreachable",
+                            cond=Operand(const_int=0, ty=I1_TYPE),
+                            loc=loc,
+                            ir_line=ir_line,
+                        ),
                         None,
                     )
                 axiom_reason = _extract_axiom_reason(callee, "__mover_axiom")
@@ -3521,8 +3553,15 @@ def _parse_instruction(
                         None,
                     )
 
-                # 1b) Mover pointer contract markers (aligned / nonnull / disjoint)
-                if callee == "__mover_requires_aligned" and len(args) == 2 and args[1].const_int:
+                # 1b) Mover pointer contract markers (aligned/nonnull/disjoint/bank_conflict_free)
+                if (
+                    (
+                        callee == "__mover_requires_aligned"
+                        or callee.startswith("__mover_requires_aligned_as")
+                    )
+                    and len(args) == 2
+                    and args[1].const_int
+                ):
                     return (
                         PtrContractInst(
                             kind="requires_aligned",
@@ -3537,6 +3576,8 @@ def _parse_instruction(
                     (
                         callee == "__mover_prove_aligned"
                         or callee.startswith("__mover_prove_aligned_as")
+                        or callee == "__mover_prove_aligned_noassume"
+                        or callee.startswith("__mover_prove_aligned_noassume_as")
                     )
                     and len(args) == 2
                     and args[1].const_int
@@ -3544,6 +3585,25 @@ def _parse_instruction(
                     return (
                         PtrContractInst(
                             kind="prove_aligned",
+                            ptr_a=args[0],
+                            align=args[1].const_int,
+                            loc=loc,
+                            ir_line=ir_line,
+                            emits_assume=not callee.startswith("__mover_prove_aligned_noassume"),
+                        ),
+                        None,
+                    )
+                if (
+                    (
+                        callee == "__mover_ensures_aligned"
+                        or callee.startswith("__mover_ensures_aligned_as")
+                    )
+                    and len(args) == 2
+                    and args[1].const_int
+                ):
+                    return (
+                        PtrContractInst(
+                            kind="ensures_aligned",
                             ptr_a=args[0],
                             align=args[1].const_int,
                             loc=loc,
@@ -3612,6 +3672,20 @@ def _parse_instruction(
                         ),
                         None,
                     )
+                if (
+                    callee == "__mover_ensures_disjoint"
+                    or callee.startswith("__mover_ensures_disjoint_as")
+                ) and len(args) == 2:
+                    return (
+                        PtrContractInst(
+                            kind="ensures_disjoint",
+                            ptr_a=args[0],
+                            ptr_b=args[1],
+                            loc=loc,
+                            ir_line=ir_line,
+                        ),
+                        None,
+                    )
                 disjoint_reason = _extract_axiom_reason(callee, "__mover_axiom_disjoint")
                 if disjoint_reason is not None and len(args) == 2:
                     return (
@@ -3626,14 +3700,19 @@ def _parse_instruction(
                         None,
                     )
                 if (
-                    callee in ("__mover_requires_disjoint_slices", "__mover_prove_disjoint_slices")
+                    (
+                        callee == "__mover_requires_disjoint_slices"
+                        or callee.startswith("__mover_requires_disjoint_slices_as")
+                        or callee == "__mover_prove_disjoint_slices"
+                        or callee.startswith("__mover_prove_disjoint_slices_as")
+                    )
                     and len(args) == 6
                     and args[2].const_int is not None
                     and args[5].const_int is not None
                 ):
-                    kind_lit = (
+                    kind_lit: Literal["requires_disjoint_slices", "prove_disjoint_slices"] = (
                         "requires_disjoint_slices"
-                        if callee == "__mover_requires_disjoint_slices"
+                        if callee.startswith("__mover_requires_disjoint_slices")
                         else "prove_disjoint_slices"
                     )
                     return (
@@ -3650,6 +3729,28 @@ def _parse_instruction(
                         ),
                         None,
                     )
+                if (
+                    (
+                        callee == "__mover_prove_bank_conflict_free"
+                        or callee.startswith("__mover_prove_bank_conflict_free_as")
+                    )
+                    and len(args) == 4
+                    and args[1].const_int is not None
+                    and args[2].const_int is not None
+                    and args[3].const_int is not None
+                ):
+                    return (
+                        PtrContractInst(
+                            kind="prove_bank_conflict_free",
+                            ptr_a=args[0],
+                            access_bytes=args[1].const_int,
+                            num_banks=args[2].const_int,
+                            warp_size=args[3].const_int,
+                            loc=loc,
+                            ir_line=ir_line,
+                        ),
+                        None,
+                    )
 
                 # 1c) Mover floating-point contract markers (isfinite / positive / nonneg)
                 if len(args) == 1:
@@ -3659,10 +3760,13 @@ def _parse_instruction(
                             Literal[
                                 "requires_isfinite",
                                 "prove_isfinite",
+                                "ensures_isfinite",
                                 "requires_positive",
                                 "prove_positive",
+                                "ensures_positive",
                                 "requires_nonneg",
                                 "prove_nonneg",
+                                "ensures_nonneg",
                             ],
                             bool,
                         ],
@@ -3671,14 +3775,20 @@ def _parse_instruction(
                         "__mover_requires_isfinite_ptr": ("requires_isfinite", True),
                         "__mover_prove_isfinite": ("prove_isfinite", False),
                         "__mover_prove_isfinite_ptr": ("prove_isfinite", True),
+                        "__mover_ensures_isfinite": ("ensures_isfinite", False),
+                        "__mover_ensures_isfinite_ptr": ("ensures_isfinite", True),
                         "__mover_requires_positive": ("requires_positive", False),
                         "__mover_requires_positive_ptr": ("requires_positive", True),
                         "__mover_prove_positive": ("prove_positive", False),
                         "__mover_prove_positive_ptr": ("prove_positive", True),
+                        "__mover_ensures_positive": ("ensures_positive", False),
+                        "__mover_ensures_positive_ptr": ("ensures_positive", True),
                         "__mover_requires_nonneg": ("requires_nonneg", False),
                         "__mover_requires_nonneg_ptr": ("requires_nonneg", True),
                         "__mover_prove_nonneg": ("prove_nonneg", False),
                         "__mover_prove_nonneg_ptr": ("prove_nonneg", True),
+                        "__mover_ensures_nonneg": ("ensures_nonneg", False),
+                        "__mover_ensures_nonneg_ptr": ("ensures_nonneg", True),
                     }
                     # Strip optional PTX-safe `__<dtype>_<width>` mangling suffix emitted by
                     # `mojo/mover/contracts.mojo` to avoid LLVM signature conflicts when a
@@ -4537,15 +4647,16 @@ def parse_llvm_ir(ir_text: str, target_source: str | None = None) -> VIRModule:
     shared_globals_set: set[str] = set()
     external_shared_globals_set: set[str] = set()
     global_aligns: dict[str, int] = {}
+    global_strings: dict[str, str] = {}
     for line in lines:
-        if "addrspace" not in line or "@" not in line:
+        if "@" not in line or "=" not in line:
             continue
         clean_g = _strip_llvm_comment(line)
         m_g = re.match(r'^\s*(@(?:"[^"]*"|[A-Za-z0-9_.$-]+))\s*=\s*(.+)$', clean_g)
         if m_g is None:
             continue
         g_name, g_rhs = m_g.group(1), m_g.group(2)
-        if re.search(
+        if "addrspace" in g_rhs and re.search(
             r"\baddrspace\s*\(\s*3\s*\)\s+(?:unnamed_addr\s+|local_unnamed_addr\s+)?(?:constant|global)\b",
             g_rhs,
         ):
@@ -4558,12 +4669,20 @@ def parse_llvm_ir(ir_text: str, target_source: str | None = None) -> VIRModule:
                 al_val = int(m_al.group(1))
                 if al_val >= 2 and (al_val & (al_val - 1)) == 0:
                     global_aligns[g_name] = al_val
+        elif 'c"' in g_rhs and "constant" in g_rhs:
+            m_cstr = re.search(
+                r'\bconstant\s+\[\s*\d+\s*x\s*i8\s*\]\s*c"([^"]*)"',
+                g_rhs,
+            )
+            if m_cstr is not None:
+                global_strings[g_name] = _unescape_llvm_quoted(m_cstr.group(1)).rstrip("\x00")
 
     module = VIRModule(
         source_file=src_file,
         global_aligns=global_aligns,
         shared_globals=frozenset(shared_globals_set),
         external_shared_globals=frozenset(external_shared_globals_set),
+        global_strings=global_strings,
     )
 
     i = 0
@@ -4639,6 +4758,9 @@ def parse_llvm_ir(ir_text: str, target_source: str | None = None) -> VIRModule:
                 cur_top_text = next_top_unparsed
             continue
 
+        is_gpu_kernel = bool(
+            re.search(r"(?:^|[\s,])(?:ptx_kernel|amdgpu_kernel)(?=$|[\s,])", hdr.ret_ty_str)
+        )
         ret_ty_str = _strip_define_ret_prefixes(hdr.ret_ty_str)
         ret_ty = parse_llvm_type(ret_ty_str, type_defs=type_defs)
         linkage_name = _extract_callee_name(hdr.callee_raw)
@@ -4921,6 +5043,7 @@ def parse_llvm_ir(ir_text: str, target_source: str | None = None) -> VIRModule:
             blocks=blocks,
             loc=fn_loc,
             is_user_defined=is_user,
+            is_gpu_kernel=is_gpu_kernel,
             ir_define_line=define_line,
             ir_end_line=end_line,
         )

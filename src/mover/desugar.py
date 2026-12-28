@@ -40,24 +40,41 @@ _MOVER_DIRECTIVES = frozenset(
         "axiom",
         "requires_aligned",
         "prove_aligned",
+        "ensures_aligned",
         "axiom_aligned",
+        "prove_bank_conflict_free",
         "requires_nonnull",
         "prove_nonnull",
         "axiom_nonnull",
         "requires_disjoint",
         "prove_disjoint",
+        "ensures_disjoint",
         "axiom_disjoint",
         "requires_disjoint_slices",
         "prove_disjoint_slices",
         "requires_isfinite",
         "prove_isfinite",
+        "ensures_isfinite",
         "axiom_isfinite",
         "requires_positive",
         "prove_positive",
+        "ensures_positive",
         "axiom_positive",
         "requires_nonneg",
         "prove_nonneg",
+        "ensures_nonneg",
         "axiom_nonneg",
+    }
+)
+
+_ENSURES_DIRECTIVES = frozenset(
+    {
+        "ensures",
+        "ensures_aligned",
+        "ensures_disjoint",
+        "ensures_isfinite",
+        "ensures_positive",
+        "ensures_nonneg",
     }
 )
 
@@ -72,6 +89,11 @@ _SIG_LEVEL_DIRECTIVES = frozenset(
         "requires_positive",
         "requires_nonneg",
         "ensures",
+        "ensures_aligned",
+        "ensures_disjoint",
+        "ensures_isfinite",
+        "ensures_positive",
+        "ensures_nonneg",
         "gpu_launch_bounds",
         "axiom",
         "axiom_aligned",
@@ -111,12 +133,14 @@ _KNOWN_MOJO_DECORATORS = frozenset(
 # Single physical line so `res.source.splitlines()[0]` exposes all imported symbols.
 _MOVER_IMPORT_LINE = (
     "from mover import axiom, axiom_aligned, axiom_disjoint, axiom_isfinite, "
-    "axiom_nonneg, axiom_nonnull, axiom_positive, ensures, ensuring, "
-    "gpu_launch_bounds, invariant, mark_divergent, prove, prove_aligned, "
-    "prove_disjoint, prove_disjoint_slices, prove_isfinite, prove_nonneg, "
-    "prove_nonnull, prove_positive, requires, requires_aligned, "
-    "requires_disjoint, requires_disjoint_slices, requires_isfinite, "
-    "requires_nonneg, requires_nonnull, requires_positive"
+    "axiom_nonneg, axiom_nonnull, axiom_positive, ensures, ensures_aligned, "
+    "ensures_disjoint, ensures_isfinite, ensures_nonneg, ensures_positive, "
+    "ensuring, gpu_launch_bounds, invariant, mark_divergent, prove, "
+    "prove_aligned, prove_bank_conflict_free, prove_disjoint, "
+    "prove_disjoint_slices, prove_isfinite, prove_nonneg, prove_nonnull, "
+    "prove_positive, requires, requires_aligned, requires_disjoint, "
+    "requires_disjoint_slices, requires_isfinite, requires_nonneg, "
+    "requires_nonnull, requires_positive"
 )
 
 
@@ -600,10 +624,13 @@ def _rewrite_directive_strict(
         "prove_nonnull",
         "requires_isfinite",
         "prove_isfinite",
+        "ensures_isfinite",
         "requires_positive",
         "prove_positive",
+        "ensures_positive",
         "requires_nonneg",
         "prove_nonneg",
+        "ensures_nonneg",
     ):
         if s.startswith("["):
             raise _err(
@@ -636,12 +663,7 @@ def _rewrite_directive_strict(
         ]
         return f"gpu_launch_bounds({', '.join(checked)})", None
 
-    if kind in (
-        "requires_disjoint",
-        "prove_disjoint",
-        "requires_disjoint_slices",
-        "prove_disjoint_slices",
-    ):
+    if kind in ("requires_disjoint", "prove_disjoint", "ensures_disjoint"):
         if s.startswith("["):
             raise _err(
                 source_name,
@@ -660,7 +682,70 @@ def _rewrite_directive_strict(
         a1 = _validate_single_expr(args[1], source_name=source_name, lineno=lineno, directive=kind)
         return f"{kind}({a0}, {a1})", None
 
-    if kind in ("requires_aligned", "prove_aligned"):
+    if kind in ("requires_disjoint_slices", "prove_disjoint_slices"):
+        if s.startswith("["):
+            raise _err(
+                source_name,
+                lineno,
+                f"'@{kind}' does not take '[...]' comptime parameters",
+            )
+        inner = _unwrap_outer_parens(s, source_name=source_name, lineno=lineno, directive=kind)
+        args = _split_top_level_commas(inner)
+        if len(args) not in (2, 4):
+            raise _err(
+                source_name,
+                lineno,
+                f"'@{kind}' expects 2 arguments (s1, s2) or 4 arguments "
+                f"(p1, len1, p2, len2), got {len(args)}",
+            )
+        checked = [
+            _validate_single_expr(a, source_name=source_name, lineno=lineno, directive=kind)
+            for a in args
+        ]
+        return f"{kind}({', '.join(checked)})", None
+
+    if kind == "prove_bank_conflict_free":
+        if s.startswith("["):
+            b_inner, p_inner = _parse_bracket_and_paren_call(
+                s, source_name=source_name, lineno=lineno, directive=kind
+            )
+            b_args = _split_top_level_commas(b_inner)
+            if not (1 <= len(b_args) <= 3):
+                raise _err(
+                    source_name,
+                    lineno,
+                    "'@prove_bank_conflict_free' expects 1 to 3 integer parameters in '[...]', "
+                    f"got {len(b_args)}",
+                )
+            checked_b = [
+                _validate_align_param(b, source_name=source_name, lineno=lineno, directive=kind)
+                for b in b_args
+            ]
+            p_args = _split_top_level_commas(p_inner)
+            if len(p_args) != 1:
+                raise _err(
+                    source_name,
+                    lineno,
+                    f"'@prove_bank_conflict_free' expects 1 pointer argument, got {len(p_args)}",
+                )
+            ptr_expr = _validate_single_expr(
+                p_args[0], source_name=source_name, lineno=lineno, directive=kind
+            )
+            return f"prove_bank_conflict_free[{', '.join(checked_b)}]({ptr_expr})", None
+        p_inner = _unwrap_outer_parens(s, source_name=source_name, lineno=lineno, directive=kind)
+        p_args = _split_top_level_commas(p_inner)
+        if len(p_args) != 1:
+            raise _err(
+                source_name,
+                lineno,
+                f"'@prove_bank_conflict_free' expects 1 pointer argument, got {len(p_args)}",
+            )
+        ptr_expr = _validate_single_expr(
+            p_args[0], source_name=source_name, lineno=lineno, directive=kind
+        )
+        return f"prove_bank_conflict_free({ptr_expr})", None
+
+    if kind in ("requires_aligned", "prove_aligned", "ensures_aligned"):
         b_inner, p_inner = _parse_bracket_and_paren_call(
             s, source_name=source_name, lineno=lineno, directive=kind
         )
@@ -1238,9 +1323,9 @@ def desugar_mojo_source(
         emit(f"{r_indent}var __mover_result = {first_rhs}", ret_lineno)
         for extra_raw, extra_ln in extra_lines:
             emit(extra_raw, extra_ln)
-        for ens_expr, ens_line in scope.ensures:
-            bound = _bind_ensures_result(ens_expr)
-            emit(f"{r_indent}ensures({bound})", ens_line)
+        for ens_call, ens_line in scope.ensures:
+            bound = _bind_ensures_result(ens_call)
+            emit(f"{r_indent}{bound}", ens_line)
         emit(f"{r_indent}return __mover_result", ret_lineno)
         scope.return_count += 1
 
@@ -1388,7 +1473,7 @@ def desugar_mojo_source(
             if fn_scopes:
                 pop_fn_scopes_to(cur_indent_w)
 
-            rewritten, ensures_expr = _rewrite_directive_strict(
+            rewritten, _ensures_expr = _rewrite_directive_strict(
                 kind,
                 rest,
                 source_name=source_name,
@@ -1445,8 +1530,8 @@ def desugar_mojo_source(
                 )
 
             if is_sig_level:
-                if kind == "ensures" and ensures_expr is not None:
-                    pending_ensures.append((ensures_expr, orig_lineno))
+                if kind in _ENSURES_DIRECTIVES:
+                    pending_ensures.append((rewritten, orig_lineno))
                 else:
                     pending_pre.append((rewritten, orig_lineno))
                 directive_count += 1
@@ -1454,7 +1539,7 @@ def desugar_mojo_source(
                 continue
 
             if (
-                kind == "ensures"
+                kind in _ENSURES_DIRECTIVES
                 and not fn_scopes
                 and any(
                     not line_in_doc[idx_rl] and _DEF_RE.match(rl) is not None
@@ -1464,7 +1549,10 @@ def desugar_mojo_source(
                 raise _err(
                     source_name,
                     orig_lineno,
-                    "'@ensures' directive must precede a 'def' or 'fn' signature",
+                    "'@ensures' directive must precede a 'def' or 'fn' signature"
+                    if kind == "ensures"
+                    else f"'@{kind}' directive must precede a 'def'/'fn' signature "
+                    "or appear inside a function body",
                 )
 
             emit(f"{indent}{rewritten}", orig_lineno)

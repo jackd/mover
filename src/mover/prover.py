@@ -24,8 +24,20 @@ from typing import Literal, cast
 
 import z3
 
+from mover.cache import (
+    CacheStats,
+    VerificationCache,
+    compute_fn_cache_key,
+    compute_fn_file_bases,
+    decode_cached_function_result,
+    digest_vir_function,
+    encode_cached_function_result,
+    serialize_fp_ensures,
+    serialize_vir_function,
+)
 from mover.diagnostics import (
     INT64_MAX,
+    build_candidate_preconditions,
     build_obligation_hint,
     extract_mojo_fn_body_idents,
     extract_mojo_loop_var_name,
@@ -37,9 +49,11 @@ from mover.diagnostics import (
 from mover.divergence import (
     DivergenceWarning,
     analyze_divergent_assumes,
+    analyze_divergent_barriers,
     find_divergent_contract_lines,
 )
 from mover.fp_analysis import (
+    FPEnsuresSummary,
     FPRequiresSummary,
     analyze_function_fp,
     extract_fn_fp_requires,
@@ -224,6 +238,7 @@ class VerificationReport:
     warnings: list[DivergenceWarning] = field(default_factory=list)
     function_symbols: dict[str, str] = field(default_factory=dict)
     proven_facts: ProvenModuleFacts | None = None
+    cache_stats: CacheStats = field(default_factory=CacheStats)
 
     @property
     def ok(self) -> bool:
@@ -781,6 +796,13 @@ class _SymbolicEnv:
         default_factory=dict
     )
     smem_window_base: z3.BitVecRef | None = None
+    divergent_tid_vals: list[z3.BitVecRef] = field(default_factory=list)
+    alloc_ptr_bases: list[z3.BitVecRef] = field(default_factory=list)
+    gep_array_slots: dict[str, tuple[str, int]] = field(default_factory=dict)
+    local_slot_stores: dict[str, Operand] = field(default_factory=dict)
+    local_slot_store_bytes: dict[str, int | None] = field(default_factory=dict)
+    slot_alloca_roots: dict[str, str] = field(default_factory=dict)
+    slot_const_byte_offsets: dict[str, int] = field(default_factory=dict)
 
     def copy(self) -> _SymbolicEnv:
         return _SymbolicEnv(
@@ -801,6 +823,13 @@ class _SymbolicEnv:
             cond_undef_vars=dict(self.cond_undef_vars),
             struct_cond_undef_fields=dict(self.struct_cond_undef_fields),
             smem_window_base=self.smem_window_base,
+            divergent_tid_vals=list(self.divergent_tid_vals),
+            alloc_ptr_bases=list(self.alloc_ptr_bases),
+            gep_array_slots=dict(self.gep_array_slots),
+            local_slot_stores=dict(self.local_slot_stores),
+            local_slot_store_bytes=dict(self.local_slot_store_bytes),
+            slot_alloca_roots=dict(self.slot_alloca_roots),
+            slot_const_byte_offsets=dict(self.slot_const_byte_offsets),
         )
 
 
@@ -835,6 +864,349 @@ class _FunctionSummary:
     contract_dep_agg_leaves: set[tuple[int, tuple[int, ...]]] = field(default_factory=set)
     fp_requires: list[FPRequiresSummary] = field(default_factory=list)
     has_internal_undef_contract: bool = False
+    ptr_return_bases: list[z3.BitVecRef | None] = field(default_factory=list)
+    ptr_return_offsets: list[z3.BitVecRef | None] = field(default_factory=list)
+    ensures_aligns: tuple[int, ...] = ()
+    fp_ensures: FPEnsuresSummary | None = None
+    summary_gpu_sregs: dict[str, Z3Val] = field(default_factory=dict)
+
+
+_GEP_PTR_ARRAY_SLOT_RE = re.compile(
+    r"=\s*getelementptr\s+(?:inbounds\s+)?\[\s*\d+\s*x\s*ptr\s*\]\s*,\s*ptr\s+(%[^\s,]+)"
+    r"\s*,\s*i\d+\s+0\s*,\s*i\d+\s+(\d+)\b"
+)
+_STATIC_STRING_GLOBAL_RE = re.compile(r'@(?:"[^"]*"|[A-Za-z0-9_.$-]+)')
+_STATIC_DIM_TRIPLE_RE = re.compile(
+    r"\{\s*i64\s+(-?\d+)\s*,\s*i64\s+(-?\d+)\s*,\s*i64\s+(-?\d+)\s*\}"
+)
+
+
+def _is_gpu_enqueue_call(callee: str) -> bool:
+    return "::_enqueue_packed" in callee
+
+
+def _is_gpu_load_fn_call(callee: str) -> bool:
+    return "::_load_function(" in callee or callee.endswith("::_load_function")
+
+
+def _is_gpu_alloc_call(callee: str) -> bool:
+    return "LegacyDeviceContext::enqueue_create_buffer" in callee
+
+
+def _extract_static_string_global(op: Operand, global_strings: dict[str, str]) -> str | None:
+    if not op.var:
+        return None
+    for m in _STATIC_STRING_GLOBAL_RE.finditer(op.var):
+        val = global_strings.get(m.group(0))
+        if val is not None:
+            return val
+    return None
+
+
+def _parse_static_dim_triple(op: Operand) -> tuple[int, int, int] | None:
+    if not op.var:
+        return None
+    s = op.var.strip()
+    if s == "zeroinitializer":
+        return (0, 0, 0)
+    m = _STATIC_DIM_TRIPLE_RE.search(s)
+    if m is None:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def _parse_local_slot_store(raw: str) -> tuple[str, Operand] | None:
+    s = raw.strip()
+    if not s.startswith("store "):
+        return None
+    rest = s[6:].lstrip()
+    if rest.startswith("volatile "):
+        rest = rest[9:].lstrip()
+    parts = _split_top_level(rest, ",")
+    if len(parts) < 2:
+        return None
+    val_part = parts[0].strip()
+    dst_part = parts[1].strip()
+    m_dst = re.match(r"^ptr\s+(%[^\s,]+)$", dst_part)
+    if m_dst is None:
+        return None
+    ty_consumed = _consume_llvm_type(val_part)
+    if ty_consumed is None:
+        return None
+    val_ty, val_str = ty_consumed
+    val_str = val_str.strip()
+    if not val_str:
+        return None
+    op = parse_operand(val_str, val_ty)
+    return normalize_local_ssa_name(m_dst.group(1)), op
+
+
+def _parse_local_slot_load(raw: str) -> tuple[VIRType, str] | None:
+    if "=" not in raw:
+        return None
+    rhs = raw.split("=", 1)[1].strip()
+    if not rhs.startswith("load "):
+        return None
+    rest = rhs[5:].lstrip()
+    if rest.startswith("volatile "):
+        rest = rest[9:].lstrip()
+    parts = _split_top_level(rest, ",")
+    if len(parts) < 2:
+        return None
+    ty_part = parts[0].strip()
+    src_part = parts[1].strip()
+    m_src = re.match(r"^ptr\s+(%[^\s,]+)$", src_part)
+    if m_src is None:
+        return None
+    ty_consumed = _consume_llvm_type(ty_part)
+    if ty_consumed is None:
+        return None
+    load_ty, leftover = ty_consumed
+    if leftover.strip():
+        return None
+    return load_ty, normalize_local_ssa_name(m_src.group(1))
+
+
+_GEP_UNKNOWN_BASE_PTR_RE = re.compile(
+    r"^getelementptr\b.*,\s*ptr(?:\s+addrspace\(\d+\))?\s+(%[^\s,]+)"
+)
+_GEP_ALL_ZERO_INDICES_RE = re.compile(
+    r"^getelementptr\b.*,\s*ptr(?:\s+addrspace\(\d+\))?\s+(%[^\s,]+)"
+    r"((?:\s*,\s*i\d+\s+0)+)(?:\s*,\s*![^\s,]+\s+![^\s,]+)*\s*$"
+)
+_STORE_DEST_PTR_RE = re.compile(r",\s*ptr(?:\s+addrspace\(\d+\))?\s+(%[^\s,]+)")
+_ATOMIC_DEST_PTR_RE = re.compile(r"\bptr(?:\s+addrspace\(\d+\))?\s+(%[^\s,]+)")
+
+
+def _type_store_byte_size(ty: VIRType) -> int | None:
+    if ty.kind == "ptr":
+        return 8
+    if ty.kind in ("int", "float") and ty.bits > 0:
+        return (ty.bits + 7) // 8
+    return None
+
+
+def _slots_provably_disjoint(
+    dst_slot: str,
+    dst_bytes: int | None,
+    other_slot: str,
+    other_bytes: int | None,
+    env: _SymbolicEnv,
+) -> bool:
+    """Return True ONLY when `dst_slot` and `other_slot` are provably non-overlapping."""
+    if dst_slot == other_slot:
+        return False
+    # (a) Distinct constant indices into the same `[N x ptr]` array GEP (<= 8B slot stores).
+    gep_a = env.gep_array_slots.get(dst_slot)
+    gep_b = env.gep_array_slots.get(other_slot)
+    if (
+        gep_a is not None
+        and gep_b is not None
+        and gep_a[0] == gep_b[0]
+        and gep_a[1] != gep_b[1]
+        and dst_bytes is not None
+        and dst_bytes <= 8
+        and other_bytes is not None
+        and other_bytes <= 8
+    ):
+        return True
+    # (b) Distinct known function-local `alloca` roots are always disjoint stack objects.
+    root_a = env.slot_alloca_roots.get(dst_slot)
+    root_b = env.slot_alloca_roots.get(other_slot)
+    if root_a is not None and root_b is not None:
+        if root_a != root_b:
+            return True
+        # (c) Same `alloca` root with provably non-overlapping constant byte ranges.
+        if dst_bytes is not None and other_bytes is not None:
+            off_a = env.slot_const_byte_offsets.get(dst_slot)
+            off_b = env.slot_const_byte_offsets.get(other_slot)
+            if off_a is not None and off_b is not None:
+                return (off_a + dst_bytes <= off_b) or (off_b + other_bytes <= off_a)
+            # (d) Same symbolic `ptr_base` with constant offset diff (e.g. `pad + 8` vs `pad`).
+            pbase_a = env.ptr_bases.get(dst_slot)
+            pbase_b = env.ptr_bases.get(other_slot)
+            poff_a = env.ptr_offsets.get(dst_slot)
+            poff_b = env.ptr_offsets.get(other_slot)
+            if (
+                pbase_a is not None
+                and pbase_b is not None
+                and pbase_a.get_id() == pbase_b.get_id()
+                and poff_a is not None
+                and poff_b is not None
+            ):
+                diff = z3.simplify(poff_a - poff_b)
+                if z3.is_bv_value(diff):
+                    delta = cast(z3.BitVecNumRef, diff).as_signed_long()
+                    if (other_bytes <= delta < (1 << 60)) or (-(1 << 60) < delta <= -dst_bytes):
+                        return True
+        return False
+    return False
+
+
+def _invalidate_local_slots_for_store(
+    dst_slot: str,
+    dst_bytes: int | None,
+    env: _SymbolicEnv,
+) -> None:
+    """Invalidate all `env.local_slot_stores` entries not provably disjoint from `dst_slot`."""
+    if not env.local_slot_stores:
+        return
+    norm = normalize_local_ssa_name(dst_slot)
+    for slot_k in list(env.local_slot_stores):
+        other_bytes = env.local_slot_store_bytes.get(slot_k)
+        if not _slots_provably_disjoint(norm, dst_bytes, slot_k, other_bytes, env):
+            env.local_slot_stores.pop(slot_k, None)
+            env.local_slot_store_bytes.pop(slot_k, None)
+
+
+def _invalidate_local_slot_ptr(ptr_var: str, env: _SymbolicEnv) -> None:
+    """Invalidate `ptr_var` and any local slots sharing its base in `env.local_slot_stores`."""
+    if not env.local_slot_stores:
+        return
+    norm = normalize_local_ssa_name(ptr_var)
+    env.local_slot_stores.pop(norm, None)
+    env.local_slot_store_bytes.pop(norm, None)
+    base_arr = env.gep_array_slots.get(norm)
+    if base_arr is not None:
+        env.local_slot_stores.pop(base_arr[0], None)
+        env.local_slot_store_bytes.pop(base_arr[0], None)
+    for slot_var, (arr_var, _idx) in env.gep_array_slots.items():
+        if arr_var == norm:
+            env.local_slot_stores.pop(slot_var, None)
+            env.local_slot_store_bytes.pop(slot_var, None)
+    p_root = env.slot_alloca_roots.get(norm)
+    if p_root is not None:
+        for slot_k in list(env.local_slot_stores):
+            if env.slot_alloca_roots.get(slot_k) == p_root:
+                env.local_slot_stores.pop(slot_k, None)
+                env.local_slot_store_bytes.pop(slot_k, None)
+    p_base = env.ptr_bases.get(ptr_var)
+    if p_base is None:
+        p_base = env.ptr_bases.get(norm)
+    if p_base is not None:
+        p_base_id = p_base.get_id()
+        for slot_k in list(env.local_slot_stores):
+            s_base = env.ptr_bases.get(slot_k)
+            if s_base is not None and s_base.get_id() == p_base_id:
+                env.local_slot_stores.pop(slot_k, None)
+                env.local_slot_store_bytes.pop(slot_k, None)
+
+
+def _invalidate_call_ptr_slots(inst: CallInst, env: _SymbolicEnv) -> None:
+    """Invalidate local stack slots that may be modified by `inst`."""
+    if not env.local_slot_stores:
+        return
+    if inst.callee.startswith("llvm.lifetime.start.") and len(inst.args) >= 2 and inst.args[1].var:
+        _invalidate_local_slot_ptr(inst.args[1].var, env)
+    elif (
+        inst.callee.startswith(("llvm.memcpy.", "llvm.memmove.", "llvm.memset."))
+        and len(inst.args) >= 1
+        and inst.args[0].var
+    ):
+        _invalidate_local_slot_ptr(inst.args[0].var, env)
+    elif not inst.callee.startswith("llvm.") and not _is_gpu_enqueue_call(inst.callee):
+        for a_op in inst.args:
+            if a_op.ty.kind == "ptr" and a_op.var:
+                _invalidate_local_slot_ptr(a_op.var, env)
+
+
+def _invalidate_local_slot_stores_in_diamond(
+    bmap: dict[str, BasicBlock],
+    branch_blk: str,
+    join_blk: str,
+    env: _SymbolicEnv,
+) -> None:
+    """Soundly invalidate `env.local_slot_stores` for any writes inside a collapsed diamond."""
+    if not env.local_slot_stores or branch_blk not in bmap:
+        return
+    visited: set[str] = set()
+    stack = [s for s in _cfg_succs(bmap[branch_blk]) if s != join_blk]
+    while stack:
+        cur = stack.pop()
+        if cur in visited or cur not in bmap:
+            continue
+        visited.add(cur)
+        for s in _cfg_succs(bmap[cur]):
+            if s != join_blk and s not in visited:
+                stack.append(s)
+    if not visited:
+        return
+
+    defined_non_alloca: set[str] = set()
+    defined_alloca: set[str] = set()
+    for lbl in visited:
+        for inst in bmap[lbl].instructions:
+            dest = getattr(inst, "dest", None)
+            if not isinstance(dest, str) or not dest:
+                continue
+            norm_d = normalize_local_ssa_name(dest)
+            if isinstance(inst, UnknownInst):
+                rhs = inst.raw.split("=", 1)[1].strip() if "=" in inst.raw else ""
+                if rhs.startswith("alloca "):
+                    defined_alloca.add(norm_d)
+                    continue
+            defined_non_alloca.add(norm_d)
+
+    for lbl in visited:
+        for inst in bmap[lbl].instructions:
+            if not env.local_slot_stores:
+                return
+            if isinstance(inst, CallInst):
+                if (
+                    inst.callee.startswith("llvm.lifetime.start.")
+                    and len(inst.args) >= 2
+                    and inst.args[1].var
+                ):
+                    norm_a = normalize_local_ssa_name(inst.args[1].var)
+                    if norm_a in defined_non_alloca:
+                        env.local_slot_stores.clear()
+                        return
+                    if norm_a not in defined_alloca:
+                        _invalidate_local_slot_ptr(inst.args[1].var, env)
+                elif (
+                    inst.callee.startswith(("llvm.memcpy.", "llvm.memmove.", "llvm.memset."))
+                    and len(inst.args) >= 1
+                    and inst.args[0].var
+                ):
+                    norm_a = normalize_local_ssa_name(inst.args[0].var)
+                    if norm_a in defined_non_alloca:
+                        env.local_slot_stores.clear()
+                        return
+                    if norm_a not in defined_alloca:
+                        _invalidate_local_slot_ptr(inst.args[0].var, env)
+                elif not inst.callee.startswith("llvm.") and not _is_gpu_enqueue_call(inst.callee):
+                    for a_op in inst.args:
+                        if a_op.ty.kind == "ptr" and a_op.var:
+                            norm_a = normalize_local_ssa_name(a_op.var)
+                            if norm_a in defined_non_alloca:
+                                env.local_slot_stores.clear()
+                                return
+                            if norm_a not in defined_alloca:
+                                _invalidate_local_slot_ptr(a_op.var, env)
+            elif isinstance(inst, UnknownInst):
+                s = inst.raw.strip()
+                parsed_store = _parse_local_slot_store(s)
+                if parsed_store is not None:
+                    dst_slot, _ = parsed_store
+                    if dst_slot in defined_non_alloca:
+                        env.local_slot_stores.clear()
+                        return
+                    if dst_slot not in defined_alloca:
+                        _invalidate_local_slot_ptr(dst_slot, env)
+                else:
+                    rhs = s.split("=", 1)[1].strip() if "=" in s else s
+                    if (
+                        s.startswith(("store ", "atomicrmw ", "cmpxchg "))
+                        or rhs.startswith(("atomicrmw ", "cmpxchg "))
+                        or (
+                            "@llvm.memcpy." in rhs
+                            or "@llvm.memmove." in rhs
+                            or "@llvm.memset." in rhs
+                        )
+                        or (_RAW_CALL_RE.search(rhs) is not None and "@llvm." not in rhs)
+                    ):
+                        env.local_slot_stores.clear()
+                        return
 
 
 _MAX_EXPANDED_AGG_LEAVES = 64
@@ -947,9 +1319,38 @@ def _ensure_struct_leaf_materialized(
 
 
 def _ptr_contract_label(inst: PtrContractInst) -> str:
-    if inst.kind == "prove_aligned" and inst.align > 0:
-        return f"mover.prove_aligned[{inst.align}](...)"
+    if inst.kind in ("prove_aligned", "ensures_aligned") and inst.align > 0:
+        return f"mover.{inst.kind}[{inst.align}](...)"
+    if inst.kind == "prove_bank_conflict_free":
+        return f"mover.prove_bank_conflict_free[{inst.access_bytes}](...)"
     return f"mover.{inst.kind}(...)"
+
+
+def _collect_z3_uninterpreted_consts(expr: z3.ExprRef) -> list[z3.ExprRef]:
+    """Return unique uninterpreted Z3 constants appearing in `expr`."""
+    found: list[z3.ExprRef] = []
+    seen_ids: set[int] = set()
+    visited: set[int] = set()
+    stack: list[z3.ExprRef] = [expr]
+    while stack:
+        cur = stack.pop()
+        cid = cur.get_id()
+        if cid in visited:
+            continue
+        visited.add(cid)
+        n = cur.num_args()
+        if n == 0:
+            if (
+                z3.is_const(cur)
+                and cur.decl().kind() == z3.Z3_OP_UNINTERPRETED
+                and cid not in seen_ids
+            ):
+                seen_ids.add(cid)
+                found.append(cur)
+        else:
+            for i in range(n):
+                stack.append(cur.arg(i))
+    return found
 
 
 _UNDEF_OPERAND_VARS = frozenset({"", "undef", "poison"})
@@ -1343,6 +1744,42 @@ def _propagate_havoc_undef_in_loop_body(
                 changed = True
 
 
+_CONST_GEP_RE = re.compile(r"^getelementptr(?:\s+(?:inbounds|nuw|nusw))*\s*\((.+)\)$")
+_CONST_GEP_PTR_RE = re.compile(r"^ptr(?:\s+addrspace\(\d+\))?\s+(@(?:\"[^\"]+\"|[^\s,)]+))$")
+_CONST_GEP_IDX_RE = re.compile(r"^i\d+\s+(-?\d+)$")
+_CONST_GEP_ELEM_BYTES = {
+    "i8": 1,
+    "i16": 2,
+    "half": 2,
+    "bfloat": 2,
+    "i32": 4,
+    "float": 4,
+    "i64": 8,
+    "double": 8,
+    "ptr": 8,
+}
+
+
+def _parse_const_gep_expr(raw: str | None) -> tuple[str, int] | None:
+    """Parse canonical LLVM constant GEP `getelementptr ...(elem_ty, ptr @g, iN off)`."""
+    if not raw or not raw.startswith("getelementptr"):
+        return None
+    m = _CONST_GEP_RE.match(raw.strip())
+    if m is None:
+        return None
+    parts = [p.strip() for p in _split_top_level(m.group(1))]
+    if len(parts) != 3:
+        return None
+    elem_bytes = _CONST_GEP_ELEM_BYTES.get(parts[0])
+    if elem_bytes is None:
+        return None
+    m_ptr = _CONST_GEP_PTR_RE.match(parts[1])
+    m_idx = _CONST_GEP_IDX_RE.match(parts[2])
+    if m_ptr is None or m_idx is None:
+        return None
+    return m_ptr.group(1), int(m_idx.group(1)) * elem_bytes
+
+
 def _get_ptr_base(op: Operand, env: _SymbolicEnv, fresh: _FreshGen) -> z3.BitVecRef:
     if _is_may_undef_operand(op, env):
         return fresh.bv(64, tag="base_undef")
@@ -1354,6 +1791,9 @@ def _get_ptr_base(op: Operand, env: _SymbolicEnv, fresh: _FreshGen) -> z3.BitVec
                 z3.If(def_g, env.ptr_bases[op.var], fresh.bv(64, tag="base_undef")),
             )
         return fresh.bv(64, tag="base_undef")
+    cgep = _parse_const_gep_expr(op.var)
+    if cgep is not None:
+        return _get_ptr_base(Operand(var=cgep[0], ty=PTR_TYPE), env, fresh)
     key = op.var or str(op)
     if key not in env.ptr_bases:
         tag_s = key.lstrip("%")
@@ -1373,6 +1813,10 @@ def _get_ptr_offset(op: Operand, env: _SymbolicEnv, fresh: _FreshGen) -> z3.BitV
                 z3.If(def_g, env.ptr_offsets[op.var], fresh.bv(64, tag="off_undef")),
             )
         return fresh.bv(64, tag="off_undef")
+    cgep = _parse_const_gep_expr(op.var)
+    if cgep is not None:
+        base_off = _get_ptr_offset(Operand(var=cgep[0], ty=PTR_TYPE), env, fresh)
+        return cast(z3.BitVecRef, base_off + z3.BitVecVal(cgep[1], 64))
     key = op.var or str(op)
     _ = _get_ptr_base(op, env, fresh)
     if key not in env.ptr_offsets:
@@ -1402,7 +1846,9 @@ def _make_active_slice_scope(
 
 
 def _ptr_contract_formula(inst: PtrContractInst, env: _SymbolicEnv, fresh: _FreshGen) -> z3.BoolRef:
-    if inst.kind in ("requires_aligned", "prove_aligned", "axiom_aligned"):
+    if inst.kind == "prove_bank_conflict_free":
+        return cast(z3.BoolRef, z3.BoolVal(True))
+    if inst.kind in ("requires_aligned", "prove_aligned", "axiom_aligned", "ensures_aligned"):
         addr = _get_ptr_addr(inst.ptr_a, env, fresh)
         mask = z3.BitVecVal(max(1, inst.align) - 1, 64)
         return cast(z3.BoolRef, (addr & mask) == z3.BitVecVal(0, 64))
@@ -1440,11 +1886,13 @@ def _ptr_contract_formula(inst: PtrContractInst, env: _SymbolicEnv, fresh: _Fres
     return cast(z3.BoolRef, b1 != b2)
 
 
-def _ptr_contract_role(kind: str) -> Literal["requires", "prove", "axiom"]:
+def _ptr_contract_role(kind: str) -> Literal["requires", "prove", "axiom", "ensures"]:
     if kind.startswith("requires_"):
         return "requires"
     if kind.startswith("prove_"):
         return "prove"
+    if kind.startswith("ensures_"):
+        return "ensures"
     return "axiom"
 
 
@@ -1460,6 +1908,10 @@ def _eval_operand(op: Operand, env: _SymbolicEnv, fresh: _FreshGen) -> Z3Val:
         return _eval_cond_undef(env.cond_undef_vars[op.var], fresh)
     if op.var is not None and op.var in env.values:
         return env.values[op.var]
+    cgep = _parse_const_gep_expr(op.var)
+    if cgep is not None:
+        base_v = _as_bv(_eval_operand(Operand(var=cgep[0], ty=PTR_TYPE), env, fresh), 64)
+        return cast(z3.BitVecRef, base_v + z3.BitVecVal(cgep[1], 64))
     sym = fresh.for_type(op.ty, tag="ext")
     if op.var is not None:
         env.values[op.var] = sym
@@ -1788,6 +2240,15 @@ def _eval_pure_inst(
             env.ptr_bases[inst.dest] = s_base
             env.ptr_offsets[inst.dest] = s_off
             env.ptr_root_addrs[inst.dest] = s_root
+            if inst.val.var is not None:
+                src_norm = normalize_local_ssa_name(inst.val.var)
+                dst_norm = normalize_local_ssa_name(inst.dest)
+                if src_norm in env.slot_alloca_roots:
+                    env.slot_alloca_roots[dst_norm] = env.slot_alloca_roots[src_norm]
+                    if src_norm in env.slot_const_byte_offsets:
+                        env.slot_const_byte_offsets[dst_norm] = env.slot_const_byte_offsets[
+                            src_norm
+                        ]
         elif inst.op == "addrspacecast" and inst.src_ty.kind == "ptr" and inst.dst_ty.kind == "ptr":
             src_addr = _get_ptr_addr(inst.val, env, fresh)
             src_key = inst.val.var or str(inst.val)
@@ -1834,6 +2295,15 @@ def _eval_pure_inst(
                 env.ptr_offsets[inst.dest] = s_off
                 env.values[inst.dest] = fresh.for_type(inst.dst_ty, tag="cast")
                 env.ptr_root_addrs.pop(inst.dest, None)
+            if inst.val.var is not None:
+                src_norm = normalize_local_ssa_name(inst.val.var)
+                dst_norm = normalize_local_ssa_name(inst.dest)
+                if src_norm in env.slot_alloca_roots:
+                    env.slot_alloca_roots[dst_norm] = env.slot_alloca_roots[src_norm]
+                    if src_norm in env.slot_const_byte_offsets:
+                        env.slot_const_byte_offsets[dst_norm] = env.slot_const_byte_offsets[
+                            src_norm
+                        ]
         else:
             _clear_undef_dest(inst.dest, env)
             if _is_tracked_agg_type(inst.dst_ty):
@@ -2137,6 +2607,18 @@ def _eval_pure_inst(
         env.ptr_bases[inst.dest] = base_base
         env.ptr_offsets[inst.dest] = base_off + byte_delta
         env.ptr_root_addrs[inst.dest] = root_addr
+        if inst.base.var is not None:
+            base_norm = normalize_local_ssa_name(inst.base.var)
+            dst_norm = normalize_local_ssa_name(inst.dest)
+            if base_norm in env.slot_alloca_roots:
+                env.slot_alloca_roots[dst_norm] = env.slot_alloca_roots[base_norm]
+                if base_norm in env.slot_const_byte_offsets and inst.index.const_int is not None:
+                    env.slot_const_byte_offsets[dst_norm] = (
+                        env.slot_const_byte_offsets[base_norm]
+                        + inst.index.const_int * inst.elem_bytes
+                    )
+                else:
+                    env.slot_const_byte_offsets.pop(dst_norm, None)
         return
 
     if isinstance(inst, IntrinsicInst):
@@ -2214,7 +2696,103 @@ def _eval_pure_inst(
         env.values[inst.dest] = fresh.for_type(I1_TYPE, tag="fcmp")
         return
 
-    if isinstance(inst, UnknownInst) and inst.dest is not None:
+    if isinstance(inst, DivergentMarkInst):
+        v = _eval_operand(inst.val, env, fresh)
+        if z3.is_bv(v):
+            bv = cast(z3.BitVecRef, v)
+            if all(existing.get_id() != bv.get_id() for existing in env.divergent_tid_vals):
+                env.divergent_tid_vals.append(bv)
+        return
+
+    if isinstance(inst, UnknownInst):
+        if inst.dest is None:
+            parsed_store = _parse_local_slot_store(inst.raw)
+            if parsed_store is not None:
+                dst_slot, stored_op = parsed_store
+                store_bytes = _type_store_byte_size(stored_op.ty)
+                _invalidate_local_slots_for_store(dst_slot, store_bytes, env)
+                env.local_slot_stores[dst_slot] = stored_op
+                env.local_slot_store_bytes[dst_slot] = store_bytes
+            else:
+                s_raw = inst.raw.strip()
+                if s_raw.startswith(("store ", "atomicrmw ", "cmpxchg ")):
+                    m_dst = _STORE_DEST_PTR_RE.search(s_raw)
+                    if m_dst is not None:
+                        _invalidate_local_slots_for_store(m_dst.group(1), None, env)
+                    else:
+                        env.local_slot_stores.clear()
+                        env.local_slot_store_bytes.clear()
+            return
+        rhs = inst.raw.split("=", 1)[1].strip() if "=" in inst.raw else ""
+        norm_dest = normalize_local_ssa_name(inst.dest)
+        if rhs.startswith(("atomicrmw ", "cmpxchg ")):
+            m_dst = _ATOMIC_DEST_PTR_RE.search(rhs)
+            if m_dst is not None:
+                _invalidate_local_slots_for_store(m_dst.group(1), None, env)
+            else:
+                env.local_slot_stores.clear()
+                env.local_slot_store_bytes.clear()
+        elif rhs.startswith("alloca "):
+            env.slot_alloca_roots[norm_dest] = norm_dest
+            env.slot_const_byte_offsets[norm_dest] = 0
+        else:
+            m_gep_slot = _GEP_PTR_ARRAY_SLOT_RE.search(inst.raw)
+            if m_gep_slot is not None:
+                arr_norm = normalize_local_ssa_name(m_gep_slot.group(1))
+                slot_idx = int(m_gep_slot.group(2))
+                env.gep_array_slots[norm_dest] = (arr_norm, slot_idx)
+                if arr_norm in env.slot_alloca_roots:
+                    env.slot_alloca_roots[norm_dest] = env.slot_alloca_roots[arr_norm]
+                    if arr_norm in env.slot_const_byte_offsets:
+                        env.slot_const_byte_offsets[norm_dest] = (
+                            env.slot_const_byte_offsets[arr_norm] + slot_idx * 8
+                        )
+            elif rhs.startswith("getelementptr"):
+                m_gep_zero = _GEP_ALL_ZERO_INDICES_RE.search(rhs)
+                if m_gep_zero is not None:
+                    base_norm = normalize_local_ssa_name(m_gep_zero.group(1))
+                    if base_norm in env.slot_alloca_roots:
+                        env.slot_alloca_roots[norm_dest] = env.slot_alloca_roots[base_norm]
+                        if base_norm in env.slot_const_byte_offsets:
+                            env.slot_const_byte_offsets[norm_dest] = env.slot_const_byte_offsets[
+                                base_norm
+                            ]
+                else:
+                    m_gep_base = _GEP_UNKNOWN_BASE_PTR_RE.search(rhs)
+                    if m_gep_base is not None:
+                        base_norm = normalize_local_ssa_name(m_gep_base.group(1))
+                        if base_norm in env.slot_alloca_roots:
+                            env.slot_alloca_roots[norm_dest] = env.slot_alloca_roots[base_norm]
+        parsed_load = _parse_local_slot_load(inst.raw)
+        if parsed_load is not None:
+            load_ty, src_slot = parsed_load
+            stored_op = env.local_slot_stores.get(src_slot)
+            if (
+                stored_op is not None
+                and load_ty.kind == "ptr"
+                and (
+                    stored_op.ty.kind == "ptr"
+                    or (stored_op.ty.kind == "int" and stored_op.ty.bits == 64)
+                )
+            ):
+                _clear_undef_dest(inst.dest, env)
+                _purge_struct_dest(inst.dest, env)
+                if stored_op.ty.kind == "ptr":
+                    src_addr = _get_ptr_addr(stored_op, env, fresh)
+                    src_base = _get_ptr_base(stored_op, env, fresh)
+                    src_off = _get_ptr_offset(stored_op, env, fresh)
+                    src_key = stored_op.var or str(stored_op)
+                    env.values[inst.dest] = src_addr
+                    env.ptr_bases[inst.dest] = src_base
+                    env.ptr_offsets[inst.dest] = src_off
+                    env.ptr_root_addrs[inst.dest] = env.ptr_root_addrs.get(src_key, src_addr)
+                else:
+                    src_addr = _as_bv(_eval_operand(stored_op, env, fresh), 64)
+                    env.values[inst.dest] = src_addr
+                    env.ptr_bases[inst.dest] = fresh.bv(64, tag="pbase_cast")
+                    env.ptr_offsets[inst.dest] = z3.BitVecVal(0, 64)
+                    env.ptr_root_addrs[inst.dest] = src_addr
+                return
         _clear_undef_dest(inst.dest, env)
         if _is_tracked_agg_type(inst.ty):
             _purge_struct_dest(inst.dest, env)
@@ -3531,7 +4109,10 @@ def _filter_cone_of_influence(
         return {}
     cone = _collect_z3_leaves(goal)
     if not cone:
-        return {}
+        for c in _flatten_conjuncts(assumptions):
+            cone |= _collect_z3_leaves(c)
+        if not cone:
+            return dict(named_inputs)
     clause_leaves = [
         lv for lv in (_collect_z3_leaves(c) for c in _flatten_conjuncts(assumptions)) if lv
     ]
@@ -3924,23 +4505,31 @@ class ModuleVerifier:
         max_paths: int = 128,
         *,
         collect_facts: bool = False,
+        cache: VerificationCache | None = None,
     ) -> None:
         self.module = module
         self.timeout_ms = timeout_ms
         self.max_paths = max_paths
         self.collect_facts = collect_facts
+        self.cache = cache
+        self._cache_hits: int = 0
+        self._cache_misses: int = 0
+        self._vir_digest_memo: dict[str, str] = {}
         self.fresh = _FreshGen("m")
         self.report = VerificationReport(
             source_file=module.source_file,
             proven_facts=ProvenModuleFacts() if collect_facts else None,
+            cache_stats=CacheStats(enabled=cache is not None),
         )
         self._summaries: dict[str, _FunctionSummary] = {}
         self._nonuser_summaries: dict[str, _FunctionSummary | None] = {}
         self._building_nonuser: set[str] = set()
         self._called_functions: set[str] = set()
+        self._fn_called_functions: set[str] = set()
         self._seen_axioms: set[tuple[str, SourceLoc | None, str]] = set()
         self._obligation_sites: dict[tuple[str, tuple[object, ...]], int] = {}
         self._pinned_z3_refs: list[object] = []
+        self._gpu_func_handles: dict[int, str] = {}
         self._tainted_undef_sym_ids: set[int] = set()
         self._sat_cache: dict[tuple[int, ...], bool] = {}
         self._entails_cache: dict[tuple[tuple[int, ...], int, int], bool] = {}
@@ -3949,6 +4538,7 @@ class ModuleVerifier:
         self._fn_facts_truncated: bool = False
         self._fn_align_states: dict[int, int] = {}
         self._fn_branch_states: dict[int, bool | Literal["BOTH"]] = {}
+        self._fn_gpu_launch_sites: dict[int, list[tuple[str, tuple[Operand, ...]]]] = {}
         self._fn_has_align_contracts: bool = False
         self._fn_max_contract_align: int = 16
         self._fn_has_any_contracts: bool = False
@@ -3958,6 +4548,7 @@ class ModuleVerifier:
         self._fn_slice_meta: dict[int, tuple[bool, set[int]]] = {}
         self._fn_reached_slice_markers: set[int] = set()
         self._fn_slice_mem_states: dict[tuple[int, int], Literal["LHS", "RHS", "NONE"]] = {}
+        self._fn_failed_z3_call_sites: set[int] = set()
         self._target_source_path: str = module.source_file
         self._target_source_name: str = Path(module.source_file).name if module.source_file else ""
 
@@ -3997,14 +4588,24 @@ class ModuleVerifier:
             c_list: list[str] = []
             for blk in fn.blocks:
                 for inst in blk.instructions:
-                    if (
-                        isinstance(inst, CallInst)
-                        and inst.callee != fn.name
-                        and inst.callee in user_fn_map
-                        and inst.callee not in seen_c
-                    ):
-                        seen_c.add(inst.callee)
-                        c_list.append(inst.callee)
+                    if isinstance(inst, CallInst):
+                        if (
+                            inst.callee != fn.name
+                            and inst.callee in user_fn_map
+                            and inst.callee not in seen_c
+                        ):
+                            seen_c.add(inst.callee)
+                            c_list.append(inst.callee)
+                        else:
+                            k_sym = self._resolve_gpu_kernel_symbol_static(inst)
+                            if (
+                                k_sym is not None
+                                and k_sym != fn.name
+                                and k_sym in user_fn_map
+                                and k_sym not in seen_c
+                            ):
+                                seen_c.add(k_sym)
+                                c_list.append(k_sym)
             callees_of[fn.name] = c_list
 
         visited_cg: set[str] = set()
@@ -4034,8 +4635,51 @@ class ModuleVerifier:
             self._verify_function(fn)
 
         for fn in user_fns:
+            fn_disp = _user_fn_display_name(fn.display_name)
+            proven_unreach_locs = {
+                ob.loc
+                for ob in self.report.obligations
+                if ob.function == fn_disp
+                and "verified_unreachable" in ob.detail
+                and ob.status == "PROVEN"
+            }
+            failed_unreach_locs = {
+                ob.loc
+                for ob in self.report.obligations
+                if ob.function == fn_disp
+                and "verified_unreachable" in ob.detail
+                and ob.status != "PROVEN"
+            }
+            dead_blocks = {
+                blk.label
+                for blk in fn.blocks
+                if any(
+                    isinstance(inst, ContractInst)
+                    and inst.kind == "unreachable"
+                    and self._norm_loc(inst.loc) in proven_unreach_locs
+                    and self._norm_loc(inst.loc) not in failed_unreach_locs
+                    for inst in blk.instructions
+                )
+            }
+            for berr in analyze_divergent_barriers(fn, dead_blocks=dead_blocks):
+                b_fn = _user_fn_display_name(berr.function)
+                b_loc = self._norm_loc(berr.loc)
+                self.report.obligations.append(
+                    ObligationResult(
+                        kind="divergent_barrier",
+                        function=b_fn,
+                        loc=b_loc,
+                        status="FAILED",
+                        detail=f"[ERROR: {berr.code}] {berr.reason}",
+                        hint=(
+                            "Move the barrier outside thread-divergent branches/loops or "
+                            "ensure all threads in the CTA/warp execute the barrier uniformly "
+                            "(avoid early `return` on `thread_idx` before `barrier()`)."
+                        ),
+                    )
+                )
             pure_warns = analyze_pure_fn_assumes(fn) if _is_pure_value_fn_ws_safe(fn) else ()
-            for w in (*analyze_divergent_assumes(fn), *pure_warns):
+            for w in (*analyze_divergent_assumes(fn, dead_blocks=dead_blocks), *pure_warns):
                 w_fn = "main" if w.function == "__mojo_main_prototype" else w.function
                 w_loc = self._norm_loc(w.loc)
                 if w_fn != w.function or w_loc != w.loc:
@@ -4060,6 +4704,11 @@ class ModuleVerifier:
         if self.collect_facts and not self.report.ok:
             self.report.proven_facts = ProvenModuleFacts()
 
+        self.report.cache_stats = CacheStats(
+            enabled=self.cache is not None,
+            hits=self._cache_hits,
+            misses=self._cache_misses,
+        )
         return self.report
 
     # ------------------------------------------------------------------
@@ -4692,6 +5341,214 @@ class ModuleVerifier:
             return ob
         return prev_ob
 
+    def _prove_bank_conflict_free(
+        self,
+        *,
+        fn: VIRFunction,
+        inst: PtrContractInst,
+        addr_expr: z3.BitVecRef,
+        cur_env: _SymbolicEnv,
+        cur_pc: list[z3.BoolRef],
+        detail_suffix: str = "",
+    ) -> ObligationResult:
+        """Prove 2-thread shared-memory bank-conflict freedom via QF_BV Z3 query."""
+        fn_disp = _user_fn_display_name(fn.display_name)
+        loc = self._norm_loc(inst.loc)
+        site_key = (fn.name, ("inst", id(inst)))
+        detail = f"`{_ptr_contract_label(inst)}` shared-memory bank-conflict check{detail_suffix}"
+
+        # Identify the thread-ID variable (`tid.x` hardware sreg or explicit `mark_divergent`).
+        tid_val: Z3Val | None = cur_env.values.get("__gpu_sreg__:llvm.nvvm.read.ptx.sreg.tid.x")
+        if tid_val is None:
+            tid_val = cur_env.values.get("__gpu_sreg__:llvm.amdgcn.workitem.id.x")
+        if tid_val is None and cur_env.divergent_tid_vals:
+            cand = cur_env.divergent_tid_vals[0]
+            if z3.is_const(cand) and cand.decl().kind() == z3.Z3_OP_UNINTERPRETED:
+                tid_val = cand
+            else:
+                consts = _collect_z3_uninterpreted_consts(cand)
+                if len(consts) == 1 and z3.is_bv(consts[0]):
+                    tid_val = cast(z3.BitVecRef, consts[0])
+
+        if tid_val is None or not z3.is_bv(tid_val):
+            ob = ObligationResult(
+                kind="prove",
+                function=fn_disp,
+                loc=loc,
+                status="UNKNOWN",
+                detail=detail,
+                unknown_reason="missing_thread_id",
+                hint=(
+                    "No GPU `thread_idx.x` (or `mover.mark_divergent(tid)` / "
+                    "`mover.gpu_launch_bounds(...)`) variable found in scope for "
+                    "`prove_bank_conflict_free`."
+                ),
+            )
+            self._record_site_obligation(site_key, ob)
+            return ob
+
+        tid_sym = cast(z3.BitVecRef, tid_val)
+
+        # Fail closed if `addr_expr` also depends on `tid.y` / `tid.z` (2D/3D warp lane
+        # linearization requires known `bdim.x`, which is outside the 1D `tid.x` model).
+        addr_const_ids = {c.get_id() for c in _collect_z3_uninterpreted_consts(addr_expr)}
+        for extra_sreg in (
+            "__gpu_sreg__:llvm.nvvm.read.ptx.sreg.tid.y",
+            "__gpu_sreg__:llvm.nvvm.read.ptx.sreg.tid.z",
+            "__gpu_sreg__:llvm.amdgcn.workitem.id.y",
+            "__gpu_sreg__:llvm.amdgcn.workitem.id.z",
+        ):
+            extra_v = cur_env.values.get(extra_sreg)
+            if extra_v is not None and extra_v.get_id() in addr_const_ids:
+                ob = ObligationResult(
+                    kind="prove",
+                    function=fn_disp,
+                    loc=loc,
+                    status="UNKNOWN",
+                    detail=detail,
+                    unknown_reason="multidim_tid_unsupported",
+                    hint=(
+                        "Address depends on multi-dimensional `thread_idx.y`/`thread_idx.z`; "
+                        "`prove_bank_conflict_free` currently verifies 1D `thread_idx.x` warps."
+                    ),
+                )
+                self._record_site_obligation(site_key, ob)
+                return ob
+
+        access_bytes = max(1, inst.access_bytes)
+        num_banks = max(1, inst.num_banks)
+        warp_size = max(1, inst.warp_size)
+        group_size = min(warp_size, max(1, (num_banks * 4) // access_bytes))
+        words = max(1, (access_bytes + 3) // 4)
+
+        tid_bits = tid_sym.size()
+        tid1 = self.fresh.bv(tid_bits, tag="bcf_tid1")
+        tid2 = self.fresh.bv(tid_bits, tag="bcf_tid2")
+
+        addr1 = cast(z3.BitVecRef, z3.substitute(addr_expr, (tid_sym, tid1)))
+        addr2 = cast(z3.BitVecRef, z3.substitute(addr_expr, (tid_sym, tid2)))
+        pc1 = [cast(z3.BoolRef, z3.substitute(c, (tid_sym, tid1))) for c in cur_pc]
+        pc2 = [cast(z3.BoolRef, z3.substitute(c, (tid_sym, tid2))) for c in cur_pc]
+
+        solver = z3.Solver()
+        solver.set("timeout", self.timeout_ms)
+        if pc1:
+            solver.add(*pc1)
+        if pc2:
+            solver.add(*pc2)
+
+        solver.add(z3.ULT(tid1, tid2))
+        if group_size > 1 and (group_size & (group_size - 1)) == 0:
+            g_shift = group_size.bit_length() - 1
+            solver.add(z3.LShR(tid1, g_shift) == z3.LShR(tid2, g_shift))
+        else:
+            gs_bv = z3.BitVecVal(group_size, tid_bits)
+            solver.add(z3.UDiv(tid1, gs_bv) == z3.UDiv(tid2, gs_bv))
+
+        b1_base = z3.LShR(addr1, 2)
+        b2_base = z3.LShR(addr2, 2)
+        bank_sym = self.fresh.bv(64, tag="bcf_bank")
+        is_pow2_banks = (num_banks & (num_banks - 1)) == 0
+        if is_pow2_banks:
+            bank_mask = z3.BitVecVal(num_banks - 1, 64)
+            t1_banks = [
+                ((b1_base + z3.BitVecVal(w, 64)) & bank_mask) == bank_sym for w in range(words)
+            ]
+            t2_banks = [
+                ((b2_base + z3.BitVecVal(w, 64)) & bank_mask) == bank_sym for w in range(words)
+            ]
+            if access_bytes > 1:
+                b1_end = z3.LShR(addr1 + z3.BitVecVal(access_bytes - 1, 64), 2)
+                b2_end = z3.LShR(addr2 + z3.BitVecVal(access_bytes - 1, 64), 2)
+                t1_banks.append((b1_end & bank_mask) == bank_sym)
+                t2_banks.append((b2_end & bank_mask) == bank_sym)
+        else:
+            nb_bv = z3.BitVecVal(num_banks, 64)
+            t1_banks = [
+                z3.URem(b1_base + z3.BitVecVal(w, 64), nb_bv) == bank_sym for w in range(words)
+            ]
+            t2_banks = [
+                z3.URem(b2_base + z3.BitVecVal(w, 64), nb_bv) == bank_sym for w in range(words)
+            ]
+            if access_bytes > 1:
+                b1_end = z3.LShR(addr1 + z3.BitVecVal(access_bytes - 1, 64), 2)
+                b2_end = z3.LShR(addr2 + z3.BitVecVal(access_bytes - 1, 64), 2)
+                t1_banks.append(z3.URem(b1_end, nb_bv) == bank_sym)
+                t2_banks.append(z3.URem(b2_end, nb_bv) == bank_sym)
+
+        solver.add(z3.Or(*t1_banks) if len(t1_banks) > 1 else t1_banks[0])
+        solver.add(z3.Or(*t2_banks) if len(t2_banks) > 1 else t2_banks[0])
+
+        res = solver.check()
+        if res == z3.unsat:
+            ob = ObligationResult(
+                kind="prove",
+                function=fn_disp,
+                loc=loc,
+                status="PROVEN",
+                detail=detail,
+            )
+            self._record_site_obligation(site_key, ob)
+            return ob
+
+        if res == z3.sat:
+            model = solver.model()
+            v1_eval = model.eval(tid1, model_completion=True)
+            v2_eval = model.eval(tid2, model_completion=True)
+            b_eval = model.eval(bank_sym, model_completion=True)
+            v1 = v1_eval.as_long() if isinstance(v1_eval, z3.BitVecNumRef) else 0
+            v2 = v2_eval.as_long() if isinstance(v2_eval, z3.BitVecNumRef) else 1
+            b_val = b_eval.as_long() if isinstance(b_eval, z3.BitVecNumRef) else 0
+            ce = {"tid1": v1, "tid2": v2, "bank": b_val}
+            ob = ObligationResult(
+                kind="prove",
+                function=fn_disp,
+                loc=loc,
+                status="FAILED",
+                detail=detail,
+                counterexample=ce,
+                hint=(
+                    f"Threads tid1={v1} and tid2={v2} in the same {group_size}-thread "
+                    f"transaction group collide on shared-memory bank {b_val}. "
+                    "Add row padding (+1 element) or XOR bank swizzling (e.g. `c ^ (tid & 7)`)."
+                ),
+                candidate_preconditions=build_candidate_preconditions(
+                    status="FAILED",
+                    kind="prove",
+                    detail=detail,
+                    counterexample=ce,
+                    source_snippet=read_source_line(loc),
+                ),
+            )
+            self._record_site_obligation(site_key, ob)
+            return ob
+
+        ob = ObligationResult(
+            kind="prove",
+            function=fn_disp,
+            loc=loc,
+            status="UNKNOWN",
+            detail=detail,
+            unknown_reason="solver_timeout",
+            hint=build_obligation_hint(
+                status="UNKNOWN",
+                kind="prove",
+                detail=detail,
+                counterexample={},
+                unknown_reason="solver_timeout",
+            ),
+            candidate_preconditions=build_candidate_preconditions(
+                status="UNKNOWN",
+                kind="prove",
+                detail=detail,
+                counterexample={},
+                unknown_reason="solver_timeout",
+                source_snippet=read_source_line(loc),
+            ),
+        )
+        self._record_site_obligation(site_key, ob)
+        return ob
+
     def _prove_obligation(
         self,
         *,
@@ -4752,6 +5609,15 @@ class ModuleVerifier:
                 callee_snippet=c_snip,
                 unknown_reason=None,
                 hint=hint,
+                candidate_preconditions=build_candidate_preconditions(
+                    status="FAILED",
+                    kind=kind,
+                    detail=detail,
+                    counterexample=ce,
+                    callee_name=callee_name,
+                    callee_snippet=c_snip,
+                    source_snippet=read_source_line(loc),
+                ),
             )
         else:
             # Stage 2: Sound overflow-guarded Int fallback for nonlinear 64-bit index math!
@@ -4790,6 +5656,15 @@ class ModuleVerifier:
                     callee_snippet=c_snip,
                     unknown_reason=None,
                     hint=hint,
+                    candidate_preconditions=build_candidate_preconditions(
+                        status="FAILED",
+                        kind=kind,
+                        detail=detail,
+                        counterexample=hybrid_ce,
+                        callee_name=callee_name,
+                        callee_snippet=c_snip,
+                        source_snippet=read_source_line(loc),
+                    ),
                 )
             else:
                 reason = hybrid_reason or "solver_timeout"
@@ -4812,6 +5687,16 @@ class ModuleVerifier:
                     callee_snippet=c_snip,
                     unknown_reason=reason,
                     hint=hint,
+                    candidate_preconditions=build_candidate_preconditions(
+                        status="UNKNOWN",
+                        kind=kind,
+                        detail=detail,
+                        counterexample={},
+                        unknown_reason=reason,
+                        callee_name=callee_name,
+                        callee_snippet=c_snip,
+                        source_snippet=read_source_line(loc),
+                    ),
                 )
 
         return self._record_site_obligation(site_key, ob)
@@ -5142,6 +6027,102 @@ class ModuleVerifier:
 
         return pcs
 
+    def _resolve_gpu_kernel_symbol_static(self, inst: CallInst) -> str | None:
+        """Resolve a GPU kernel symbol statically from `_load_function` or `_enqueue_packed*`."""
+        if _is_gpu_load_fn_call(inst.callee) and len(inst.args) >= 3:
+            k_str = _extract_static_string_global(inst.args[2], self.module.global_strings)
+            if k_str and k_str in self.module.functions:
+                return k_str
+        if _is_gpu_enqueue_call(inst.callee) and len(inst.args) >= 4:
+            k_str = _extract_static_string_global(inst.args[3], self.module.global_strings)
+            if k_str:
+                if k_str in self.module.functions:
+                    return k_str
+                matches = [
+                    kfn.name
+                    for kfn in self.module.functions.values()
+                    if kfn.is_gpu_kernel and kfn.display_name == k_str
+                ]
+                if len(matches) == 1:
+                    return matches[0]
+        return None
+
+    def _initial_gpu_sreg_constraints(self, fn: VIRFunction, env: _SymbolicEnv) -> list[z3.BoolRef]:
+        """Assert NVPTX/AMDGPU ISA sreg invariants on `ptx_kernel`/`amdgpu_kernel` (0 axioms)."""
+        if not fn.is_gpu_kernel:
+            return []
+        used_callees: set[str] = set()
+        for blk in fn.blocks:
+            for inst in blk.instructions:
+                if (
+                    isinstance(inst, CallInst)
+                    and not inst.args
+                    and inst.callee.startswith(
+                        (
+                            "llvm.nvvm.read.ptx.sreg.",
+                            "llvm.amdgcn.workitem.id.",
+                            "llvm.amdgcn.workgroup.id.",
+                        )
+                    )
+                ):
+                    used_callees.add(inst.callee)
+        if not used_callees:
+            return []
+
+        def _get_sreg(callee_name: str) -> z3.BitVecRef:
+            sreg_key = f"__gpu_sreg__:{callee_name}"
+            existing = env.values.get(sreg_key)
+            if existing is not None and z3.is_bv(existing):
+                return cast(z3.BitVecRef, existing)
+            short = callee_name.rsplit(".sreg.", 1)[-1].rsplit(".amdgcn.", 1)[-1]
+            sym = self.fresh.bv(32, tag=short.replace(".", "_"))
+            env.values[sreg_key] = sym
+            env.named_inputs[short] = sym
+            return sym
+
+        pcs: list[z3.BoolRef] = []
+        used_ntid_syms: list[z3.BitVecRef] = []
+        for axis in ("x", "y", "z"):
+            tid_nv = f"llvm.nvvm.read.ptx.sreg.tid.{axis}"
+            tid_amd = f"llvm.amdgcn.workitem.id.{axis}"
+            ntid_nv = f"llvm.nvvm.read.ptx.sreg.ntid.{axis}"
+            if tid_nv in used_callees or tid_amd in used_callees or ntid_nv in used_callees:
+                ntid_sym = _get_sreg(ntid_nv)
+                used_ntid_syms.append(ntid_sym)
+                pcs.append(ntid_sym >= z3.BitVecVal(1, 32))
+                pcs.append(ntid_sym <= z3.BitVecVal(1024, 32))
+                if tid_nv in used_callees:
+                    tid_sym = _get_sreg(tid_nv)
+                    pcs.append(tid_sym >= z3.BitVecVal(0, 32))
+                    pcs.append(tid_sym < ntid_sym)
+                if tid_amd in used_callees:
+                    tid_a_sym = _get_sreg(tid_amd)
+                    pcs.append(tid_a_sym >= z3.BitVecVal(0, 32))
+                    pcs.append(tid_a_sym < ntid_sym)
+
+            ctaid_nv = f"llvm.nvvm.read.ptx.sreg.ctaid.{axis}"
+            ctaid_amd = f"llvm.amdgcn.workgroup.id.{axis}"
+            nctaid_nv = f"llvm.nvvm.read.ptx.sreg.nctaid.{axis}"
+            if ctaid_nv in used_callees or ctaid_amd in used_callees or nctaid_nv in used_callees:
+                nctaid_sym = _get_sreg(nctaid_nv)
+                pcs.append(nctaid_sym >= z3.BitVecVal(1, 32))
+                pcs.append(nctaid_sym <= z3.BitVecVal(2_147_483_647, 32))
+                if ctaid_nv in used_callees:
+                    ctaid_sym = _get_sreg(ctaid_nv)
+                    pcs.append(ctaid_sym >= z3.BitVecVal(0, 32))
+                    pcs.append(ctaid_sym < nctaid_sym)
+                if ctaid_amd in used_callees:
+                    ctaid_a_sym = _get_sreg(ctaid_amd)
+                    pcs.append(ctaid_a_sym >= z3.BitVecVal(0, 32))
+                    pcs.append(ctaid_a_sym < nctaid_sym)
+
+        if len(used_ntid_syms) > 1:
+            prod: z3.BitVecRef = z3.ZeroExt(32, used_ntid_syms[0])
+            for ns in used_ntid_syms[1:]:
+                prod = prod * z3.ZeroExt(32, ns)
+            pcs.append(prod <= z3.BitVecVal(1024, 64))
+        return pcs
+
     def _make_initial_env(
         self, fn: VIRFunction, tag_prefix: str = "arg"
     ) -> tuple[_SymbolicEnv, list[Z3Val]]:
@@ -5189,6 +6170,7 @@ class ModuleVerifier:
                 param_display_names=param_display_names,
                 unsigned_inputs=unsigned_inputs,
                 smem_window_base=smem_window_base,
+                alloc_ptr_bases=list(ptr_bases.values()),
             ),
             param_syms,
         )
@@ -5303,17 +6285,37 @@ class ModuleVerifier:
         ]
 
         has_ensures = any(
-            isinstance(inst, ContractInst) and inst.kind == "ensures"
+            (isinstance(inst, ContractInst) and inst.kind == "ensures")
+            or (isinstance(inst, PtrContractInst) and _ptr_contract_role(inst.kind) == "ensures")
             for blk in fn.blocks
             for inst in blk.instructions
+        )
+        ensures_aligns = tuple(
+            sorted(
+                {
+                    inst.align
+                    for blk in fn.blocks
+                    for inst in blk.instructions
+                    if isinstance(inst, PtrContractInst)
+                    and inst.kind == "ensures_aligned"
+                    and inst.align > 0
+                }
+            )
         )
         has_unreachable = any(isinstance(blk.terminator, UnreachableTerm) for blk in fn.blocks)
         body_may_have_undef = self._fn_body_may_have_undef_source(fn)
         return_summaries: list[tuple[z3.BoolRef, Z3Val | None, list[z3.BoolRef]]] = []
         struct_return_summaries: list[dict[tuple[int, ...], _StructLeafReturnSummary]] = []
+        ptr_return_bases: list[z3.BitVecRef | None] = []
+        ptr_return_offsets: list[z3.BitVecRef | None] = []
         may_return_undef_box = [False]
         if fn.blocks and not has_unparsed_term:
-            want_full_ret_sum = not loops or has_ensures or _is_tracked_agg_type(fn.ret_ty)
+            want_full_ret_sum = (
+                not loops
+                or has_ensures
+                or _is_tracked_agg_type(fn.ret_ty)
+                or fn.ret_ty.kind == "ptr"
+            )
             if want_full_ret_sum:
                 truncated_sum = [False]
                 visits_sum = [0]
@@ -5334,6 +6336,8 @@ class ModuleVerifier:
                     ensures_seen=[],
                     out=return_summaries,
                     struct_out=struct_return_summaries,
+                    ptr_bases_out=ptr_return_bases,
+                    ptr_offsets_out=ptr_return_offsets,
                     may_return_undef=may_return_undef_box,
                     truncated=truncated_sum,
                     visits=visits_sum,
@@ -5342,6 +6346,8 @@ class ModuleVerifier:
                 if truncated_sum[0]:
                     return_summaries.clear()
                     struct_return_summaries.clear()
+                    ptr_return_bases.clear()
+                    ptr_return_offsets.clear()
                     if body_may_have_undef and fn.ret_ty.kind != "void":
                         may_return_undef_box[0] = True
             elif body_may_have_undef and fn.ret_ty.kind != "void":
@@ -5398,6 +6404,14 @@ class ModuleVerifier:
             has_unreachable=has_unreachable,
             struct_return_summaries=struct_return_summaries,
             fp_requires=fp_requires,
+            ptr_return_bases=ptr_return_bases,
+            ptr_return_offsets=ptr_return_offsets,
+            ensures_aligns=ensures_aligns,
+            summary_gpu_sregs={
+                k[len("__gpu_sreg__:") :]: v
+                for k, v in env.values.items()
+                if k.startswith("__gpu_sreg__:")
+            },
         )
 
     def _get_any_summary(self, callee_name: str) -> _FunctionSummary | None:
@@ -5880,6 +6894,7 @@ class ModuleVerifier:
                 bmap, dom, loops, block_label, join_lbl
             ):
                 if self._can_reach_requires_or_axiom(bmap, join_lbl):
+                    _invalidate_local_slot_stores_in_diamond(bmap, block_label, join_lbl, cur_env)
                     self._collect_requires_formulas(
                         bmap=bmap,
                         dom=dom,
@@ -5888,7 +6903,7 @@ class ModuleVerifier:
                         param_names=param_names,
                         active_path=next_active_path,
                         block_label=join_lbl,
-                        prev_label=block_label,
+                        prev_label=None,
                         env=cur_env,
                         root_env=root_env,
                         pc=cur_pc,
@@ -6050,6 +7065,8 @@ class ModuleVerifier:
         truncated: list[bool],
         visits: list[int],
         depth: int,
+        ptr_bases_out: list[z3.BitVecRef | None] | None = None,
+        ptr_offsets_out: list[z3.BitVecRef | None] | None = None,
     ) -> None:
         max_visits = 256
         if truncated[0]:
@@ -6137,6 +7154,8 @@ class ModuleVerifier:
                     ensures_seen=list(ensures_seen),
                     out=out,
                     struct_out=struct_out,
+                    ptr_bases_out=ptr_bases_out,
+                    ptr_offsets_out=ptr_offsets_out,
                     may_return_undef=may_return_undef,
                     truncated=truncated,
                     visits=visits,
@@ -6163,6 +7182,12 @@ class ModuleVerifier:
                     cur_pc.append(cond_b)
                 elif inst.kind == "ensures":
                     cur_ens.append(cond_b)
+            elif isinstance(inst, PtrContractInst):
+                role = _ptr_contract_role(inst.kind)
+                if role in ("requires", "axiom"):
+                    cur_pc.append(_ptr_contract_formula(inst, cur_env, self.fresh))
+                elif role == "ensures":
+                    cur_ens.append(_ptr_contract_formula(inst, cur_env, self.fresh))
             elif isinstance(inst, CallInst):
                 actual_vals_sum = [_eval_operand(arg, cur_env, self.fresh) for arg in inst.args]
                 csum_in = self._summaries.get(inst.callee)
@@ -6224,16 +7249,31 @@ class ModuleVerifier:
                             may_return_undef[0] = True
                 out.append((cast(z3.BoolRef, path_formula), None, cur_ens))
                 struct_out.append(struct_leaves)
+                if ptr_bases_out is not None:
+                    ptr_bases_out.append(None)
+                if ptr_offsets_out is not None:
+                    ptr_offsets_out.append(None)
             elif term.val is not None and self._is_operand_tainted_on_path(
                 term.val, cur_env, cur_pc
             ):
                 may_return_undef[0] = True
                 out.append((cast(z3.BoolRef, path_formula), None, cur_ens))
+                if ptr_bases_out is not None:
+                    ptr_bases_out.append(None)
+                if ptr_offsets_out is not None:
+                    ptr_offsets_out.append(None)
             else:
                 ret_val = (
                     _eval_operand(term.val, cur_env, self.fresh) if term.val is not None else None
                 )
                 out.append((cast(z3.BoolRef, path_formula), ret_val, cur_ens))
+                if ptr_bases_out is not None and ptr_offsets_out is not None:
+                    if fn.ret_ty.kind == "ptr" and term.val is not None:
+                        ptr_bases_out.append(_get_ptr_base(term.val, cur_env, self.fresh))
+                        ptr_offsets_out.append(_get_ptr_offset(term.val, cur_env, self.fresh))
+                    else:
+                        ptr_bases_out.append(None)
+                        ptr_offsets_out.append(None)
         elif isinstance(term, BrTerm):
             self._collect_return_summaries(
                 fn=fn,
@@ -6252,6 +7292,8 @@ class ModuleVerifier:
                 ensures_seen=cur_ens,
                 out=out,
                 struct_out=struct_out,
+                ptr_bases_out=ptr_bases_out,
+                ptr_offsets_out=ptr_offsets_out,
                 may_return_undef=may_return_undef,
                 truncated=truncated,
                 visits=visits,
@@ -6262,6 +7304,7 @@ class ModuleVerifier:
             if join_lbl is not None and self._can_collapse_summary_diamond(
                 bmap, dom, loops, block_label, join_lbl
             ):
+                _invalidate_local_slot_stores_in_diamond(bmap, block_label, join_lbl, cur_env)
                 self._collect_return_summaries(
                     fn=fn,
                     bmap=bmap,
@@ -6272,13 +7315,15 @@ class ModuleVerifier:
                     visited_loops=visited_loops,
                     active_path=next_active_path,
                     block_label=join_lbl,
-                    prev_label=block_label,
+                    prev_label=None,
                     env=cur_env,
                     root_env=root_env,
                     pc=cur_pc,
                     ensures_seen=cur_ens,
                     out=out,
                     struct_out=struct_out,
+                    ptr_bases_out=ptr_bases_out,
+                    ptr_offsets_out=ptr_offsets_out,
                     may_return_undef=may_return_undef,
                     truncated=truncated,
                     visits=visits,
@@ -6304,6 +7349,8 @@ class ModuleVerifier:
                     ensures_seen=cur_ens,
                     out=out,
                     struct_out=struct_out,
+                    ptr_bases_out=ptr_bases_out,
+                    ptr_offsets_out=ptr_offsets_out,
                     may_return_undef=may_return_undef,
                     truncated=truncated,
                     visits=visits,
@@ -6327,6 +7374,8 @@ class ModuleVerifier:
                     ensures_seen=cur_ens,
                     out=out,
                     struct_out=struct_out,
+                    ptr_bases_out=ptr_bases_out,
+                    ptr_offsets_out=ptr_offsets_out,
                     may_return_undef=may_return_undef,
                     truncated=truncated,
                     visits=visits,
@@ -6483,7 +7532,9 @@ class ModuleVerifier:
                     break
                 if isinstance(inst, CallInst):
                     callee_sum = self._get_any_summary(inst.callee)
-                    if self._summary_has_call_obligations(callee_sum):
+                    if self._summary_has_call_obligations(callee_sum) or _is_gpu_enqueue_call(
+                        inst.callee
+                    ):
                         seeds.add(blk.label)
                         break
                 if (
@@ -6514,9 +7565,173 @@ class ModuleVerifier:
                     worklist.append(p)
         return relevant
 
+    def _get_vir_digest(self, fn: VIRFunction) -> str:
+        cached = self._vir_digest_memo.get(fn.name)
+        if cached is not None:
+            return cached
+        digest = digest_vir_function(fn, norm_loc=self._norm_loc)
+        self._vir_digest_memo[fn.name] = digest
+        return digest
+
+    def _compute_fn_cache_key(self, fn: VIRFunction) -> tuple[str, dict[str, SourceLoc | None]]:
+        fn_norm_loc = self._norm_loc(fn.loc)
+        fn_vir = serialize_vir_function(fn, norm_loc=self._norm_loc)
+        mojo_param_names = extract_mojo_param_names(fn_norm_loc, fn_name=fn.display_name)
+        _, used_shared = self._fn_uses_addrspace3(fn)
+        smem_context = [
+            [
+                g,
+                self.module.global_aligns.get(g, 0),
+                g in self.module.shared_globals,
+                g in self.module.external_shared_globals,
+            ]
+            for g in sorted(used_shared)
+        ]
+
+        global_strings_map: dict[str, str] = {}
+        gpu_targets: set[str] = set()
+        direct_callee_locs: dict[str, SourceLoc | None] = {}
+
+        def _collect_call_refs(cur_fn: VIRFunction, *, is_root: bool) -> list[str]:
+            next_callees: list[str] = []
+            for blk in cur_fn.blocks:
+                for inst in blk.instructions:
+                    if not isinstance(inst, CallInst):
+                        continue
+                    for arg in inst.args:
+                        if arg.var:
+                            for m in _STATIC_STRING_GLOBAL_RE.finditer(arg.var):
+                                g_tok = m.group(0)
+                                if g_tok in self.module.global_strings:
+                                    global_strings_map[g_tok] = self.module.global_strings[g_tok]
+                    if inst.callee in self.module.functions:
+                        next_callees.append(inst.callee)
+                        if is_root and inst.callee != cur_fn.name:
+                            direct_callee_locs[inst.callee] = self._norm_loc(
+                                self.module.functions[inst.callee].loc
+                            )
+                    k_sym = self._resolve_gpu_kernel_symbol_static(inst)
+                    if k_sym is not None:
+                        if is_root:
+                            gpu_targets.add(k_sym)
+                        if k_sym in self.module.functions:
+                            next_callees.append(k_sym)
+                            if is_root and k_sym != cur_fn.name:
+                                direct_callee_locs[k_sym] = self._norm_loc(
+                                    self.module.functions[k_sym].loc
+                                )
+            return next_callees
+
+        visited: set[str] = {fn.name}
+        queue: list[str] = []
+        for c_name in _collect_call_refs(fn, is_root=True):
+            if c_name not in visited:
+                visited.add(c_name)
+                queue.append(c_name)
+
+        while queue:
+            cur_name = queue.pop(0)
+            cur_fn = self.module.functions.get(cur_name)
+            if cur_fn is None:
+                continue
+            for nxt in _collect_call_refs(cur_fn, is_root=False):
+                if nxt not in visited:
+                    visited.add(nxt)
+                    queue.append(nxt)
+
+        callee_deps: list[dict[str, object]] = []
+        for c_name in sorted(visited - {fn.name}):
+            c_fn = self.module.functions[c_name]
+            dep: dict[str, object] = {
+                "name": c_name,
+                "vir_digest": self._get_vir_digest(c_fn),
+            }
+            csum = self._summaries.get(c_name)
+            if csum is not None:
+                c_loc = self._norm_loc(c_fn.loc)
+                req_snips = [
+                    read_source_line(self._norm_loc(rl)) for _, rl in csum.requires_formulas
+                ]
+                fp_req_snips = [read_source_line(self._norm_loc(fr.loc)) for fr in csum.fp_requires]
+                _, c_smem = self._fn_uses_addrspace3(c_fn)
+                dep["ensures_verified"] = bool(csum.ensures_verified)
+                dep["ensures_aligns"] = list(csum.ensures_aligns)
+                dep["fp_ensures"] = (
+                    serialize_fp_ensures(csum.fp_ensures) if csum.ensures_verified else None
+                )
+                dep["callee_param_names"] = extract_mojo_param_names(
+                    c_loc, fn_name=c_fn.display_name
+                )
+                dep["callee_requires_snippets"] = [
+                    *req_snips,
+                    *fp_req_snips,
+                ]
+                dep["smem_context"] = [
+                    [
+                        g,
+                        self.module.global_aligns.get(g, 0),
+                        g in self.module.shared_globals,
+                        g in self.module.external_shared_globals,
+                    ]
+                    for g in sorted(c_smem)
+                ]
+            callee_deps.append(dep)
+
+        key = compute_fn_cache_key(
+            fn_vir=fn_vir,
+            source_file=self.module.source_file,
+            timeout_ms=self.timeout_ms,
+            max_paths=self.max_paths,
+            collect_facts=self.collect_facts,
+            mojo_param_names=mojo_param_names,
+            smem_context=smem_context,
+            global_strings_context=[[k, v] for k, v in sorted(global_strings_map.items())],
+            gpu_kernel_targets=sorted(gpu_targets),
+            callee_deps=callee_deps,
+        )
+        return key, direct_callee_locs
+
     def _verify_function(self, fn: VIRFunction) -> None:
         if not fn.blocks:
             return
+
+        cache_key: str | None = None
+        direct_callee_locs: dict[str, SourceLoc | None] = {}
+        fn_norm_loc = self._norm_loc(fn.loc)
+        fn_file_bases: dict[str, int] | None = None
+        if self.cache is not None:
+            fn_file_bases = compute_fn_file_bases(fn, norm_loc=self._norm_loc)
+            cache_key, direct_callee_locs = self._compute_fn_cache_key(fn)
+            raw_cached = self.cache.get_raw(cache_key)
+            if raw_cached is not None:
+                decoded = decode_cached_function_result(
+                    raw_cached,
+                    fn_loc=fn_norm_loc,
+                    base_ir=fn.ir_define_line,
+                    callee_locs=direct_callee_locs,
+                    file_bases=fn_file_bases,
+                )
+                if decoded is not None:
+                    self.report.obligations.extend(decoded.obligations)
+                    for ax in decoded.axioms:
+                        self._seen_axioms.add((ax.function, ax.loc, ax.reason))
+                        self.report.axioms.append(ax)
+                    self._called_functions.update(decoded.called_functions)
+                    fn_sum = self._summaries.get(fn.name)
+                    if fn_sum is not None:
+                        fn_sum.ensures_verified = decoded.ensures_verified
+                        fn_sum.fp_ensures = decoded.fp_ensures
+                    if (
+                        self.collect_facts
+                        and self.report.proven_facts is not None
+                        and decoded.proven_facts is not None
+                    ):
+                        self.report.proven_facts.functions[fn.name] = decoded.proven_facts
+                    self._cache_hits += 1
+                    return
+
+        axioms_start = len(self.report.axioms)
+        self._fn_called_functions = set()
         collect_body = self.collect_facts and fn.display_name not in (
             "main",
             "__mojo_main_prototype",
@@ -6528,6 +7743,8 @@ class ModuleVerifier:
         self._fn_div_rem_states = {}
         self._fn_reached_slice_markers = set()
         self._fn_slice_mem_states = {}
+        self._fn_failed_z3_call_sites = set()
+        self._fn_gpu_launch_sites = {}
 
         align_contracts = [
             inst.align
@@ -6537,6 +7754,13 @@ class ModuleVerifier:
             and inst.kind.endswith("_aligned")
             and inst.align > 0
         ]
+        callee_ensures_aligns: list[int] = []
+        for blk in fn.blocks:
+            for inst in blk.instructions:
+                if isinstance(inst, CallInst):
+                    csum = self._summaries.get(inst.callee)
+                    if csum is not None and csum.ensures_verified and csum.ensures_aligns:
+                        callee_ensures_aligns.extend(csum.ensures_aligns)
         _, used_shared_globals = self._fn_uses_addrspace3(fn)
         smem_aligns = [
             self.module.global_aligns[g]
@@ -6553,7 +7777,11 @@ class ModuleVerifier:
             for blk in fn.blocks
             for inst in blk.instructions
         )
-        all_aligns = [*align_contracts, *(smem_aligns if self._fn_has_any_contracts else [])]
+        all_aligns = [
+            *align_contracts,
+            *callee_ensures_aligns,
+            *(smem_aligns if self._fn_has_any_contracts else []),
+        ]
         self._fn_has_align_contracts = collect_body and (
             bool(all_aligns) or (has_ptrtoint and self._fn_has_any_contracts)
         )
@@ -6613,6 +7841,7 @@ class ModuleVerifier:
             fn_ipdom = _compute_ipdom(fn)
             env, _ = self._make_initial_env(fn, tag_prefix="arg")
             init_pc = self._initial_addrspace_constraints(fn, env, used_shared_globals)
+            init_pc.extend(self._initial_gpu_sreg_constraints(fn, env))
             path_counter = [0]
             self._exec_block(
                 fn=fn,
@@ -6682,12 +7911,13 @@ class ModuleVerifier:
                                 if sk[1][0] == "inv_entry"
                                 else ("invariant_step" if sk[1][0] == "inv_step" else ob_kind)
                             )
+                            ob_loc = self._norm_loc(inst.loc)
                             self._record_site_obligation(
                                 sk,
                                 ObligationResult(
                                     kind=sk_kind,
                                     function=fn_disp,
-                                    loc=self._norm_loc(inst.loc),
+                                    loc=ob_loc,
                                     status="UNKNOWN",
                                     detail=detail,
                                     unknown_reason="path_limit",
@@ -6698,35 +7928,66 @@ class ModuleVerifier:
                                         counterexample={},
                                         unknown_reason="path_limit",
                                     ),
+                                    candidate_preconditions=build_candidate_preconditions(
+                                        status="UNKNOWN",
+                                        kind=sk_kind,
+                                        detail=detail,
+                                        counterexample={},
+                                        unknown_reason="path_limit",
+                                        source_snippet=read_source_line(ob_loc),
+                                    ),
                                 ),
                             )
-                    elif (
-                        isinstance(inst, PtrContractInst)
-                        and _ptr_contract_role(inst.kind) == "prove"
+                    elif isinstance(inst, PtrContractInst) and _ptr_contract_role(inst.kind) in (
+                        "prove",
+                        "ensures",
                     ):
-                        detail = f"`{_ptr_contract_label(inst)}` pointer obligation (path_limit)"
+                        ptr_role = _ptr_contract_role(inst.kind)
+                        ob_kind_ptr: Literal["prove", "ensures"] = (
+                            "ensures" if ptr_role == "ensures" else "prove"
+                        )
+                        detail = (
+                            f"`{_ptr_contract_label(inst)}` pointer postcondition (path_limit)"
+                            if ptr_role == "ensures"
+                            else f"`{_ptr_contract_label(inst)}` pointer obligation (path_limit)"
+                        )
+                        ptr_loc = self._norm_loc(inst.loc)
                         self._record_site_obligation(
                             (fn.name, ("inst", id(inst))),
                             ObligationResult(
-                                kind="prove",
+                                kind=ob_kind_ptr,
                                 function=fn_disp,
-                                loc=self._norm_loc(inst.loc),
+                                loc=ptr_loc,
                                 status="UNKNOWN",
                                 detail=detail,
                                 unknown_reason="path_limit",
                                 hint=build_obligation_hint(
                                     status="UNKNOWN",
-                                    kind="prove",
+                                    kind=ob_kind_ptr,
                                     detail=detail,
                                     counterexample={},
                                     unknown_reason="path_limit",
+                                ),
+                                candidate_preconditions=build_candidate_preconditions(
+                                    status="UNKNOWN",
+                                    kind=ob_kind_ptr,
+                                    detail=detail,
+                                    counterexample={},
+                                    unknown_reason="path_limit",
+                                    source_snippet=read_source_line(ptr_loc),
                                 ),
                             ),
                         )
                     elif isinstance(inst, CallInst):
                         callee_sum = self._get_any_summary(inst.callee)
+                        callee_target = inst.callee
+                        if callee_sum is None and _is_gpu_enqueue_call(inst.callee):
+                            k_sym = self._resolve_gpu_kernel_symbol_static(inst)
+                            if k_sym is not None:
+                                callee_sum = self._summaries.get(k_sym)
+                                callee_target = k_sym
                         if callee_sum is not None:
-                            self._called_functions.add(inst.callee)
+                            self._mark_called(callee_target)
                             callee_disp = _user_fn_display_name(callee_sum.fn.display_name)
                             for req_idx, (_, req_loc) in enumerate(callee_sum.requires_formulas):
                                 suffix = (
@@ -6740,12 +8001,13 @@ class ModuleVerifier:
                                     f"call to `{callee_disp}` satisfies `requires`"
                                     f"{suffix} (path_limit)"
                                 )
+                                call_ob_loc = self._norm_loc(inst.loc or req_loc)
                                 self._record_site_obligation(
                                     (fn.name, ("call_req", id(inst), req_idx)),
                                     ObligationResult(
                                         kind="call_requires",
                                         function=fn_disp,
-                                        loc=self._norm_loc(inst.loc or req_loc),
+                                        loc=call_ob_loc,
                                         status="UNKNOWN",
                                         detail=detail,
                                         callee_loc=c_loc,
@@ -6760,6 +8022,16 @@ class ModuleVerifier:
                                             callee_name=callee_disp,
                                             callee_snippet=c_snip,
                                         ),
+                                        candidate_preconditions=build_candidate_preconditions(
+                                            status="UNKNOWN",
+                                            kind="call_requires",
+                                            detail=detail,
+                                            counterexample={},
+                                            unknown_reason="path_limit",
+                                            callee_name=callee_disp,
+                                            callee_snippet=c_snip,
+                                            source_snippet=read_source_line(call_ob_loc),
+                                        ),
                                     ),
                                 )
                             if (
@@ -6772,12 +8044,13 @@ class ModuleVerifier:
                                     f"call to `{callee_disp}` passes `noundef` arguments "
                                     "to callee contracts (path_limit)"
                                 )
+                                noundef_loc = self._norm_loc(inst.loc or callee_sum.fn.loc)
                                 self._record_site_obligation(
                                     (fn.name, ("call_req_noundef", id(inst))),
                                     ObligationResult(
                                         kind="call_requires",
                                         function=fn_disp,
-                                        loc=self._norm_loc(inst.loc or callee_sum.fn.loc),
+                                        loc=noundef_loc,
                                         status="UNKNOWN",
                                         detail=detail,
                                         callee_loc=c_loc,
@@ -6791,6 +8064,16 @@ class ModuleVerifier:
                                             unknown_reason="path_limit",
                                             callee_name=callee_disp,
                                             callee_snippet=c_snip,
+                                        ),
+                                        candidate_preconditions=build_candidate_preconditions(
+                                            status="UNKNOWN",
+                                            kind="call_requires",
+                                            detail=detail,
+                                            counterexample={},
+                                            unknown_reason="path_limit",
+                                            callee_name=callee_disp,
+                                            callee_snippet=c_snip,
+                                            source_snippet=read_source_line(noundef_loc),
                                         ),
                                     ),
                                 )
@@ -6811,14 +8094,14 @@ class ModuleVerifier:
             if bad_unparsed_inst is not None and all(
                 ob.status == "PROVEN" for ob in self.report.obligations[obs_start:]
             ):
-                bad_loc = getattr(bad_unparsed_inst, "loc", None) or fn.loc
+                bad_loc = self._norm_loc(getattr(bad_unparsed_inst, "loc", None) or fn.loc)
                 detail = "unparsed or ambiguous contract/call instruction (path_limit)"
                 self._record_site_obligation(
                     (fn.name, ("unparsed_mover_or_call", id(bad_unparsed_inst))),
                     ObligationResult(
                         kind="prove",
                         function=fn_disp,
-                        loc=self._norm_loc(bad_loc),
+                        loc=bad_loc,
                         status="UNKNOWN",
                         detail=detail,
                         unknown_reason="path_limit",
@@ -6829,8 +8112,71 @@ class ModuleVerifier:
                             counterexample={},
                             unknown_reason="path_limit",
                         ),
+                        candidate_preconditions=build_candidate_preconditions(
+                            status="UNKNOWN",
+                            kind="prove",
+                            detail=detail,
+                            counterexample={},
+                            unknown_reason="path_limit",
+                            source_snippet=read_source_line(bad_loc),
+                        ),
                     ),
                 )
+
+        # Record CFG-reachable `verified_unreachable()` sites that no SAT path reached:
+        # PROVEN dead if exploration was exhaustive, else UNKNOWN (path_limit, fail-closed).
+        reach_fn_unreach = _compute_reachable_blocks(fn)
+        fn_disp_unreach = _user_fn_display_name(fn.display_name)
+        for blk in fn.blocks:
+            if blk.label not in reach_fn_unreach:
+                continue
+            for inst in blk.instructions:
+                if isinstance(inst, ContractInst) and inst.kind == "unreachable":
+                    site_key = (fn.name, ("inst", id(inst)))
+                    if site_key not in self._obligation_sites:
+                        if self._fn_facts_truncated:
+                            detail = "`mover.verified_unreachable()` reachability (path_limit)"
+                            unreach_loc = self._norm_loc(inst.loc)
+                            self._record_site_obligation(
+                                site_key,
+                                ObligationResult(
+                                    kind="prove",
+                                    function=fn_disp_unreach,
+                                    loc=unreach_loc,
+                                    status="UNKNOWN",
+                                    detail=detail,
+                                    unknown_reason="path_limit",
+                                    hint=build_obligation_hint(
+                                        status="UNKNOWN",
+                                        kind="prove",
+                                        detail=detail,
+                                        counterexample={},
+                                        unknown_reason="path_limit",
+                                    ),
+                                    candidate_preconditions=build_candidate_preconditions(
+                                        status="UNKNOWN",
+                                        kind="prove",
+                                        detail=detail,
+                                        counterexample={},
+                                        unknown_reason="path_limit",
+                                        source_snippet=read_source_line(unreach_loc),
+                                    ),
+                                ),
+                            )
+                        else:
+                            self._record_site_obligation(
+                                site_key,
+                                ObligationResult(
+                                    kind="prove",
+                                    function=fn_disp_unreach,
+                                    loc=self._norm_loc(inst.loc),
+                                    status="PROVEN",
+                                    detail=(
+                                        "`mover.verified_unreachable()` "
+                                        "unreachable branch proved dead"
+                                    ),
+                                ),
+                            )
 
         # Run sound IEEE-754 abstract-interpretation pass for F13 float contracts & FMF.
         fn_sum = self._summaries.get(fn.name)
@@ -6910,17 +8256,33 @@ class ModuleVerifier:
             for cname, cfn in self.module.functions.items()
             if cfn.blocks
         }
+        callee_fp_ens: dict[str, FPEnsuresSummary] = {
+            cname: csum.fp_ensures
+            for cname, csum in self._summaries.items()
+            if csum.ensures_verified and csum.fp_ensures is not None
+        }
         fp_res = analyze_function_fp(
             fn,
             fn_display_name=fp_fn_disp,
             disjoint_ptr_pairs=fp_disjoint_pairs,
             callee_fp_requires=callee_fp_reqs,
             callee_written_params=callee_written_params,
+            callee_fp_ensures=callee_fp_ens,
+            failed_z3_call_sites=self._fn_failed_z3_call_sites,
+            gpu_launch_sites=self._fn_gpu_launch_sites,
             query_int_sign=_query_int_sign_for_fp,
             norm_loc=self._norm_loc,
         )
         for fp_ob in fp_res.obligations:
             self.report.obligations.append(fp_ob)
+        if callee_fp_reqs:
+            reach_fp = _compute_reachable_blocks(fn)
+            for blk in fn.blocks:
+                if blk.label not in reach_fp:
+                    continue
+                for inst in blk.instructions:
+                    if isinstance(inst, CallInst) and inst.callee in callee_fp_reqs:
+                        self._mark_called(inst.callee)
         for ax_reason, ax_loc, _ax_detail in fp_res.axioms:
             self.report.axioms.append(
                 AxiomRecord(function=fp_fn_disp, loc=ax_loc, reason=ax_reason)
@@ -6929,6 +8291,7 @@ class ModuleVerifier:
         fn_ok = all(ob.status == "PROVEN" for ob in self.report.obligations[obs_start:])
         if fn_sum is not None:
             fn_sum.ensures_verified = fn_ok and not self._fn_facts_truncated
+            fn_sum.fp_ensures = fp_res.fp_ensures if fn_sum.ensures_verified else None
         if (
             self.collect_facts
             and fn_facts is not None
@@ -6981,6 +8344,33 @@ class ModuleVerifier:
             fn_facts.disjoint_slice_scopes = tuple(scopes)
             fn_facts.fp_fast_math_flags = dict(fp_res.fp_fast_math_flags)
             self.report.proven_facts.functions[fn.name] = fn_facts
+
+        if self.cache is not None and cache_key is not None:
+            self._cache_misses += 1
+            stored_facts = (
+                self.report.proven_facts.functions.get(fn.name)
+                if (self.collect_facts and self.report.proven_facts is not None)
+                else None
+            )
+            payload = encode_cached_function_result(
+                key=cache_key,
+                fn_loc=fn_norm_loc,
+                base_ir=fn.ir_define_line,
+                callee_locs=direct_callee_locs,
+                file_bases=fn_file_bases,
+                obligations=self.report.obligations[obs_start:],
+                axioms=self.report.axioms[axioms_start:],
+                called_functions=sorted(self._fn_called_functions),
+                ensures_verified=bool(fn_sum.ensures_verified) if fn_sum is not None else False,
+                fp_ensures=fn_sum.fp_ensures if fn_sum is not None else None,
+                proven_facts=stored_facts,
+            )
+            self.cache.put_raw(cache_key, payload)
+
+    def _mark_called(self, fn_name: str) -> None:
+        """Record `fn_name` as called both module-wide and by the current function."""
+        self._called_functions.add(fn_name)
+        self._fn_called_functions.add(fn_name)
 
     def _has_any_tainted_call_arg(
         self,
@@ -7051,23 +8441,28 @@ class ModuleVerifier:
         tag: str,
         pc: list[z3.BoolRef] | None = None,
     ) -> None:
+        _invalidate_call_ptr_slots(inst, env)
         if inst.dest is None:
             return
-        nsum = self._get_nonuser_summary(inst.callee)
-        if nsum is not None:
-            actual_vals = [_eval_operand(arg, env, self.fresh) for arg in inst.args]
-            subs = self._build_callee_subs(nsum, inst.args, actual_vals, env, pc=pc)
-            self._bind_summarized_call_dest(
-                inst,
-                nsum,
-                subs,
-                env,
-                tag=tag,
-                trust_pure_struct_dataflow=not nsum.has_unreachable,
-                pc=pc,
-            )
-            return
-        has_tainted_arg = self._has_any_tainted_call_arg(inst.args, env, pc=pc)
+        if not (_is_gpu_alloc_call(inst.callee) or _is_gpu_load_fn_call(inst.callee)):
+            nsum = self._get_nonuser_summary(inst.callee)
+            if nsum is not None:
+                actual_vals = [_eval_operand(arg, env, self.fresh) for arg in inst.args]
+                subs = self._build_callee_subs(nsum, inst.args, actual_vals, env, pc=pc)
+                self._bind_summarized_call_dest(
+                    inst,
+                    nsum,
+                    subs,
+                    env,
+                    tag=tag,
+                    trust_pure_struct_dataflow=not nsum.has_unreachable,
+                    pc=pc,
+                )
+                return
+        if _is_gpu_alloc_call(inst.callee) or _is_gpu_load_fn_call(inst.callee):
+            has_tainted_arg = self._has_any_tainted_call_arg(inst.args[1:], env, pc=pc)
+        else:
+            has_tainted_arg = self._has_any_tainted_call_arg(inst.args, env, pc=pc)
         if _is_tracked_agg_type(inst.ret_ty):
             _clear_undef_dest(inst.dest, env)
             _purge_struct_dest(inst.dest, env)
@@ -7089,6 +8484,48 @@ class ModuleVerifier:
                         env.struct_ptr_offsets[(inst.dest, leaf_path)] = self.fresh.bv(
                             64, tag=f"soff_{inst.dest.lstrip('%')}"
                         )
+                if _is_gpu_alloc_call(inst.callee) and pc is not None:
+                    buf_leaf = (2, 0)
+                    if (inst.dest, buf_leaf) in env.struct_fields and (
+                        inst.dest,
+                        buf_leaf,
+                    ) in env.struct_ptr_bases:
+                        buf_addr = _as_bv(env.struct_fields[(inst.dest, buf_leaf)], 64)
+                        buf_base = env.struct_ptr_bases[(inst.dest, buf_leaf)]
+                        env.struct_ptr_offsets[(inst.dest, buf_leaf)] = z3.BitVecVal(0, 64)
+                        alloc_constrs: list[z3.BoolRef] = [
+                            (buf_addr & z3.BitVecVal(255, 64)) == z3.BitVecVal(0, 64),
+                            buf_addr != z3.BitVecVal(0, 64),
+                        ]
+                        for prev_base in env.alloc_ptr_bases:
+                            alloc_constrs.append(buf_base != prev_base)
+                        alloc_conj = z3.And(*alloc_constrs)
+                        is_err = env.struct_fields.get((inst.dest, (0,)))
+                        if is_err is not None and z3.is_bool(is_err):
+                            pc.append(cast(z3.BoolRef, z3.Implies(z3.Not(is_err), alloc_conj)))
+                        elif is_err is not None and z3.is_bv(is_err):
+                            is_err_bv = cast(z3.BitVecRef, is_err)
+                            pc.append(
+                                cast(
+                                    z3.BoolRef,
+                                    z3.Implies(
+                                        is_err_bv == z3.BitVecVal(0, is_err_bv.size()), alloc_conj
+                                    ),
+                                )
+                            )
+                        else:
+                            pc.append(alloc_conj)
+                        env.alloc_ptr_bases.append(buf_base)
+                elif _is_gpu_load_fn_call(inst.callee):
+                    k_sym = self._resolve_gpu_kernel_symbol_static(inst)
+                    if k_sym is not None:
+                        for leaf_path, leaf_ty in ret_leaves:
+                            if leaf_path and leaf_path[0] == 1 and leaf_ty.kind == "ptr":
+                                handle_val = env.struct_fields.get((inst.dest, leaf_path))
+                                if handle_val is not None:
+                                    self._pinned_z3_refs.append(handle_val)
+                                    self._gpu_func_handles[handle_val.get_id()] = k_sym
+                                    break
             return
         if not inst.args and inst.callee.startswith(
             (
@@ -7347,6 +8784,8 @@ class ModuleVerifier:
         ret_sym: Z3Val | None,
         *,
         precomputed_call_subs: list[tuple[z3.ExprRef, z3.ExprRef]] | None = None,
+        ret_base_sym: z3.BitVecRef | None = None,
+        ret_off_sym: z3.BitVecRef | None = None,
     ) -> z3.BoolRef | None:
         if (
             summary.may_return_undef
@@ -7354,12 +8793,25 @@ class ModuleVerifier:
             or not any(ens for _, _, ens in summary.return_summaries)
         ):
             return None
+        has_ptr_meta = (
+            ret_base_sym is not None
+            and ret_off_sym is not None
+            and len(summary.ptr_return_bases) == len(summary.return_summaries)
+            and len(summary.ptr_return_offsets) == len(summary.return_summaries)
+        )
         all_exprs: list[z3.ExprRef] = []
-        for path_f, ret_v, ens_list in summary.return_summaries:
+        for idx, (path_f, ret_v, ens_list) in enumerate(summary.return_summaries):
             all_exprs.append(path_f)
             if ret_v is not None and ret_sym is not None:
                 all_exprs.append(ret_v)
             all_exprs.extend(ens_list)
+            if has_ptr_meta:
+                pb_i = summary.ptr_return_bases[idx]
+                po_i = summary.ptr_return_offsets[idx]
+                if pb_i is not None:
+                    all_exprs.append(pb_i)
+                if po_i is not None:
+                    all_exprs.append(po_i)
         tainted_src_ids = self._tainted_formal_src_ids(subs)
         if tainted_src_ids and self._exprs_mention_any_id(all_exprs, tainted_src_ids):
             return None
@@ -7369,7 +8821,7 @@ class ModuleVerifier:
             else self._alpha_freshen_call_subs(all_exprs, subs)
         )
         disjuncts: list[z3.BoolRef] = []
-        for path_f, ret_v, ens_list in summary.return_summaries:
+        for idx, (path_f, ret_v, ens_list) in enumerate(summary.return_summaries):
             clauses: list[z3.BoolRef] = [
                 cast(z3.BoolRef, z3.substitute(path_f, *call_subs)) if call_subs else path_f
             ]
@@ -7377,6 +8829,15 @@ class ModuleVerifier:
                 sub_ret = z3.substitute(ret_v, *call_subs) if call_subs else ret_v
                 if sub_ret.sort() == ret_sym.sort():
                     clauses.append(cast(z3.BoolRef, ret_sym == sub_ret))
+            if has_ptr_meta:
+                pb_i = summary.ptr_return_bases[idx]
+                po_i = summary.ptr_return_offsets[idx]
+                if pb_i is not None and ret_base_sym is not None:
+                    sub_pb = z3.substitute(pb_i, *call_subs) if call_subs else pb_i
+                    clauses.append(cast(z3.BoolRef, ret_base_sym == sub_pb))
+                if po_i is not None and ret_off_sym is not None:
+                    sub_po = z3.substitute(po_i, *call_subs) if call_subs else po_i
+                    clauses.append(cast(z3.BoolRef, ret_off_sym == sub_po))
             for e in ens_list:
                 clauses.append(cast(z3.BoolRef, z3.substitute(e, *call_subs)) if call_subs else e)
             disjuncts.append(cast(z3.BoolRef, z3.And(*clauses)))
@@ -7561,6 +9022,8 @@ class ModuleVerifier:
             is_ret_tainted = True
 
         ret_sym: Z3Val | None = None
+        ret_base_sym: z3.BitVecRef | None = None
+        ret_off_sym: z3.BitVecRef | None = None
         if inst.dest is not None:
             _purge_struct_dest(inst.dest, env)
             if is_ret_tainted:
@@ -7574,10 +9037,97 @@ class ModuleVerifier:
             _clear_undef_dest(inst.dest, env)
             ret_sym = self.fresh.for_type(inst.ret_ty, tag=tag)
             env.values[inst.dest] = ret_sym
+            if inst.ret_ty.kind == "ptr":
+                ret_base_sym = self.fresh.bv(64, tag=f"retbase_{inst.dest.lstrip('%')}")
+                ret_off_sym = self.fresh.bv(64, tag=f"retoff_{inst.dest.lstrip('%')}")
+                env.ptr_bases[inst.dest] = ret_base_sym
+                env.ptr_offsets[inst.dest] = ret_off_sym
+                env.ptr_root_addrs.pop(inst.dest, None)
         elif is_ret_tainted:
             return None, None
 
-        post = self._build_call_ensures_postcond(summary, subs, ret_sym)
+        scalar_call_subs: list[tuple[z3.ExprRef, z3.ExprRef]] | None = None
+        if summary.return_summaries:
+            all_scalar_exprs: list[z3.ExprRef] = []
+            for path_f, ret_v, ens_list in summary.return_summaries:
+                all_scalar_exprs.append(path_f)
+                if ret_v is not None:
+                    all_scalar_exprs.append(ret_v)
+                all_scalar_exprs.extend(ens_list)
+            for pb_i in summary.ptr_return_bases:
+                if pb_i is not None:
+                    all_scalar_exprs.append(pb_i)
+            for po_i in summary.ptr_return_offsets:
+                if po_i is not None:
+                    all_scalar_exprs.append(po_i)
+            scalar_call_subs = self._alpha_freshen_call_subs(all_scalar_exprs, subs)
+
+        post = self._build_call_ensures_postcond(
+            summary,
+            subs,
+            ret_sym,
+            precomputed_call_subs=scalar_call_subs,
+            ret_base_sym=ret_base_sym,
+            ret_off_sym=ret_off_sym,
+        )
+        if (
+            post is None
+            and trust_pure_struct_dataflow
+            and inst.dest is not None
+            and inst.ret_ty.kind == "ptr"
+            and summary.return_summaries
+            and len(summary.ptr_return_bases) == len(summary.return_summaries)
+            and len(summary.ptr_return_offsets) == len(summary.return_summaries)
+            and scalar_call_subs is not None
+        ):
+            ptr_entries: list[tuple[z3.BoolRef, z3.BitVecRef, z3.BitVecRef, z3.BitVecRef]] = []
+            ptr_ok = True
+            for (path_f, ret_v, _), pb_i, po_i in zip(
+                summary.return_summaries,
+                summary.ptr_return_bases,
+                summary.ptr_return_offsets,
+                strict=True,
+            ):
+                if ret_v is None or pb_i is None or po_i is None:
+                    ptr_ok = False
+                    break
+                if tainted_src_ids and self._exprs_mention_any_id(
+                    [path_f, ret_v, pb_i, po_i], tainted_src_ids
+                ):
+                    ptr_ok = False
+                    break
+                sub_pf = (
+                    cast(z3.BoolRef, z3.substitute(path_f, *scalar_call_subs))
+                    if scalar_call_subs
+                    else path_f
+                )
+                sub_rv = _as_bv(
+                    cast(Z3Val, z3.substitute(ret_v, *scalar_call_subs))
+                    if scalar_call_subs
+                    else ret_v,
+                    64,
+                )
+                sub_pb = (
+                    cast(z3.BitVecRef, z3.substitute(pb_i, *scalar_call_subs))
+                    if scalar_call_subs
+                    else pb_i
+                )
+                sub_po = (
+                    cast(z3.BitVecRef, z3.substitute(po_i, *scalar_call_subs))
+                    if scalar_call_subs
+                    else po_i
+                )
+                ptr_entries.append((sub_pf, sub_rv, sub_pb, sub_po))
+            if ptr_ok and ptr_entries:
+                _, acc_rv, acc_pb, acc_po = ptr_entries[-1]
+                for pf_i, rv_i, pb_i2, po_i2 in reversed(ptr_entries[:-1]):
+                    acc_rv = cast(z3.BitVecRef, z3.If(pf_i, rv_i, acc_rv))
+                    acc_pb = cast(z3.BitVecRef, z3.If(pf_i, pb_i2, acc_pb))
+                    acc_po = cast(z3.BitVecRef, z3.If(pf_i, po_i2, acc_po))
+                env.values[inst.dest] = acc_rv
+                env.ptr_bases[inst.dest] = acc_pb
+                env.ptr_offsets[inst.dest] = acc_po
+                ret_sym = acc_rv
         return ret_sym, post
 
     def _call_violates_transitive_noundef(
@@ -7586,16 +9136,19 @@ class ModuleVerifier:
         summary: _FunctionSummary,
         env: _SymbolicEnv,
         pc: list[z3.BoolRef] | None = None,
+        *,
+        actual_args: tuple[Operand, ...] | None = None,
     ) -> bool:
         if summary.has_internal_undef_contract:
             return True
         if not summary.contract_dep_params and not summary.contract_dep_agg_leaves:
             return False
+        call_args = actual_args if actual_args is not None else inst.args
         entails_fn = (lambda g: self._check_entails(pc, g)) if pc is not None else None
         for idx in summary.contract_dep_params:
-            if idx >= len(inst.args):
+            if idx >= len(call_args):
                 continue
-            arg = inst.args[idx]
+            arg = call_args[idx]
             if self._is_operand_tainted_on_path(arg, env, pc):
                 return True
             if _is_tracked_agg_type(arg.ty):
@@ -7620,9 +9173,9 @@ class ModuleVerifier:
             elif arg.var is not None and arg.var in env.constructed_aggs:
                 return True
         for idx, leaf_path in summary.contract_dep_agg_leaves:
-            if idx >= len(inst.args):
+            if idx >= len(call_args):
                 continue
-            arg = inst.args[idx]
+            arg = call_args[idx]
             if self._is_operand_tainted_on_path(arg, env, pc):
                 return True
             p_ty = summary.fn.params[idx].ty if idx < len(summary.fn.params) else arg.ty
@@ -7644,8 +9197,14 @@ class ModuleVerifier:
         subs: list[tuple[z3.ExprRef, z3.ExprRef]],
         env: _SymbolicEnv,
         pc: list[z3.BoolRef],
+        *,
+        actual_args: tuple[Operand, ...] | None = None,
+        extra_named_inputs: dict[str, Z3Val] | None = None,
     ) -> bool:
         callee_disp = _user_fn_display_name(summary.fn.display_name)
+        named_in = (
+            {**env.named_inputs, **extra_named_inputs} if extra_named_inputs else env.named_inputs
+        )
         all_proven = True
         for req_idx, (req_formula, req_loc) in enumerate(summary.requires_formulas):
             goal = self._instantiate_callee_req(req_formula, subs)
@@ -7657,7 +9216,7 @@ class ModuleVerifier:
                 detail=f"call to `{callee_disp}` satisfies `requires`{suffix}",
                 assumptions=pc,
                 goal=goal,
-                named_inputs=env.named_inputs,
+                named_inputs=named_in,
                 site_id=("call_req", id(inst), req_idx),
                 unsigned_inputs=env.unsigned_inputs,
                 callee_name=callee_disp,
@@ -7665,7 +9224,9 @@ class ModuleVerifier:
             )
             if ob.status != "PROVEN":
                 all_proven = False
-        if all_proven and self._call_violates_transitive_noundef(inst, summary, env, pc):
+        if all_proven and self._call_violates_transitive_noundef(
+            inst, summary, env, pc, actual_args=actual_args
+        ):
             undef_goal = self.fresh.bool("undef_transitive_req")
             callee_loc = (
                 summary.requires_formulas[0][1] if summary.requires_formulas else summary.fn.loc
@@ -7677,7 +9238,7 @@ class ModuleVerifier:
                 detail=f"call to `{callee_disp}` passes `noundef` arguments to callee contracts",
                 assumptions=pc,
                 goal=undef_goal,
-                named_inputs=env.named_inputs,
+                named_inputs=named_in,
                 site_id=("call_req_noundef", id(inst)),
                 unsigned_inputs=env.unsigned_inputs,
                 callee_name=callee_disp,
@@ -7686,6 +9247,228 @@ class ModuleVerifier:
             if ob_u.status != "PROVEN":
                 all_proven = False
         return all_proven
+
+    def _extract_gpu_dim_triple(
+        self,
+        op: Operand,
+        env: _SymbolicEnv,
+        pc: list[z3.BoolRef],
+        tag_prefix: str,
+    ) -> tuple[z3.BitVecRef, z3.BitVecRef, z3.BitVecRef]:
+        """Extract `(x, y, z)` 64-bit BitVecs from a static or dynamic `Dim` struct operand."""
+        static_dims = _parse_static_dim_triple(op)
+        if static_dims is not None:
+            return (
+                z3.BitVecVal(static_dims[0], 64),
+                z3.BitVecVal(static_dims[1], 64),
+                z3.BitVecVal(static_dims[2], 64),
+            )
+
+        def entails_fn(g: z3.BoolRef) -> bool:
+            return self._check_entails(pc, g)
+
+        coords: list[z3.BitVecRef] = []
+        for idx, axis in enumerate(("x", "y", "z")):
+            resolved = None
+            if (
+                op.var is not None
+                and op.var.startswith("%")
+                and not self._is_operand_tainted_on_path(op, env, pc)
+            ):
+                resolved = _resolve_struct_leaf(
+                    op, (0, 0, idx), I64_TYPE, env, self.fresh, entails_fn=entails_fn
+                )
+            if resolved is None:
+                coords.append(self.fresh.bv(64, tag=f"{tag_prefix}_{axis}"))
+            else:
+                coords.append(_as_bv(resolved[0], 64))
+        return coords[0], coords[1], coords[2]
+
+    def _handle_gpu_enqueue_call(
+        self,
+        fn: VIRFunction,
+        inst: CallInst,
+        env: _SymbolicEnv,
+        pc: list[z3.BoolRef],
+    ) -> None:
+        """Verify a host `_enqueue_packed*` call site against the target GPU kernel's contracts."""
+        kernel_name: str | None = None
+        if len(inst.args) >= 2:
+            h_op = inst.args[1]
+            if h_op.var is not None and h_op.var.startswith("%"):
+                orig_agg, orig_prefix = env.struct_origins.get(h_op.var, (h_op.var, ()))
+                for (s_agg, s_path), s_val in env.struct_fields.items():
+                    if s_agg == orig_agg and s_path[: len(orig_prefix)] == orig_prefix:
+                        k_found = self._gpu_func_handles.get(s_val.get_id())
+                        if k_found is not None:
+                            kernel_name = k_found
+                            break
+        if kernel_name is None:
+            kernel_name = self._resolve_gpu_kernel_symbol_static(inst)
+        if kernel_name is None or kernel_name not in self._summaries:
+            return
+
+        kernel_summary = self._summaries[kernel_name]
+        self._mark_called(kernel_name)
+        callee_disp = _user_fn_display_name(kernel_summary.fn.display_name)
+
+        n_args = (
+            inst.args[6].const_int
+            if len(inst.args) >= 7 and inst.args[6].const_int is not None
+            else len(kernel_summary.fn.params)
+        )
+        dense_arr_var = (
+            normalize_local_ssa_name(inst.args[4].var)
+            if len(inst.args) >= 5 and inst.args[4].var
+            else ""
+        )
+        slot_by_idx: dict[int, str] = {}
+        if dense_arr_var:
+            for slot_var, (arr_var, slot_idx) in env.gep_array_slots.items():
+                if arr_var == dense_arr_var:
+                    slot_by_idx[slot_idx] = slot_var
+
+        unpacked_list: list[Operand] = []
+        for k in range(max(0, n_args)):
+            p_ty = kernel_summary.fn.params[k].ty if k < len(kernel_summary.fn.params) else I64_TYPE
+            ptr_slot = slot_by_idx.get(k)
+            val_slot_op = env.local_slot_stores.get(ptr_slot) if ptr_slot is not None else None
+            arg_op: Operand | None = None
+            if val_slot_op is not None and val_slot_op.var:
+                arg_op = env.local_slot_stores.get(normalize_local_ssa_name(val_slot_op.var))
+            if arg_op is None:
+                arg_op = Operand(var=f"%__gpu_unpacked_unk_{id(inst)}_{k}", ty=p_ty)
+            unpacked_list.append(arg_op)
+        unpacked_args = tuple(unpacked_list)
+
+        launch_list = self._fn_gpu_launch_sites.setdefault(id(inst), [])
+        launch_entry = (kernel_name, unpacked_args)
+        if launch_entry not in launch_list:
+            launch_list.append(launch_entry)
+
+        if len(inst.args) >= 9:
+            gx, gy, gz = self._extract_gpu_dim_triple(inst.args[7], env, pc, "grid_dim")
+            bx, by, bz = self._extract_gpu_dim_triple(inst.args[8], env, pc, "block_dim")
+        else:
+            gx = self.fresh.bv(64, tag="grid_dim_x")
+            gy = self.fresh.bv(64, tag="grid_dim_y")
+            gz = self.fresh.bv(64, tag="grid_dim_z")
+            bx = self.fresh.bv(64, tag="block_dim_x")
+            by = self.fresh.bv(64, tag="block_dim_y")
+            bz = self.fresh.bv(64, tag="block_dim_z")
+
+        dim_named: dict[str, Z3Val] = {
+            "block_dim.x": bx,
+            "block_dim.y": by,
+            "block_dim.z": bz,
+            "grid_dim.x": gx,
+            "grid_dim.y": gy,
+            "grid_dim.z": gz,
+        }
+        hw_goal = z3.And(
+            bx >= z3.BitVecVal(1, 64),
+            bx <= z3.BitVecVal(1024, 64),
+            by >= z3.BitVecVal(1, 64),
+            by <= z3.BitVecVal(1024, 64),
+            bz >= z3.BitVecVal(1, 64),
+            bz <= z3.BitVecVal(1024, 64),
+            bx * by * bz <= z3.BitVecVal(1024, 64),
+            gx >= z3.BitVecVal(1, 64),
+            gx <= z3.BitVecVal(2_147_483_647, 64),
+            gy >= z3.BitVecVal(1, 64),
+            gy <= z3.BitVecVal(2_147_483_647, 64),
+            gz >= z3.BitVecVal(1, 64),
+            gz <= z3.BitVecVal(2_147_483_647, 64),
+        )
+        ob_hw = self._prove_obligation(
+            kind="call_requires",
+            fn=fn,
+            loc=inst.loc or kernel_summary.fn.loc,
+            detail=f"GPU launch of `{callee_disp}` satisfies hardware grid/block dim bounds",
+            assumptions=pc,
+            goal=hw_goal,
+            named_inputs={**env.named_inputs, **dim_named},
+            site_id=("gpu_launch_hw_dims", id(inst)),
+            unsigned_inputs=env.unsigned_inputs,
+            callee_name=callee_disp,
+            callee_loc=kernel_summary.fn.loc,
+        )
+        hw_ok = ob_hw.status == "PROVEN"
+        if ob_hw.status == "FAILED":
+            for dk, dv in dim_named.items():
+                if dk not in ob_hw.counterexample and z3.is_bv_value(dv):
+                    ob_hw.counterexample[dk] = cast(z3.BitVecNumRef, dv).as_signed_long()
+
+        actual_kernel_vals = [_eval_operand(arg, env, self.fresh) for arg in unpacked_args]
+        k_aligned_names, _ = self._align_mojo_params(
+            kernel_summary.fn, self._norm_loc(kernel_summary.fn.loc)
+        )
+        launch_named: dict[str, Z3Val] = dict(dim_named)
+        for p_idx, (kp, kval) in enumerate(
+            zip(kernel_summary.fn.params, actual_kernel_vals, strict=False)
+        ):
+            kfriendly = k_aligned_names[p_idx] if p_idx < len(k_aligned_names) else f"arg{p_idx}"
+            if kp.ty.kind == "int":
+                launch_named[kfriendly] = kval
+            elif kp.ty.kind == "ptr":
+                launch_named[f"addr({kfriendly})"] = kval
+
+        subs = self._build_callee_subs(
+            kernel_summary, unpacked_args, actual_kernel_vals, env, pc=pc
+        )
+        launch_pc = list(pc)
+        bdim_map = {"x": bx, "y": by, "z": bz}
+        gdim_map = {"x": gx, "y": gy, "z": gz}
+        for sreg_callee, sreg_sym in kernel_summary.summary_gpu_sregs.items():
+            if not z3.is_bv(sreg_sym):
+                continue
+            sreg_bv = cast(z3.BitVecRef, sreg_sym)
+            bits = sreg_bv.size()
+            axis = sreg_callee.rsplit(".", 1)[-1]
+            if axis not in ("x", "y", "z"):
+                continue
+            if ".ntid." in sreg_callee:
+                dim_v = bdim_map[axis]
+                sub_v = z3.Extract(bits - 1, 0, dim_v) if bits < 64 else _as_bv(dim_v, bits)
+                subs.append((sreg_bv, sub_v))
+            elif ".nctaid." in sreg_callee:
+                dim_v = gdim_map[axis]
+                sub_v = z3.Extract(bits - 1, 0, dim_v) if bits < 64 else _as_bv(dim_v, bits)
+                subs.append((sreg_bv, sub_v))
+            elif (".tid." in sreg_callee or ".workitem.id." in sreg_callee) and hw_ok:
+                dim_v = bdim_map[axis]
+                bound_v = z3.Extract(bits - 1, 0, dim_v) if bits < 64 else _as_bv(dim_v, bits)
+                tid_local = self.fresh.bv(bits, tag=f"launch_tid_{axis}")
+                subs.append((sreg_bv, tid_local))
+                launch_pc.append(tid_local >= z3.BitVecVal(0, bits))
+                launch_pc.append(tid_local < bound_v)
+            elif (".ctaid." in sreg_callee or ".workgroup.id." in sreg_callee) and hw_ok:
+                dim_v = gdim_map[axis]
+                bound_v = z3.Extract(bits - 1, 0, dim_v) if bits < 64 else _as_bv(dim_v, bits)
+                ctaid_local = self.fresh.bv(bits, tag=f"launch_ctaid_{axis}")
+                subs.append((sreg_bv, ctaid_local))
+                launch_pc.append(ctaid_local >= z3.BitVecVal(0, bits))
+                launch_pc.append(ctaid_local < bound_v)
+
+        ob_before = len(self.report.obligations)
+        reqs_ok = self._check_call_requires(
+            fn,
+            inst,
+            kernel_summary,
+            subs,
+            env,
+            launch_pc,
+            actual_args=unpacked_args,
+            extra_named_inputs=launch_named,
+        )
+        if not reqs_ok:
+            for ob_r in self.report.obligations[ob_before:]:
+                if ob_r.status == "FAILED":
+                    for lk, lv in launch_named.items():
+                        if lk not in ob_r.counterexample and z3.is_bv_value(lv):
+                            ob_r.counterexample[lk] = cast(z3.BitVecNumRef, lv).as_signed_long()
+        if not (hw_ok and reqs_ok):
+            self._fn_failed_z3_call_sites.add(id(inst))
 
     def _handle_call(
         self,
@@ -7699,6 +9482,10 @@ class ModuleVerifier:
         summary = self._summaries.get(inst.callee)
 
         if summary is None:
+            if _is_gpu_enqueue_call(inst.callee):
+                self._handle_gpu_enqueue_call(fn, inst, env, pc)
+                self._bind_unsummarized_call_dest(inst, env, tag="extcall", pc=pc)
+                return False
             nsum = self._get_nonuser_summary(inst.callee)
             if nsum is not None and (
                 nsum.requires_formulas
@@ -7709,13 +9496,16 @@ class ModuleVerifier:
             self._bind_unsummarized_call_dest(inst, env, tag="extcall", pc=pc)
             return False
 
-        self._called_functions.add(inst.callee)
+        self._mark_called(inst.callee)
         subs = self._build_callee_subs(summary, inst.args, actual_vals, env, pc=pc)
         reqs_ok = self._check_call_requires(fn, inst, summary, subs, env, pc)
+        if not reqs_ok:
+            self._fn_failed_z3_call_sites.add(id(inst))
 
         _, post = self._bind_summarized_call_dest(
             inst, summary, subs, env, tag="ret", reqs_proven=reqs_ok, pc=pc
         )
+        _invalidate_call_ptr_slots(inst, env)
         if reqs_ok and summary.ensures_verified and post is not None:
             pc.append(post)
             return True
@@ -7730,13 +9520,18 @@ class ModuleVerifier:
             if isinstance(inst, (ContractInst, PtrContractInst)):
                 return True, False, True
             if isinstance(inst, CallInst):
-                if inst.callee in self._summaries or self._summary_has_call_obligations(
-                    self._get_nonuser_summary(inst.callee)
+                if (
+                    inst.callee in self._summaries
+                    or self._summary_has_call_obligations(self._get_nonuser_summary(inst.callee))
+                    or _is_gpu_enqueue_call(inst.callee)
+                    or _is_gpu_alloc_call(inst.callee)
                 ):
                     return True, True, False
                 if not inst.callee.startswith("llvm."):
                     has_runtime_call = True
             elif isinstance(inst, UnknownInst):
+                if inst.dest is not None and _GEP_PTR_ARRAY_SLOT_RE.search(inst.raw) is not None:
+                    return True, False, False
                 raw_rhs = inst.raw.split("=", 1)[-1] if "=" in inst.raw else inst.raw
                 if _RAW_CALL_RE.search(raw_rhs) and "@llvm." not in raw_rhs:
                     has_runtime_call = True
@@ -7767,11 +9562,13 @@ class ModuleVerifier:
     ) -> bool:
         """Return True iff every block strictly between `branch_blk` and `join_blk`
         is an acyclic, SESE, obligation-free boilerplate diamond with no user calls,
-        no loops, and no `phi` nodes at `join_blk`.
+        no loops, and no `phi` nodes at `join_blk` (except opaque GPU-host runtime
+        boilerplate diamonds whose `phi` outputs can be soundly havoced).
         """
         blk = bmap[branch_blk]
         visited: set[str] = set()
         has_runtime_call = False
+        has_gpu_host_rt_call = False
         has_fact_target = False
         stack = [s for s in _cfg_succs(blk) if s != join_blk]
         while stack:
@@ -7785,6 +9582,15 @@ class ModuleVerifier:
             must_abort, blk_rt_call, blk_fact = self._region_has_fact_or_runtime_call(cblk)
             if must_abort:
                 return False
+            if blk_rt_call and not has_gpu_host_rt_call:
+                for cinst in cblk.instructions:
+                    if isinstance(cinst, CallInst) and (
+                        "max::gpu::host::" in cinst.callee
+                        or "SourceLocation" in cinst.callee
+                        or "AsyncRT" in cinst.callee
+                    ):
+                        has_gpu_host_rt_call = True
+                        break
             has_runtime_call = has_runtime_call or blk_rt_call
             has_fact_target = has_fact_target or blk_fact
             succs = _cfg_succs(cblk)
@@ -7798,6 +9604,17 @@ class ModuleVerifier:
         jblk = bmap.get(join_blk)
         if jblk is None:
             return False
+        if (
+            has_gpu_host_rt_call
+            or (has_runtime_call and not self._fn_collect_body)
+            or (
+                not self._fn_collect_body
+                and blk.terminator is not None
+                and blk.terminator.loc is not None
+                and blk.terminator.loc.file.startswith("Mojo/stdlib/")
+            )
+        ) and not (self._fn_collect_body and has_fact_target):
+            return True
         return all(not isinstance(inst, PhiInst) for inst in jblk.instructions)
 
     def _exec_block(
@@ -7838,15 +9655,21 @@ class ModuleVerifier:
 
         fn_disp = _user_fn_display_name(fn.display_name)
         path_counter[0] += 1
-        if path_counter[0] > self.max_paths:
+        # Allow large straight-line host harnesses (e.g. multi-kernel benchmark `main()`)
+        # when `self.max_paths` is at default scale, while still capping exponential splits.
+        visit_limit = (
+            max(self.max_paths, len(relevant) * 2) if self.max_paths >= 64 else self.max_paths
+        )
+        if path_counter[0] > visit_limit:
             self._fn_facts_truncated = True
             detail = f"path limit ({self.max_paths}) exceeded in `{fn_disp}`"
+            pl_loc = self._norm_loc(fn.loc)
             self._record_site_obligation(
                 (fn.name, ("path_limit",)),
                 ObligationResult(
                     kind="prove",
                     function=fn_disp,
-                    loc=self._norm_loc(fn.loc),
+                    loc=pl_loc,
                     status="UNKNOWN",
                     detail=detail,
                     unknown_reason="path_limit",
@@ -7856,6 +9679,14 @@ class ModuleVerifier:
                         detail=detail,
                         counterexample={},
                         unknown_reason="path_limit",
+                    ),
+                    candidate_preconditions=build_candidate_preconditions(
+                        status="UNKNOWN",
+                        kind="prove",
+                        detail=detail,
+                        counterexample={},
+                        unknown_reason="path_limit",
+                        source_snippet=read_source_line(pl_loc),
                     ),
                 ),
             )
@@ -7932,7 +9763,29 @@ class ModuleVerifier:
                     if ob.status == "PROVEN":
                         cur_pc.append(cond_b)
                         pc_sat = None
+                elif inst.kind == "unreachable":
+                    self._prove_obligation(
+                        kind="prove",
+                        fn=fn,
+                        loc=inst.loc,
+                        detail="`mover.verified_unreachable()` branch is reachable",
+                        assumptions=cur_pc,
+                        goal=z3.BoolVal(False),
+                        named_inputs=cur_env.named_inputs,
+                        site_id=("inst", id(inst)),
+                        unsigned_inputs=cur_env.unsigned_inputs,
+                    )
             elif isinstance(inst, PtrContractInst):
+                if inst.kind == "prove_bank_conflict_free":
+                    addr_bv = _get_ptr_addr(inst.ptr_a, cur_env, self.fresh)
+                    self._prove_bank_conflict_free(
+                        fn=fn,
+                        inst=inst,
+                        addr_expr=addr_bv,
+                        cur_env=cur_env,
+                        cur_pc=cur_pc,
+                    )
+                    continue
                 role = _ptr_contract_role(inst.kind)
                 cond_b = _ptr_contract_formula(inst, cur_env, self.fresh)
                 ptr_prove_ok = True
@@ -7957,6 +9810,22 @@ class ModuleVerifier:
                         fn=fn,
                         loc=inst.loc,
                         detail=f"`{_ptr_contract_label(inst)}` pointer obligation",
+                        assumptions=cur_pc,
+                        goal=cond_b,
+                        named_inputs=cur_env.named_inputs,
+                        site_id=("inst", id(inst)),
+                        unsigned_inputs=cur_env.unsigned_inputs,
+                    )
+                    ptr_prove_ok = ob.status == "PROVEN"
+                    if ptr_prove_ok:
+                        cur_pc.append(cond_b)
+                        pc_sat = None
+                elif role == "ensures":
+                    ob = self._prove_obligation(
+                        kind="ensures",
+                        fn=fn,
+                        loc=inst.loc,
+                        detail=f"`{_ptr_contract_label(inst)}` pointer postcondition",
                         assumptions=cur_pc,
                         goal=cond_b,
                         named_inputs=cur_env.named_inputs,
@@ -8027,6 +9896,7 @@ class ModuleVerifier:
                 and join in relevant
                 and self._can_collapse_fn_diamond(bmap, dom, loops, block_label, join)
             ):
+                _invalidate_local_slot_stores_in_diamond(bmap, block_label, join, cur_env)
                 self._exec_block(
                     fn=fn,
                     bmap=bmap,
@@ -8035,7 +9905,7 @@ class ModuleVerifier:
                     relevant=relevant,
                     fn_ipdom=fn_ipdom,
                     block_label=join,
-                    prev_label=block_label,
+                    prev_label=None,
                     env=cur_env,
                     pc=cur_pc,
                     active_loops=active_loops,
@@ -8326,10 +10196,12 @@ class ModuleVerifier:
                     "ensures",
                     "invariant",
                     "axiom",
+                    "unreachable",
                 ):
                     return True
                 if isinstance(inst, PtrContractInst) and _ptr_contract_role(inst.kind) in (
                     "prove",
+                    "ensures",
                     "axiom",
                 ):
                     return True
@@ -8379,14 +10251,15 @@ class ModuleVerifier:
             self._fn_facts_truncated = True
             if has_ob:
                 detail = f"loop at block %{loop.header} is not a simple header-guarded loop"
+                loop_loc = self._norm_loc(
+                    header_blk.terminator.loc if header_blk.terminator else fn.loc
+                )
                 self._record_site_obligation(
                     (fn.name, ("loop_unsupported", loop.header)),
                     ObligationResult(
                         kind="loop_unsupported",
                         function=fn_disp,
-                        loc=self._norm_loc(
-                            header_blk.terminator.loc if header_blk.terminator else fn.loc
-                        ),
+                        loc=loop_loc,
                         status="UNKNOWN",
                         detail=detail,
                         unknown_reason="loop_unsupported",
@@ -8396,6 +10269,14 @@ class ModuleVerifier:
                             detail=detail,
                             counterexample={},
                             unknown_reason="loop_unsupported",
+                        ),
+                        candidate_preconditions=build_candidate_preconditions(
+                            status="UNKNOWN",
+                            kind="loop_unsupported",
+                            detail=detail,
+                            counterexample={},
+                            unknown_reason="loop_unsupported",
+                            source_snippet=read_source_line(loop_loc),
                         ),
                     ),
                 )
@@ -8729,9 +10610,37 @@ class ModuleVerifier:
                                     proven_invs_out.add(id(inst))
                         elif proven_invs_out is not None:
                             proven_invs_out.add(id(inst))
+                elif inst.kind == "unreachable" and check_obligations:
+                    apc = _active_pc()
+                    if self._is_sat(apc):
+                        self._prove_obligation(
+                            kind="prove",
+                            fn=fn,
+                            loc=inst.loc,
+                            detail="`mover.verified_unreachable()` branch is reachable inside loop",
+                            assumptions=apc,
+                            goal=z3.BoolVal(False),
+                            named_inputs=target_env.named_inputs,
+                            site_id=("inst", id(inst)),
+                            unsigned_inputs=target_env.unsigned_inputs,
+                        )
                 return
 
             if isinstance(inst, PtrContractInst):
+                if inst.kind == "prove_bank_conflict_free":
+                    if check_obligations:
+                        apc = _active_pc()
+                        if self._is_sat(apc):
+                            addr_bv = _get_ptr_addr(inst.ptr_a, target_env, self.fresh)
+                            self._prove_bank_conflict_free(
+                                fn=fn,
+                                inst=inst,
+                                addr_expr=addr_bv,
+                                cur_env=target_env,
+                                cur_pc=apc,
+                                detail_suffix=" inside loop",
+                            )
+                    return
                 role = _ptr_contract_role(inst.kind)
                 cond_b = _ptr_contract_formula(inst, target_env, self.fresh)
                 if role == "requires":
@@ -8748,11 +10657,14 @@ class ModuleVerifier:
                             ),
                         )
                     hdr_pc_acc.append(_cond_clause(cond_b))
-                elif role == "prove" and check_obligations:
+                elif role in ("prove", "ensures") and check_obligations:
                     apc = _active_pc()
                     if self._is_sat(apc):
+                        ob_k: Literal["prove", "ensures"] = (
+                            "ensures" if role == "ensures" else "prove"
+                        )
                         ob = self._prove_obligation(
-                            kind="prove",
+                            kind=ob_k,
                             fn=fn,
                             loc=inst.loc,
                             detail=f"`{_ptr_contract_label(inst)}` inside loop",
@@ -8803,10 +10715,12 @@ class ModuleVerifier:
                 if check_obligations:
                     apc = apc_cur
                     if self._is_sat(apc):
-                        self._called_functions.add(inst.callee)
+                        self._mark_called(inst.callee)
                         reqs_ok = self._check_call_requires(
                             fn, inst, csum, subs, call_env_snap, apc
                         )
+                        if not reqs_ok:
+                            self._fn_failed_z3_call_sites.add(id(inst))
                         _, post = self._bind_summarized_call_dest(
                             inst, csum, subs, target_env, tag="hret", reqs_proven=reqs_ok, pc=apc
                         )
@@ -10232,22 +12146,38 @@ class ModuleVerifier:
                     if not (path_is_sat or self._is_sat(pr_assumps)):
                         seen_prove_queries[q_key] = True
                         continue
-                    pr_detail = (
-                        f"`{_ptr_contract_label(pr_inst)}` inside loop"
-                        if isinstance(pr_inst, PtrContractInst)
-                        else "`mover.prove(...)` inside loop"
-                    )
-                    ob = self._prove_obligation(
-                        kind="prove",
-                        fn=fn,
-                        loc=pr_inst.loc,
-                        detail=pr_detail,
-                        assumptions=pr_assumps,
-                        goal=pr_cond,
-                        named_inputs=bpath.end_env.named_inputs,
-                        site_id=("inst", id(pr_inst)),
-                        unsigned_inputs=bpath.end_env.unsigned_inputs,
-                    )
+                    if (
+                        isinstance(pr_inst, PtrContractInst)
+                        and pr_inst.kind == "prove_bank_conflict_free"
+                    ):
+                        ob = self._prove_bank_conflict_free(
+                            fn=fn,
+                            inst=pr_inst,
+                            addr_expr=cast(z3.BitVecRef, pr_cond),
+                            cur_env=bpath.end_env,
+                            cur_pc=pr_assumps,
+                            detail_suffix=" inside loop",
+                        )
+                    else:
+                        if isinstance(pr_inst, PtrContractInst):
+                            pr_detail = f"`{_ptr_contract_label(pr_inst)}` inside loop"
+                        elif isinstance(pr_inst, ContractInst) and pr_inst.kind == "unreachable":
+                            pr_detail = (
+                                "`mover.verified_unreachable()` branch is reachable inside loop"
+                            )
+                        else:
+                            pr_detail = "`mover.prove(...)` inside loop"
+                        ob = self._prove_obligation(
+                            kind="prove",
+                            fn=fn,
+                            loc=pr_inst.loc,
+                            detail=pr_detail,
+                            assumptions=pr_assumps,
+                            goal=cast(z3.BoolRef, pr_cond),
+                            named_inputs=bpath.end_env.named_inputs,
+                            site_id=("inst", id(pr_inst)),
+                            unsigned_inputs=bpath.end_env.unsigned_inputs,
+                        )
                     is_pr_ok = ob.status == "PROVEN"
                     seen_prove_queries[q_key] = is_pr_ok
                     if is_pr_ok:
@@ -10263,11 +12193,16 @@ class ModuleVerifier:
                     if not (path_is_sat or self._is_sat(en_assumps)):
                         seen_prove_queries[q_key] = True
                         continue
+                    en_detail = (
+                        f"`{_ptr_contract_label(en_inst)}` inside loop"
+                        if isinstance(en_inst, PtrContractInst)
+                        else "`mover.ensures(...)` inside loop"
+                    )
                     ob = self._prove_obligation(
                         kind="ensures",
                         fn=fn,
                         loc=en_inst.loc,
-                        detail="`mover.ensures(...)` inside loop",
+                        detail=en_detail,
                         assumptions=en_assumps,
                         goal=en_cond,
                         named_inputs=bpath.end_env.named_inputs,
@@ -10298,13 +12233,15 @@ class ModuleVerifier:
                         seen_call_queries[cq_key] = True
                         proven_gates.add(id(call_inst))
                         continue
-                    self._called_functions.add(call_inst.callee)
+                    self._mark_called(call_inst.callee)
                     is_call_ok = self._check_call_requires(
                         fn, call_inst, call_summary, call_subs, call_env, call_assumps
                     )
                     seen_call_queries[cq_key] = is_call_ok
                     if is_call_ok:
                         proven_gates.add(id(call_inst))
+                    else:
+                        self._fn_failed_z3_call_sites.add(id(call_inst))
 
             if self._fn_collect_body:
                 for sm_gate, sm_line, sm_pc, sm_extra in bpath.slice_markers:
@@ -10762,7 +12699,7 @@ class ModuleVerifier:
         proves: list[
             tuple[
                 ContractInst | PtrContractInst,
-                z3.BoolRef,
+                z3.ExprRef,
                 list[z3.BoolRef],
                 list[tuple[int | None, z3.BoolRef]],
                 int,
@@ -10770,7 +12707,7 @@ class ModuleVerifier:
         ],
         ensures: list[
             tuple[
-                ContractInst,
+                ContractInst | PtrContractInst,
                 z3.BoolRef,
                 list[z3.BoolRef],
                 list[tuple[int | None, z3.BoolRef]],
@@ -11011,7 +12948,17 @@ class ModuleVerifier:
                     cur_pc.append(cond_b)
                 elif inst.kind == "requires" and assume_body_contracts:
                     cur_pc.append(cond_b)
+                elif inst.kind == "unreachable":
+                    seq_idx = len(cur_proves) + len(cur_ens) + len(cur_calls)
+                    cur_proves.append(
+                        (inst, z3.BoolVal(False), list(cur_pc), list(cur_extra), seq_idx)
+                    )
             elif isinstance(inst, PtrContractInst):
+                if inst.kind == "prove_bank_conflict_free":
+                    addr_bv = _get_ptr_addr(inst.ptr_a, cur_env, self.fresh)
+                    seq_idx = len(cur_proves) + len(cur_ens) + len(cur_calls)
+                    cur_proves.append((inst, addr_bv, list(cur_pc), list(cur_extra), seq_idx))
+                    continue
                 role = _ptr_contract_role(inst.kind)
                 cond_b = _ptr_contract_formula(inst, cur_env, self.fresh)
                 sm_gate: int | None = None
@@ -11020,6 +12967,10 @@ class ModuleVerifier:
                     cur_proves.append((inst, cond_b, list(cur_pc), list(cur_extra), seq_idx))
                     cur_extra.append((id(inst), cond_b))
                     sm_gate = id(inst)
+                elif role == "ensures":
+                    seq_idx = len(cur_proves) + len(cur_ens) + len(cur_calls)
+                    cur_ens.append((inst, cond_b, list(cur_pc), list(cur_extra), seq_idx))
+                    cur_extra.append((id(inst), cond_b))
                 elif role == "axiom" and assume_body_contracts:
                     cur_axioms.append(
                         ContractInst(
@@ -11214,6 +13165,7 @@ class ModuleVerifier:
 
             join = ipdom.get(block_label)
             if join is not None and self._can_collapse_diamond(bmap, dom, loop, block_label, join):
+                _invalidate_local_slot_stores_in_diamond(bmap, block_label, join, cur_env)
                 self._trace_loop_body_rec(
                     bmap=bmap,
                     dom=dom,
@@ -11370,7 +13322,7 @@ class _LoopBodyPath:
     proves: list[
         tuple[
             ContractInst | PtrContractInst,
-            z3.BoolRef,
+            z3.ExprRef,
             list[z3.BoolRef],
             list[tuple[int | None, z3.BoolRef]],
             int,
@@ -11378,7 +13330,7 @@ class _LoopBodyPath:
     ]
     ensures: list[
         tuple[
-            ContractInst,
+            ContractInst | PtrContractInst,
             z3.BoolRef,
             list[z3.BoolRef],
             list[tuple[int | None, z3.BoolRef]],
@@ -11427,6 +13379,7 @@ def verify_module(
     timeout_ms: int = 5000,
     max_paths: int = 128,
     collect_facts: bool = False,
+    cache: VerificationCache | None = None,
 ) -> VerificationReport:
     """Verify all user-defined functions in `module` and return a `VerificationReport`."""
     return ModuleVerifier(
@@ -11434,4 +13387,5 @@ def verify_module(
         timeout_ms=timeout_ms,
         max_paths=max_paths,
         collect_facts=collect_facts,
+        cache=cache,
     ).verify()

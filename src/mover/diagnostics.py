@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Literal
 
-from mover.vir import SourceLoc
+from mover.vir import CandidatePrecondition, CandidatePreconditionCategory, SourceLoc
 
 _DEF_START_RE = re.compile(r"^\s*(?:def|fn)\s+[A-Za-z_][A-Za-z0-9_]*")
 _FOR_VAR_RE = re.compile(
@@ -57,7 +58,7 @@ def _is_ident(tok: str) -> bool:
     return bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tok)) and tok not in _MOJO_KEYWORDS
 
 
-def extract_mojo_param_names(loc: SourceLoc | None) -> list[str]:
+def extract_mojo_param_names(loc: SourceLoc | None, fn_name: str | None = None) -> list[str]:
     """Best-effort extraction of Mojo function parameter names from source at `loc`."""
     if loc is None or loc.line <= 0:
         return []
@@ -76,7 +77,18 @@ def extract_mojo_param_names(loc: SourceLoc | None) -> list[str]:
     # Collect multi-line signature starting at `loc.line` up through the matching `)`.
     sig_lines: list[str] = []
     if not _DEF_START_RE.match(lines[idx]):
-        return []
+        found_idx: int | None = None
+        if fn_name:
+            short = fn_name.split("::")[-1].split("[", 1)[0].split("(", 1)[0].strip()
+            if short:
+                fn_re = re.compile(rf"^\s*(?:fn|def)\s+{re.escape(short)}\b")
+                for cur in range(idx, len(lines)):
+                    if fn_re.match(lines[cur]):
+                        found_idx = cur
+                        break
+        if found_idx is None:
+            return []
+        idx = found_idx
 
     paren_depth = 0
     seen_open = False
@@ -604,7 +616,399 @@ def build_obligation_hint(
             "Return value can violate `ensures(...)`; check boundary inputs in the "
             "counterexample or strengthen `requires(...)`."
         )
+    if "verified_unreachable" in detail:
+        return (
+            "`mover.verified_unreachable()` branch is reachable for the counterexample inputs; "
+            "strengthen `requires(...)` or tighten the guarding condition."
+        )
     return (
         "Assertion `prove(...)` can fail for the counterexample inputs; add a runtime guard, "
         "fix the index/arithmetic expression, or strengthen `requires(...)`."
     )
+
+
+_ADDR_KEY_RE = re.compile(r"^addr\(([^)]+)\)$")
+_LEN_KEY_RE = re.compile(r"^len\(([^)]+)\)$")
+_ALIGN_DETAIL_RE = re.compile(r"(?:prove|ensures)_aligned\[(\d+)\]")
+_ALIGN_SNIPPET_RE = re.compile(
+    r"(?:prove|ensures)_aligned(?:\[\d+\])?\(\s*([A-Za-z_][A-Za-z0-9_]*)"
+)
+_NONNULL_SNIPPET_RE = re.compile(r"prove_nonnull\(\s*([A-Za-z_][A-Za-z0-9_]*)")
+_DISJOINT_SNIPPET_RE = re.compile(r"(?:prove|ensures)_disjoint(?:_slices)?\(\s*([^)]+)\)")
+_CALLEE_REQUIRES_RE = re.compile(r"requires(?:_[a-z_]+)?(?:\[[^\]]+\])?\([^)]+\)")
+_PROVE_EXPR_RE = re.compile(r"(?:prove|ensures)\(\s*(.+?)\s*\)$")
+_DIV_MOD_SNIPPET_RE = re.compile(r"(?://|%|div|mod|>\s*0)")
+_SPECIAL_CE_KEYS = frozenset({"tid1", "tid2", "bank"})
+
+
+def _is_scalar_ce_var(name: str) -> bool:
+    if name in _SPECIAL_CE_KEYS:
+        return False
+    if _ADDR_KEY_RE.match(name) or _LEN_KEY_RE.match(name):
+        return False
+    return _is_ident(name)
+
+
+def _first_snippet_ident(snippet: str | None, *, fallback: str = "n") -> str:
+    if not snippet:
+        return fallback
+    skip = frozenset(
+        {
+            "prove",
+            "requires",
+            "ensures",
+            "invariant",
+            "verified_inbounds_load",
+            "verified_inbounds_store",
+            "verified_load",
+            "verified_store",
+            "verified_div_pow2",
+            "verified_mod_pow2",
+            "verified_unreachable",
+            "Int",
+            "Float32",
+            "Float64",
+            "len",
+            "def",
+            "fn",
+            "var",
+            "if",
+            "for",
+            "while",
+            "return",
+        }
+    )
+    for tok in _IDENT_TOKEN_RE.findall(snippet):
+        if tok not in skip and _is_ident(tok):
+            return tok
+    return fallback
+
+
+def build_candidate_preconditions(
+    *,
+    status: str,
+    kind: str,
+    detail: str,
+    counterexample: dict[str, int],
+    unknown_reason: str | None = None,
+    callee_name: str | None = None,
+    callee_snippet: str | None = None,
+    source_snippet: str | None = None,
+    fp_req_kind: str | None = None,
+    fp_var_name: str | None = None,
+) -> tuple[CandidatePrecondition, ...]:
+    """Synthesize structured, machine-actionable missing preconditions (NEVER axioms)."""
+    if status == "PROVEN":
+        return ()
+
+    candidates: list[CandidatePrecondition] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(
+        contract_mojo: str,
+        contract_comment: str,
+        category: CandidatePreconditionCategory,
+        confidence: Literal["high", "medium", "low"],
+        rationale: str,
+    ) -> None:
+        cm = contract_mojo.strip()
+        cc = contract_comment.strip()
+        if not cm or not cc or not rationale.strip():
+            return
+        # HARD SOUNDNESS RULE: never emit axiom suggestions.
+        if "axiom" in cm.lower() or "axiom" in cc.lower():
+            return
+        key = (cm, category)
+        if key in seen:
+            return
+        seen.add(key)
+        candidates.append(
+            CandidatePrecondition(
+                contract_mojo=cm,
+                contract_comment=cc,
+                category=category,
+                confidence=confidence,
+                rationale=rationale.strip(),
+            )
+        )
+
+    # 1. Floating-point preconditions (from fp_analysis.py)
+    if fp_req_kind in ("isfinite", "positive", "nonneg"):
+        var = fp_var_name if (fp_var_name and _is_ident(fp_var_name)) else "x"
+        conf: Literal["high", "medium", "low"] = (
+            "high" if (fp_var_name and _is_ident(fp_var_name)) else "medium"
+        )
+        callee_ctx = f" required by `{callee_name}`" if callee_name else ""
+        _add(
+            f"requires_{fp_req_kind}({var})",
+            f"# @requires_{fp_req_kind}({var})",
+            "float",
+            conf,
+            f"Floating-point value `{var}` could not be proven `{fp_req_kind}`{callee_ctx}.",
+        )
+
+    # 2. Overflow / underflow boundary counterexamples or unguarded overflow UNKNOWN
+    overflow_vars: set[str] = set()
+    for var, val in sorted(counterexample.items()):
+        if not _is_scalar_ce_var(var):
+            continue
+        if val >= INT64_MAX - 16 or val in (INT32_MAX, UINT32_MAX):
+            overflow_vars.add(var)
+            _add(
+                f"requires({var} <= 65536)",
+                f"# @requires({var} <= 65536)",
+                "overflow",
+                "medium",
+                f"Counterexample hits upper overflow boundary ({format_counterexample_value(val)}) "
+                f"on `{var}`; bound `{var}` to prevent wraparound.",
+            )
+        elif val <= INT64_MIN + 16 or val == INT32_MIN:
+            overflow_vars.add(var)
+            _add(
+                f"requires({var} >= 0)",
+                f"# @requires({var} >= 0)",
+                "overflow",
+                "medium",
+                f"Counterexample hits lower underflow boundary "
+                f"({format_counterexample_value(val)}) on `{var}`; add a lower bound on `{var}`.",
+            )
+    if unknown_reason == "overflow_unguarded" and not overflow_vars:
+        var = _first_snippet_ident(source_snippet, fallback="n")
+        _add(
+            f"requires({var} >= 0 and {var} <= 65536)",
+            f"# @requires({var} >= 0 and {var} <= 65536)",
+            "overflow",
+            "low",
+            "64-bit arithmetic could not be proven overflow-free; add explicit upper/lower bounds.",
+        )
+
+    # Helper: extract addr(p) names from counterexample
+    addr_ptrs: list[tuple[str, int]] = []
+    for k, v in sorted(counterexample.items()):
+        m_addr = _ADDR_KEY_RE.match(k)
+        if m_addr:
+            addr_ptrs.append((m_addr.group(1), v))
+
+    # 3. Alignment
+    if "prove_aligned" in detail or "ensures_aligned" in detail:
+        m_a = _ALIGN_DETAIL_RE.search(detail)
+        align = m_a.group(1) if m_a else "16"
+        ptr_name: str | None = addr_ptrs[0][0] if addr_ptrs else None
+        if ptr_name is None and source_snippet:
+            m_s = _ALIGN_SNIPPET_RE.search(source_snippet)
+            if m_s:
+                ptr_name = m_s.group(1)
+        p = ptr_name or "p"
+        conf_a: Literal["high", "medium", "low"] = (
+            "high" if (ptr_name is not None or f"addr({p})" in counterexample) else "medium"
+        )
+        _add(
+            f"requires_aligned[{align}]({p})",
+            f"# @requires_aligned[{align}]({p})",
+            "alignment",
+            conf_a,
+            f"Pointer `{p}` could not be proven {align}-byte aligned on all paths.",
+        )
+
+    # 4. Nonnull
+    if "prove_nonnull" in detail:
+        null_ptr: str | None = next((p for p, v in addr_ptrs if v == 0), None)
+        if null_ptr is None and addr_ptrs:
+            null_ptr = addr_ptrs[0][0]
+        if null_ptr is None and source_snippet:
+            m_nn = _NONNULL_SNIPPET_RE.search(source_snippet)
+            if m_nn:
+                null_ptr = m_nn.group(1)
+        p = null_ptr or "p"
+        _add(
+            f"requires_nonnull({p})",
+            f"# @requires_nonnull({p})",
+            "nonnull",
+            "high" if null_ptr is not None else "medium",
+            f"Pointer `{p}` may be null (`addr == 0`).",
+        )
+
+    # 5. Disjointness
+    if (
+        "prove_disjoint_slices" in detail
+        or "prove_disjoint" in detail
+        or "ensures_disjoint" in detail
+    ):
+        is_slices = "prove_disjoint_slices" in detail
+        parsed_args: list[str] = []
+        if source_snippet:
+            m_d = _DISJOINT_SNIPPET_RE.search(source_snippet)
+            if m_d:
+                parsed_args = [a.strip() for a in m_d.group(1).split(",") if a.strip()]
+        if not parsed_args and len(addr_ptrs) >= 2:
+            parsed_args = [addr_ptrs[0][0], addr_ptrs[1][0]]
+        if is_slices:
+            args_str = ", ".join(parsed_args) if parsed_args else "a, b"
+            _add(
+                f"requires_disjoint_slices({args_str})",
+                f"# @requires_disjoint_slices({args_str})",
+                "disjointness",
+                "medium",
+                "Sub-slices may overlap; ensure disjoint index ranges or distinct base buffers.",
+            )
+        else:
+            p1 = parsed_args[0] if len(parsed_args) >= 1 else "p"
+            p2 = parsed_args[1] if len(parsed_args) >= 2 else "q"
+            _add(
+                f"requires_disjoint({p1}, {p2})",
+                f"# @requires_disjoint({p1}, {p2})",
+                "disjointness",
+                "high" if len(parsed_args) >= 2 else "medium",
+                f"Pointers `{p1}` and `{p2}` may alias the same allocation.",
+            )
+
+    # 6. Bank conflict
+    if "prove_bank_conflict_free" in detail and status == "FAILED":
+        t1 = counterexample.get("tid1", 0)
+        t2 = counterexample.get("tid2", 1)
+        bank = counterexample.get("bank", 0)
+        _add(
+            "requires(stride % 32 != 0)",
+            "# @requires(stride % 32 != 0)",
+            "bank_conflict",
+            "medium",
+            f"Threads tid1={t1} and tid2={t2} collide on shared-memory bank {bank}; "
+            "require a non-multiple-of-32 stride, add +1 row padding, or apply XOR swizzling "
+            "(e.g. `c ^ (tid & 7)`).",
+        )
+
+    # 7. Callee precondition
+    if kind == "call_requires" and callee_snippet:
+        m_req = _CALLEE_REQUIRES_RE.search(callee_snippet)
+        if m_req:
+            extracted = m_req.group(0).strip()
+            c_label = f"`{callee_name}`" if callee_name else "callee"
+            _add(
+                extracted,
+                f"# @{extracted}",
+                "callee_precondition",
+                "medium",
+                f"Caller does not establish {c_label} precondition `{extracted}`.",
+            )
+
+    # 8. Loop obligations
+    if kind in ("invariant_entry", "invariant_step", "loop_unsupported") or "inside loop" in detail:
+        var = next(
+            (v for v in sorted(counterexample) if _is_scalar_ce_var(v)),
+            _first_snippet_ident(source_snippet, fallback="n"),
+        )
+        if kind == "invariant_step":
+            _add(
+                f"invariant({var} >= 0)",
+                f"# @invariant({var} >= 0)",
+                "loop",
+                "low",
+                "Loop invariant is not preserved across iterations; strengthen loop "
+                "invariant or bounds.",
+            )
+        else:
+            _add(
+                f"requires({var} >= 0)",
+                f"# @requires({var} >= 0)",
+                "loop",
+                "low",
+                "Loop obligation requires entry bounds or an explicit loop invariant.",
+            )
+
+    # 9. Division/modulo & bounds from scalar counterexamples and len(s) keys
+    len_keys: list[tuple[str, int]] = []
+    for k, v in sorted(counterexample.items()):
+        m_len = _LEN_KEY_RE.match(k)
+        if m_len:
+            len_keys.append((m_len.group(1), v))
+
+    scalar_ce = [
+        (var, val)
+        for var, val in sorted(counterexample.items())
+        if _is_scalar_ce_var(var) and var not in overflow_vars
+    ]
+
+    if len_keys:
+        for var, val in scalar_ce:
+            if val < 0:
+                _add(
+                    f"requires({var} >= 0)",
+                    f"# @requires({var} >= 0)",
+                    "bounds",
+                    "high",
+                    f"Index `{var}` can be negative ({val}) when indexing a buffer.",
+                )
+            for s_name, s_len in len_keys:
+                if val >= s_len:
+                    _add(
+                        f"requires({var} < len({s_name}))",
+                        f"# @requires({var} < len({s_name}))",
+                        "bounds",
+                        "high",
+                        f"Counterexample has `{var}={val}` >= `len({s_name})={s_len}`.",
+                    )
+
+    # Div/mod check for zero scalar
+    has_div_mod_hint = bool(
+        (source_snippet and _DIV_MOD_SNIPPET_RE.search(source_snippet))
+        or ("div" in detail.lower() or "mod" in detail.lower() or "srem" in detail.lower())
+    )
+    for var, val in scalar_ce:
+        if val == 0 and has_div_mod_hint:
+            _add(
+                f"requires({var} > 0)",
+                f"# @requires({var} > 0)",
+                "div_mod",
+                "high",
+                f"Counterexample has `{var}=0`; require `{var} > 0` to guard division/modulo.",
+            )
+
+    # General negative scalar bounds
+    for var, val in scalar_ce:
+        if val < 0:
+            _add(
+                f"requires({var} >= 0)",
+                f"# @requires({var} >= 0)",
+                "bounds",
+                "high",
+                f"Counterexample assigns negative value `{var}={val}`.",
+            )
+
+    # General zero scalar bounds (only if nothing else emitted yet)
+    if not candidates:
+        for var, val in scalar_ce:
+            if val == 0:
+                _add(
+                    f"requires({var} > 0)",
+                    f"# @requires({var} > 0)",
+                    "bounds",
+                    "medium",
+                    f"Counterexample assigns `{var}=0`; add a positivity precondition.",
+                )
+
+    # Fallback for FAILED obligations with no candidate yet
+    if not candidates and status == "FAILED":
+        if source_snippet:
+            m_pe = _PROVE_EXPR_RE.search(source_snippet.strip())
+            if m_pe:
+                expr = m_pe.group(1).strip()
+                if expr and "axiom" not in expr.lower():
+                    _add(
+                        f"requires({expr})",
+                        f"# @requires({expr})",
+                        "bounds",
+                        "low",
+                        f"Obligation `{expr}` failed; establish it via caller preconditions "
+                        "or a guard.",
+                    )
+        if not candidates and scalar_ce:
+            var, val = scalar_ce[0]
+            _add(
+                f"requires({var} > {val})",
+                f"# @requires({var} > {val})",
+                "bounds",
+                "low",
+                f"Obligation failed for counterexample `{var}={val}`.",
+            )
+
+    return tuple(candidates)
