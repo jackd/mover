@@ -111,11 +111,13 @@ def max_flash_attention_causal_gpu(
         # @prove(kv_tile_base >= 0 and kv_tile_base + tile_n <= seq_len)
 
         # Cooperatively load K/V tile into `addrspace(3)` with XOR bank-conflict-free swizzle.
-        var bank_swz = tid & 3
+        var bank_swz = tid & 7
         for c in range(vecs_per_row):
             var col_off = c * simd_width
             var swz_col = (c ^ bank_swz) * simd_width
             var smem_idx = tid * head_dim + swz_col
+            # @prove_bank_conflict_free[16](k_smem.unsafe_offset(smem_idx))
+            # @prove_bank_conflict_free[16](v_smem.unsafe_offset(smem_idx))
             var k_vec = k_ten.load[width=simd_width, alignment=1](
                 (kv_load_row, col_off)
             )
@@ -130,8 +132,8 @@ def max_flash_attention_causal_gpu(
         # Verify shared-memory tile bounds, XOR-swizzled 16-byte alignment, and causal mask.
         for j in range(tile_n):
             var kv_pos = kv_tile_base + j
-            var j_swz = j & 3
-            var swz_row_off = j * head_dim + (j_swz ^ 3) * simd_width
+            var j_swz = j & 7
+            var swz_row_off = j * head_dim + (j_swz ^ 7) * simd_width
             # @prove(swz_row_off >= 0 and swz_row_off + simd_width <= tile_n * head_dim and (swz_row_off * 4) % 16 == 0)
             # @prove(kv_pos >= 0 and kv_pos < seq_len and kv_pos <= (q_tile + 1) * tile_n - 1)
             if kv_pos <= q_pos:
