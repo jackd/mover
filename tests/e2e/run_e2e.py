@@ -23,18 +23,46 @@ REPO_ROOT: Path = Path(__file__).resolve().parents[2]
 REPO_TMP: Path = REPO_ROOT / "tmp"
 
 TIER_CONFIG: dict[str, tuple[list[str], int]] = {
-    "1": (["tests/e2e/test_tier1_features.py"], 95),
-    "2": (["tests/e2e/test_tier2_boundaries.py"], 92),
-    "3": (["tests/e2e/test_tier3_combinations.py"], 22),
-    "4": (["tests/e2e/test_tier4_workloads.py"], 11),
+    "1": (
+        [
+            "tests/e2e/test_tier1_features.py",
+            "tests/e2e/test_tier1_phase6_7.py",
+        ],
+        118,
+    ),
+    "2": (
+        [
+            "tests/e2e/test_tier2_boundaries.py",
+            "tests/e2e/test_tier2_phase6_7.py",
+        ],
+        110,
+    ),
+    "3": (
+        [
+            "tests/e2e/test_tier3_combinations.py",
+            "tests/e2e/test_tier3_phase6_7.py",
+        ],
+        26,
+    ),
+    "4": (
+        [
+            "tests/e2e/test_tier4_workloads.py",
+            "tests/e2e/test_tier4_phase6_7.py",
+        ],
+        14,
+    ),
     "all": (
         [
             "tests/e2e/test_tier1_features.py",
+            "tests/e2e/test_tier1_phase6_7.py",
             "tests/e2e/test_tier2_boundaries.py",
+            "tests/e2e/test_tier2_phase6_7.py",
             "tests/e2e/test_tier3_combinations.py",
+            "tests/e2e/test_tier3_phase6_7.py",
             "tests/e2e/test_tier4_workloads.py",
+            "tests/e2e/test_tier4_phase6_7.py",
         ],
-        225,
+        270,
     ),
 }
 

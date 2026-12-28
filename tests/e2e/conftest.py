@@ -172,6 +172,7 @@ class CachedMoverFn(Protocol):
         self,
         *args: str | Path,
         use_console_script: bool = False,
+        timeout: float = 180.0,
     ) -> MoverCliResult: ...
 
 
@@ -255,6 +256,7 @@ def cached_mover(run_mover: RunMoverFn) -> CachedMoverFn:
     def _cached(
         *args: str | Path,
         use_console_script: bool = False,
+        timeout: float = 180.0,
     ) -> MoverCliResult:
         norm_args: list[str] = []
         for a in args:
@@ -268,7 +270,9 @@ def cached_mover(run_mover: RunMoverFn) -> CachedMoverFn:
             )
         key = (tuple(norm_args), use_console_script)
         if key not in cache:
-            cache[key] = run_mover(*norm_args, use_console_script=use_console_script)
+            cache[key] = run_mover(
+                *norm_args, use_console_script=use_console_script, timeout=timeout
+            )
         return cache[key]
 
     return _cached
@@ -486,7 +490,12 @@ def assert_exit2_json_error(
 
 
 def extract_llvm_fn(ir_text: str, fn_sub: str) -> tuple[str, str]:
-    """Return `(define_header, full_function_ir)` for the LLVM function matching `fn_sub`."""
+    """Return `(define_header, full_function_ir)` for the LLVM function matching `fn_sub`.
+
+    Matches direct symbol substring on `define ...` first, and falls back to resolving
+    attached `!dbg !<id>` -> `!DISubprogram(... name: "<mojo_name>" ...)` metadata
+    for truncated Mojo 1.3.0 NVPTX kernel symbol names.
+    """
     lines = ir_text.splitlines()
     for idx, line in enumerate(lines):
         if line.startswith("define ") and "@" in line and fn_sub in line:
@@ -496,6 +505,46 @@ def extract_llvm_fn(ir_text: str, fn_sub: str) -> tuple[str, str]:
                 if lines[j] == "}":
                     return line, "\n".join(block_lines)
             return line, "\n".join(block_lines)
+
+    # Fallback: resolve !dbg !<id> -> !DISubprogram(name: "...") per module chunk
+    # (concatenated `.nvptx.ll` sidecars each restart metadata numbering at !0).
+    chunks: list[list[str]] = []
+    cur_chunk: list[str] = []
+    for line in lines:
+        if (
+            cur_chunk
+            and (line.startswith("; ModuleID = ") or line.startswith("source_filename = "))
+            and not (len(cur_chunk) == 1 and cur_chunk[0].startswith("; ModuleID = "))
+        ):
+            chunks.append(cur_chunk)
+            cur_chunk = []
+        cur_chunk.append(line)
+    if cur_chunk:
+        chunks.append(cur_chunk)
+
+    sp_pat = re.compile(r"^!(\d+)\s*=\s*(?:distinct\s+)?!DISubprogram\([^)]*name:\s*\"([^\"]+)\"")
+    dbg_pat = re.compile(r"!dbg\s*!(\d+)\b")
+    for chunk in chunks:
+        subprogram_names: dict[str, str] = {}
+        for line in chunk:
+            m_sp = sp_pat.match(line)
+            if m_sp is not None:
+                subprogram_names[m_sp.group(1)] = m_sp.group(2)
+        if not subprogram_names:
+            continue
+        for idx, line in enumerate(chunk):
+            if line.startswith("define ") and "@" in line:
+                m_dbg = dbg_pat.search(line)
+                if m_dbg is not None:
+                    sp_name = subprogram_names.get(m_dbg.group(1), "")
+                    if fn_sub in sp_name:
+                        block_lines = [line]
+                        for j in range(idx + 1, len(chunk)):
+                            block_lines.append(chunk[j])
+                            if chunk[j] == "}":
+                                return line, "\n".join(block_lines)
+                        return line, "\n".join(block_lines)
+
     defs = [ln for ln in lines if ln.startswith("define ")]
     raise AssertionError(
         f"LLVM function containing {fn_sub!r} not found. Available defines: {defs[:15]!r}"
@@ -693,3 +742,149 @@ def assert_candidate_preconditions_schema(
             f"Candidate precondition must NEVER suggest axiom: {cand}"
         )
     return cands
+
+
+PHASE6_7_FIXTURES_DIR: Path = FIXTURES_DIR / "phase6_7"
+
+EXPECTED_SYNTH_SWIZZLE_KEYS: frozenset[str] = frozenset(
+    {
+        "status",
+        "kind",
+        "params",
+        "pad_elems",
+        "smem_overhead_pct",
+        "mojo_expr",
+        "z3_verified",
+        "elapsed_ms",
+    }
+)
+
+
+def assert_synth_swizzle_json_schema(
+    data: dict[str, Any],
+    *,
+    require_verified: bool = True,
+) -> None:
+    """Validate `mover synth-swizzle --json` output against Interface Contract 3."""
+    missing = EXPECTED_SYNTH_SWIZZLE_KEYS - set(data.keys())
+    assert not missing, f"mover synth-swizzle --json missing keys {sorted(missing)}: {data}"
+    assert isinstance(data["status"], str) and data["status"], data
+    assert isinstance(data["kind"], str), data
+    assert isinstance(data["params"], dict), data
+    assert isinstance(data["pad_elems"], int) and data["pad_elems"] >= 0, data
+    assert isinstance(data["smem_overhead_pct"], int | float) and data["smem_overhead_pct"] >= 0, (
+        data
+    )
+    assert isinstance(data["mojo_expr"], str), data
+    assert isinstance(data["z3_verified"], bool), data
+    assert isinstance(data["elapsed_ms"], int | float) and data["elapsed_ms"] >= 0, data
+    if require_verified:
+        assert data["z3_verified"] is True, f"Expected z3_verified=True: {data}"
+        assert data["mojo_expr"].strip(), f"Expected non-empty mojo_expr: {data}"
+
+
+def assert_race_free_witness(ob: dict[str, Any]) -> dict[str, Any]:
+    """Validate a FAILED `prove_race_free` obligation and its 2-thread CTA witness."""
+    assert ob.get("status") == "FAILED", f"Expected FAILED race obligation, got: {ob}"
+    combined = " ".join(
+        str(ob.get(field, "")) for field in ("kind", "detail", "error_code", "message")
+    ).upper()
+    assert "RACE" in combined or "SHARED_MEM_RACE" in combined, (
+        f"Expected SHARED_MEM_RACE marker in obligation: {ob}"
+    )
+    cx = ob.get("counterexample")
+    assert isinstance(cx, dict), f"Expected counterexample dict on race failure: {ob}"
+    for key in ("tid1", "tid2", "offset"):
+        assert key in cx, f"Race witness missing {key!r}: {cx}"
+        assert isinstance(cx[key], int), f"Race witness {key!r} must be int: {cx}"
+    assert cx["tid1"] != cx["tid2"], f"Race witness must identify distinct threads: {cx}"
+    return cx
+
+
+def assert_mma_fragment_witness(ob: dict[str, Any]) -> dict[str, Any]:
+    """Validate a FAILED `prove_mma_fragment_layout` obligation and its coordinate witness."""
+    assert ob.get("status") == "FAILED", f"Expected FAILED MMA obligation, got: {ob}"
+    cx = ob.get("counterexample")
+    assert isinstance(cx, dict), f"Expected counterexample dict on MMA failure: {ob}"
+    required = ("lane_id", "reg_idx", "got_row", "got_col", "expected_row", "expected_col")
+    for key in required:
+        assert key in cx, f"MMA witness missing {key!r}: {cx}"
+        assert isinstance(cx[key], int), f"MMA witness {key!r} must be int: {cx}"
+    assert (cx["got_row"], cx["got_col"]) != (cx["expected_row"], cx["expected_col"]), (
+        f"MMA witness got/expected coordinates must differ: {cx}"
+    )
+    return cx
+
+
+def assert_tune_json_schema(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Validate `mover tune --json` output against Interface Contract 7."""
+    assert data.get("ok") is True, f"Expected ok=True from mover tune --json: {data}"
+    variants = data.get("variants")
+    assert isinstance(variants, list) and len(variants) >= 1, (
+        f"Expected non-empty variants list in mover tune --json: {data}"
+    )
+    assert "recommended" in data or "pareto_frontier" in data, (
+        f"Expected 'recommended' or 'pareto_frontier' in mover tune --json: {data}"
+    )
+    for var in variants:
+        assert isinstance(var, dict), f"Variant entry must be dict: {var!r}"
+        assert isinstance(var.get("name"), str) and var["name"], f"Variant missing name: {var}"
+    return variants
+
+
+def run_python_script(
+    script_path: Path,
+    *args: str | Path,
+    cwd: Path | None = None,
+    env_overrides: dict[str, str] | None = None,
+    timeout: float = 180.0,
+) -> MoverCliResult:
+    """Execute a standalone repo Python script inside the repo-isolated environment."""
+    str_args = tuple(str(a) for a in args)
+    cmd = [sys.executable, str(script_path), *str_args]
+    run_cwd = cwd if cwd is not None else REPO_ROOT
+    t0 = time.monotonic()
+    proc = subprocess.run(
+        cmd,
+        cwd=str(run_cwd),
+        env=build_isolated_env(env_overrides),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    elapsed = time.monotonic() - t0
+    return MoverCliResult(
+        args=(str(script_path), *str_args),
+        returncode=proc.returncode,
+        stdout=proc.stdout,
+        stderr=proc.stderr,
+        elapsed_s=elapsed,
+    )
+
+
+_PYTHON_SCRIPT_CACHE: dict[tuple[str, tuple[str, ...]], MoverCliResult] = {}
+
+
+def cached_python_script(
+    script_path: Path,
+    *args: str | Path,
+    cwd: Path | None = None,
+    env_overrides: dict[str, str] | None = None,
+    timeout: float = 600.0,
+) -> MoverCliResult:
+    """Session-cached wrapper around `run_python_script` for read-only repo scripts."""
+    str_args = tuple(str(a) for a in args)
+    key = (str(script_path.resolve()), str_args)
+    cached = _PYTHON_SCRIPT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    res = run_python_script(
+        script_path,
+        *args,
+        cwd=cwd,
+        env_overrides=env_overrides,
+        timeout=timeout,
+    )
+    _PYTHON_SCRIPT_CACHE[key] = res
+    return res

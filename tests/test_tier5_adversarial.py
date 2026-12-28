@@ -30,9 +30,11 @@ from mover.cli import main as cli_main
 from mover.desugar import desugar_mojo_source
 from mover.ir_lower import lower_llvm_ir, verify_llvm_ir_syntax
 from mover.llvm_parser import parse_llvm_ir
+from mover.multiversion import multiversion_file
 from mover.pipeline import lower_verified, verify_file
 from mover.prover import verify_module
 from mover.smt_hybrid import try_prove_bv_via_guarded_int_detailed
+from mover.tune import TuneVariantMetrics, rank_tune_variants, tune_file
 
 HAS_LLVM20 = shutil.which("opt-22") is not None and shutil.which("llc-22") is not None
 
@@ -2184,3 +2186,587 @@ def test_t5_f28_gap_b3_audit_excluded_only_invalid_top_and_policy_matrix(
     assert p_ok["ok"] is True
     assert p_ok["files_passed"] == 1
     assert sorted(str(p.relative_to(proj_dir)) for p in proj_dir.rglob("*")) == before_proj
+
+
+# ===========================================================================
+# Phase 6 & 7 White-Box Adversarial Hardening (F29-F37)
+# ===========================================================================
+
+
+def test_t5_race_free_mid_loop_barrier_double_buf_missing_trailing_barrier() -> None:
+    """Bug 1 (Phase 7.3): Double-buffered loop with mid-loop barrier and NO trailing barrier
+    has a cross-iteration WAR/RAW race across the backedge and MUST fail `prove_race_free()`.
+    """
+    ir = """\
+source_filename = "t5_double_buf_race.mojo"
+target triple = "nvptx64-nvidia-cuda"
+
+@smem = internal addrspace(3) global [64 x float] undef, align 16
+
+declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+declare i32 @llvm.nvvm.read.ptx.sreg.ntid.x()
+declare void @llvm.nvvm.barrier0()
+declare void @__mover_requires(i1)
+declare void @__mover_prove_race_free()
+
+define ptx_kernel void @double_buf_missing_trailing_barrier() {
+entry:
+  %tid32 = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  %ntid32 = call i32 @llvm.nvvm.read.ptx.sreg.ntid.x()
+  %c_ntid = icmp eq i32 %ntid32, 32
+  call void @__mover_requires(i1 %c_ntid)
+  %c_tid_lo = icmp sge i32 %tid32, 0
+  call void @__mover_requires(i1 %c_tid_lo)
+  %c_tid_hi = icmp slt i32 %tid32, 32
+  call void @__mover_requires(i1 %c_tid_hi)
+  %tid = sext i32 %tid32 to i64
+  %peer = xor i64 %tid, 1
+  br label %loop.hdr
+
+loop.hdr:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %loop.body ]
+  %cond = icmp slt i64 %i, 4
+  br i1 %cond, label %loop.body, label %exit
+
+loop.body:
+  %buf_w = and i64 %i, 1
+  %base_w = shl i64 %buf_w, 5
+  %idx_w = add i64 %base_w, %tid
+  %p_w = getelementptr float, ptr addrspace(3) @smem, i64 %idx_w
+  store float 1.0, ptr addrspace(3) %p_w, align 4
+  call void @llvm.nvvm.barrier0()
+  %i.plus1 = add i64 %i, 1
+  %buf_r = and i64 %i.plus1, 1
+  %base_r = shl i64 %buf_r, 5
+  %idx_r = add i64 %base_r, %peer
+  %p_r = getelementptr float, ptr addrspace(3) @smem, i64 %idx_r
+  %val = load float, ptr addrspace(3) %p_r, align 4
+  %i.next = add i64 %i, 1
+  br label %loop.hdr
+
+exit:
+  call void @__mover_prove_race_free()
+  ret void
+}
+"""
+    mod = parse_llvm_ir(ir)
+    report = verify_module(mod)
+    assert not report.ok, f"Expected cross-iteration double-buf race to FAIL, got: {report}"
+    rf_obs = [
+        ob
+        for ob in report.obligations
+        if "SHARED_MEM_RACE" in ob.detail or "prove_race_free" in ob.detail
+    ]
+    assert rf_obs, report.obligations
+    assert rf_obs[0].status == "FAILED", rf_obs[0]
+    assert "SHARED_MEM_RACE" in rf_obs[0].detail, rf_obs[0]
+    assert rf_obs[0].counterexample is not None, rf_obs[0]
+
+
+def test_t5_race_free_smem_memset_and_memcpy_fail_closed() -> None:
+    """Bug 2 (Phase 7.3): Shared-memory writes via `llvm.memset.p3` or `llvm.memcpy.p3`
+    followed by an unbarriered concurrent read MUST fail closed (never `PROVEN`).
+    """
+    memset_ir = """\
+source_filename = "t5_smem_memset.mojo"
+target triple = "nvptx64-nvidia-cuda"
+
+@smem = internal addrspace(3) global [32 x float] undef, align 16
+
+declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+declare i32 @llvm.nvvm.read.ptx.sreg.ntid.x()
+declare void @llvm.memset.p3.i64(ptr addrspace(3), i8, i64, i1)
+declare void @__mover_requires(i1)
+declare void @__mover_prove_race_free()
+
+define ptx_kernel void @smem_memset_race() {
+entry:
+  %tid32 = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  %ntid32 = call i32 @llvm.nvvm.read.ptx.sreg.ntid.x()
+  %c_ntid = icmp eq i32 %ntid32, 32
+  call void @__mover_requires(i1 %c_ntid)
+  %c_lo = icmp sge i32 %tid32, 0
+  call void @__mover_requires(i1 %c_lo)
+  %c_hi = icmp slt i32 %tid32, 32
+  call void @__mover_requires(i1 %c_hi)
+  %tid = sext i32 %tid32 to i64
+  %peer = xor i64 %tid, 1
+  %p_w = getelementptr float, ptr addrspace(3) @smem, i64 %tid
+  call void @llvm.memset.p3.i64(ptr addrspace(3) %p_w, i8 0, i64 4, i1 false)
+  %p_r = getelementptr float, ptr addrspace(3) @smem, i64 %peer
+  %v = load float, ptr addrspace(3) %p_r, align 4
+  call void @__mover_prove_race_free()
+  ret void
+}
+"""
+    memcpy_ir = """\
+source_filename = "t5_smem_memcpy.mojo"
+target triple = "nvptx64-nvidia-cuda"
+
+@smem = internal addrspace(3) global [32 x float] undef, align 16
+
+declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+declare i32 @llvm.nvvm.read.ptx.sreg.ntid.x()
+declare void @llvm.memcpy.p3.p1.i64(ptr addrspace(3), ptr addrspace(1), i64, i1)
+declare void @__mover_requires(i1)
+declare void @__mover_prove_race_free()
+
+define ptx_kernel void @smem_memcpy_race(ptr addrspace(1) %src) {
+entry:
+  %tid32 = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  %ntid32 = call i32 @llvm.nvvm.read.ptx.sreg.ntid.x()
+  %c_ntid = icmp eq i32 %ntid32, 32
+  call void @__mover_requires(i1 %c_ntid)
+  %c_lo = icmp sge i32 %tid32, 0
+  call void @__mover_requires(i1 %c_lo)
+  %c_hi = icmp slt i32 %tid32, 32
+  call void @__mover_requires(i1 %c_hi)
+  %tid = sext i32 %tid32 to i64
+  %peer = xor i64 %tid, 1
+  %p_w = getelementptr float, ptr addrspace(3) @smem, i64 %tid
+  call void @llvm.memcpy.p3.p1.i64(ptr addrspace(3) %p_w, ptr addrspace(1) %src, i64 4, i1 false)
+  %p_r = getelementptr float, ptr addrspace(3) @smem, i64 %peer
+  %v = load float, ptr addrspace(3) %p_r, align 4
+  call void @__mover_prove_race_free()
+  ret void
+}
+"""
+    for label, ir_text in (("memset", memset_ir), ("memcpy", memcpy_ir)):
+        report = verify_module(parse_llvm_ir(ir_text))
+        assert not report.ok, f"Expected {label} smem write to fail closed, got: {report}"
+        rf_obs = [ob for ob in report.obligations if "prove_race_free" in ob.detail]
+        assert rf_obs, (label, report.obligations)
+        assert rf_obs[0].status in ("FAILED", "UNKNOWN"), (label, rf_obs[0])
+        assert rf_obs[0].status != "PROVEN", (label, rf_obs[0])
+
+
+def test_t5_race_free_unparsed_switch_terminator_fails_closed() -> None:
+    """Bug 3 (Phase 7.3): Unparsed reachable `switch` terminator hiding an unbarriered
+    shared-memory store MUST cause `prove_race_free()` to return `UNKNOWN` (never `PROVEN`).
+    """
+    ir = """\
+source_filename = "t5_switch_race.mojo"
+target triple = "nvptx64-nvidia-cuda"
+
+@smem = internal addrspace(3) global [32 x float] undef, align 16
+
+declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+declare i32 @llvm.nvvm.read.ptx.sreg.ntid.x()
+declare void @__mover_requires(i1)
+declare void @__mover_prove_race_free()
+
+define ptx_kernel void @switch_hidden_race(i32 %mode) {
+entry:
+  %tid32 = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  %ntid32 = call i32 @llvm.nvvm.read.ptx.sreg.ntid.x()
+  %c_ntid = icmp eq i32 %ntid32, 32
+  call void @__mover_requires(i1 %c_ntid)
+  switch i32 %mode, label %exit [
+    i32 1, label %racy
+  ]
+
+racy:
+  store float 1.0, ptr addrspace(3) @smem, align 4
+  br label %exit
+
+exit:
+  call void @__mover_prove_race_free()
+  ret void
+}
+"""
+    report = verify_module(parse_llvm_ir(ir))
+    assert not report.ok, f"Expected unparsed switch terminator to fail closed, got: {report}"
+    rf_obs = [ob for ob in report.obligations if "prove_race_free" in ob.detail]
+    assert rf_obs, report.obligations
+    assert rf_obs[0].status == "UNKNOWN", rf_obs[0]
+    assert rf_obs[0].unknown_reason == "incomplete_cfg_or_paths", rf_obs[0]
+
+
+def test_t5_fp_packed_load_type_pun_after_invalidating_float_store() -> None:
+    """Bug 4 (Phase 6B): A packed `load i128` before an invalidating `store float` MUST
+    be pinned to `float` and rejected when bitcast to `<8 x bfloat>`.
+    """
+    ir = """\
+source_filename = "t5_packed_load_pun.mojo"
+
+declare void @__mover_requires_isfinite_ptr(ptr)
+declare void @__mover_prove_isfinite(bfloat)
+
+define void @packed_type_pun_after_invalidating_store(ptr %p, float %maybe_nan) {
+entry:
+  call void @__mover_requires_isfinite_ptr(ptr %p)
+  %bits = load i128, ptr %p, align 16
+  store float %maybe_nan, ptr %p, align 4
+  %bfvec = bitcast i128 %bits to <8 x bfloat>
+  %bf0 = extractelement <8 x bfloat> %bfvec, i32 0
+  call void @__mover_prove_isfinite(bfloat %bf0)
+  ret void
+}
+"""
+    report = verify_module(parse_llvm_ir(ir))
+    assert not report.ok, f"Expected cross-width packed load type-pun to FAIL, got: {report}"
+    fp_obs = [ob for ob in report.obligations if ob.kind == "prove"]
+    assert fp_obs, report.obligations
+    assert fp_obs[0].status == "FAILED", fp_obs[0]
+
+
+def test_t5_mma_negative_lane_and_tma_overflow_rejected() -> None:
+    """Phase 7.5 sharpest Z3 boundaries:
+    (a) `prove_mma_fragment_layout` rejects missing `lane_id >= 0` precondition.
+    (b) `prove_tma_swizzle_box` rejects unbounded `box_cols` whose byte-width can overflow `i64`.
+    """
+    mma_ir = """\
+source_filename = "t5_mma_neg_lane.mojo"
+
+declare void @__mover_requires(i1)
+declare void @__mover_prove_mma_fragment_layout__m16n8k16_bf16__A(i64, i64, i64, i64)
+
+define void @mma_missing_nonneg_lane(i64 %lane_id, i64 %reg_idx) {
+entry:
+  %c_lane_hi = icmp slt i64 %lane_id, 32
+  call void @__mover_requires(i1 %c_lane_hi)
+  %c_reg_lo = icmp sge i64 %reg_idx, 0
+  call void @__mover_requires(i1 %c_reg_lo)
+  %c_reg_hi = icmp slt i64 %reg_idx, 4
+  call void @__mover_requires(i1 %c_reg_hi)
+  %grp = ashr i64 %lane_id, 2
+  %r_bit = and i64 %reg_idx, 1
+  %r_off = shl i64 %r_bit, 3
+  %row = add i64 %grp, %r_off
+  %lane_mod = and i64 %lane_id, 3
+  %c_lo = shl i64 %lane_mod, 1
+  %r_hi = lshr i64 %reg_idx, 1
+  %c_hi = shl i64 %r_hi, 3
+  %col = or i64 %c_lo, %c_hi
+  call void @__mover_prove_mma_fragment_layout__m16n8k16_bf16__A(\
+i64 %lane_id, i64 %reg_idx, i64 %row, i64 %col)
+  ret void
+}
+"""
+    tma_ir = """\
+source_filename = "t5_tma_overflow.mojo"
+
+declare void @__mover_requires(i1)
+declare void @__mover_requires_aligned(ptr, i64)
+declare void @__mover_prove_tma_swizzle_box(ptr, i64, i64, i64, i64)
+
+define void @tma_unbounded_box_cols_overflow(ptr %p, i64 %box_cols) {
+entry:
+  call void @__mover_requires_aligned(ptr %p, i64 128)
+  %c_pos = icmp sgt i64 %box_cols, 0
+  call void @__mover_requires(i1 %c_pos)
+  %rem = srem i64 %box_cols, 64
+  %c_mod = icmp eq i64 %rem, 0
+  call void @__mover_requires(i1 %c_mod)
+  call void @__mover_prove_tma_swizzle_box(ptr %p, i64 128, i64 16, i64 %box_cols, i64 2)
+  ret void
+}
+"""
+    mma_rep = verify_module(parse_llvm_ir(mma_ir))
+    assert not mma_rep.ok, f"Expected negative lane_id to FAIL MMA proof, got: {mma_rep}"
+    assert any(ob.status == "FAILED" for ob in mma_rep.obligations), mma_rep.obligations
+
+    tma_rep = verify_module(parse_llvm_ir(tma_ir))
+    assert not tma_rep.ok, f"Expected i64 overflow box_cols to FAIL TMA proof, got: {tma_rep}"
+    assert any(ob.status == "FAILED" for ob in tma_rep.obligations), tma_rep.obligations
+
+
+def test_tier5_multiversion_rejects_bf16_8b_row_stride_alignment16_upgrade(
+    tmp_path: Path,
+) -> None:
+    """Phase 7.2: Z3 alignment probe must account for `bfloat16` (2B) element width and
+    reject `alignment=1 -> alignment=16` when `cols % 4 == 0` gives only 8B row stride.
+    """
+    src = tmp_path / "bf16_8b_stride.mojo"
+    src.write_text(
+        """\
+from std.memory import Pointer
+from max.gpu import block_idx, thread_idx
+from max.gpu.host import DeviceContext
+
+
+def bf16_vec8_8b_stride(
+    out_ptr: Pointer[Scalar[DType.bfloat16], MutAnyOrigin],
+    in_ptr: Pointer[Scalar[DType.bfloat16], MutAnyOrigin],
+    cols_arg: Int64,
+):
+    var row = Int(block_idx.x)
+    var tid = Int(thread_idx.x)
+    var cols = Int(cols_arg)
+    var q = cols // 4
+    if tid * 8 + 8 <= cols and q >= 0:
+        var off = row * cols + tid * 8
+        var v = in_ptr.unsafe_load[width=8, alignment=1](off)
+        out_ptr.unsafe_store[width=8, alignment=1](off, v)
+
+
+def main() raises:
+    with DeviceContext() as ctx:
+        var d_out = ctx.enqueue_create_buffer[DType.bfloat16](64)
+        var d_in = ctx.enqueue_create_buffer[DType.bfloat16](64)
+        ctx.enqueue_function[bf16_vec8_8b_stride](
+            d_out.unsafe_ptr(),
+            d_in.unsafe_ptr(),
+            Int64(12),
+            grid_dim=2,
+            block_dim=4,
+        )
+        ctx.synchronize()
+""",
+        encoding="utf-8",
+    )
+    report = multiversion_file(src, target_accelerator="sm_80", dry_run=True)
+    assert report.ok is True, report
+    assert report.functions, report
+    assert report.functions[0].alignment_upgrades == 0, report.functions[0]
+    assert report.source is not None
+    assert "alignment=16" not in report.source, report.source
+    assert "alignment=1" in report.source
+
+
+def test_tier5_multiversion_rejects_mixed_aligned_and_misaligned_vec4_sites(
+    tmp_path: Path,
+) -> None:
+    """Phase 7.2: All-or-nothing Z3 probe must reject `alignment=16` upgrades when one
+    access is 16B-aligned (`row*cols + tid*4`) and another is 4B-misaligned (`+1`).
+    """
+    src = tmp_path / "mixed_align_vec4.mojo"
+    src.write_text(
+        """\
+from std.memory import Pointer
+from max.gpu import block_idx, thread_idx
+from max.gpu.host import DeviceContext
+
+
+def mixed_align_vec4(
+    out_ptr: Pointer[Float32, MutAnyOrigin],
+    in_ptr: Pointer[Float32, MutAnyOrigin],
+    cols_arg: Int64,
+):
+    var row = Int(block_idx.x)
+    var tid = Int(thread_idx.x)
+    var cols = Int(cols_arg)
+    var n_vecs = cols // 4
+    if tid < n_vecs and tid * 4 + 5 <= cols:
+        var off1 = row * cols + tid * 4
+        var off2 = row * cols + tid * 4 + 1
+        var v = in_ptr.unsafe_load[width=4, alignment=1](off1)
+        out_ptr.unsafe_store[width=4, alignment=1](off2, v)
+
+
+def main() raises:
+    with DeviceContext() as ctx:
+        var d_out = ctx.enqueue_create_buffer[DType.float32](64)
+        var d_in = ctx.enqueue_create_buffer[DType.float32](64)
+        ctx.enqueue_function[mixed_align_vec4](
+            d_out.unsafe_ptr(),
+            d_in.unsafe_ptr(),
+            Int64(16),
+            grid_dim=2,
+            block_dim=4,
+        )
+        ctx.synchronize()
+""",
+        encoding="utf-8",
+    )
+    report = multiversion_file(src, target_accelerator="sm_80", dry_run=True)
+    assert report.ok is True, report
+    assert report.functions, report
+    assert report.functions[0].alignment_upgrades == 0, report.functions[0]
+    assert report.source is not None
+    assert "alignment=16" not in report.source, report.source
+
+
+def test_tier5_multiversion_fails_closed_and_writes_no_output_on_existing_axiom(
+    tmp_path: Path,
+) -> None:
+    """Phase 7.2: Strict `--forbid-axioms --deny-warnings` gate must fail closed and write
+    no output file when the input kernel already contains a pure-Mojo `axiom`.
+    """
+    src = tmp_path / "kern_with_axiom.mojo"
+    src.write_text(
+        """\
+from std.memory import Pointer
+from max.gpu import thread_idx
+from max.gpu.host import DeviceContext
+from mover import axiom
+
+
+def kern_with_axiom(
+    out_ptr: Pointer[Float32, MutAnyOrigin],
+    n_arg: Int64,
+):
+    var tid = Int(thread_idx.x)
+    var n = Int(n_arg)
+    axiom["unproven trust"](n > 0)
+    var q = n // 4
+    if tid < q:
+        out_ptr.unsafe_store(tid, Float32(q))
+
+
+def main() raises:
+    with DeviceContext() as ctx:
+        var d_out = ctx.enqueue_create_buffer[DType.float32](32)
+        ctx.enqueue_function[kern_with_axiom](
+            d_out.unsafe_ptr(),
+            Int64(16),
+            grid_dim=1,
+            block_dim=4,
+        )
+        ctx.synchronize()
+""",
+        encoding="utf-8",
+    )
+    out_path = tmp_path / "should_not_exist.mojo"
+    report = multiversion_file(
+        src,
+        output=out_path,
+        target_accelerator="sm_80",
+        dry_run=False,
+    )
+    assert report.ok is False, report
+    assert report.output is None, report
+    assert not out_path.exists(), f"Fail-closed multiversion must not write {out_path}"
+    assert report.failure_reason is not None and "--forbid-axioms" in report.failure_reason, report
+
+
+def test_tier5_tune_fails_closed_on_forbid_axioms_and_unparsed_comment_warnings(
+    tmp_path: Path,
+) -> None:
+    """Phase 7.4: `tune_file` must fail closed before compiling any variant (`variants == []`,
+    `verify_passes == 1`) under both `forbid_axioms=True` and `deny_warnings=True`.
+    """
+    src = tmp_path / "k_policy.mojo"
+    src.write_text(
+        """\
+from std.memory import Pointer
+from max.gpu import block_dim, block_idx, grid_dim, thread_idx
+from max.gpu.host import DeviceContext
+
+
+def k_policy(
+    out_ptr: Pointer[Float32, MutAnyOrigin],
+    n_arg: Int64,
+):
+    var tid = Int(thread_idx.x)
+    var bid = Int(block_idx.x)
+    var bdim = Int(block_dim.x)
+    var gdim = Int(grid_dim.x)
+    # @gpu_launch_bounds(tid, bid, bdim, gdim)
+    var n = Int(n_arg)
+    if tid < n:
+        out_ptr.unsafe_store(tid, Float32(tid))
+
+
+def main() raises:
+    with DeviceContext() as ctx:
+        var d_out = ctx.enqueue_create_buffer[DType.float32](32)
+        ctx.enqueue_function[k_policy](
+            d_out.unsafe_ptr(),
+            Int64(32),
+            grid_dim=1,
+            block_dim=32,
+        )
+        ctx.synchronize()
+""",
+        encoding="utf-8",
+    )
+    rep_axioms = tune_file(
+        src,
+        target_accelerator="sm_80",
+        desugar_comments=True,
+        forbid_axioms=True,
+    )
+    assert rep_axioms.ok is False, rep_axioms
+    assert rep_axioms.recommended is None
+    assert rep_axioms.variants == []
+    assert rep_axioms.pareto_frontier == []
+    assert rep_axioms.verify_passes == 1
+
+    rep_warns = tune_file(
+        src,
+        target_accelerator="sm_80",
+        desugar_comments=False,
+        deny_warnings=True,
+    )
+    assert rep_warns.ok is False, rep_warns
+    assert rep_warns.recommended is None
+    assert rep_warns.variants == []
+    assert rep_warns.pareto_frontier == []
+    assert rep_warns.verify_passes == 1
+    assert rep_warns.verification is not None
+    assert any(w.kind == "UNPARSED_COMMENT_CONTRACTS" for w in rep_warns.verification.warnings), (
+        rep_warns.verification.warnings
+    )
+
+
+def test_tier5_tune_advisory_mode_and_missing_arch_cli_exit_2(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Phase 7.4: Missing `--target-accelerator` exits with code 2 and JSON ValueError,
+    and `rank_tune_variants` enforces deterministic tie-breaking + local-memory penalty.
+    """
+    src = tmp_path / "dummy_gpu.mojo"
+    src.write_text("def main():\n    pass\n", encoding="utf-8")
+    rc = cli_main(["tune", str(src), "--json"])
+    assert rc == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["error"]["type"] == "ValueError"
+
+    # Offline PTX fallback ranking (`regs=None, occupancy_pct=None`):
+    # v_a and v_b have identical objective tuples -> preserve deterministic input order.
+    # v_local has fewer ptx_insns but local_mem_insns > 0 -> ranked strictly worse.
+    # v_tradeoff has fewer ptx_insns and 0 local_mem_insns but higher div_insns -> non-dominated.
+    v_a = TuneVariantMetrics(
+        name="lower_auto",
+        strategy="lower",
+        loop_unroll="auto",
+        ptx_insns=100,
+        b8_mem_insns=0,
+        div_insns=0,
+        local_mem_insns=0,
+        regs=None,
+        occupancy_pct=None,
+    )
+    v_b = TuneVariantMetrics(
+        name="lower_unroll_2",
+        strategy="lower",
+        loop_unroll="2",
+        ptx_insns=100,
+        b8_mem_insns=0,
+        div_insns=0,
+        local_mem_insns=0,
+        regs=None,
+        occupancy_pct=None,
+    )
+    v_local = TuneVariantMetrics(
+        name="lower_unroll_4",
+        strategy="lower",
+        loop_unroll="4",
+        ptx_insns=50,
+        b8_mem_insns=0,
+        div_insns=0,
+        local_mem_insns=2,
+        regs=None,
+        occupancy_pct=None,
+    )
+    v_tradeoff = TuneVariantMetrics(
+        name="native_assume",
+        strategy="native_assume",
+        loop_unroll=None,
+        ptx_insns=80,
+        b8_mem_insns=0,
+        div_insns=1,
+        local_mem_insns=0,
+        regs=None,
+        occupancy_pct=None,
+    )
+    ranked, frontier, recommended = rank_tune_variants([v_a, v_b, v_local, v_tradeoff])
+    assert recommended == "lower_auto"
+    assert ranked[0].name == "lower_auto"
+    assert ranked[1].name == "lower_unroll_2"
+    assert ranked[-1].name == "lower_unroll_4"
+    assert "lower_auto" in frontier
+    assert "native_assume" in frontier

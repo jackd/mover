@@ -177,58 +177,45 @@
 
 ---
 
-## Phase 6: Verbatim Production MAX Kernel Audit & Missed-Optimization Hunting *(Planned)*
+## Phase 6: Verbatim Production MAX Kernel Audit & Missed-Optimization Hunting *(Complete)*
 
 **Goal:** Target **verbatim, hand-optimized production serving kernels** from `modular/modular` (via concrete specialization harnesses, zero upstream C++ changes) to systematically hunt for missed optimizations (surviving `sdiv`/`srem`, `alignment=1` fallbacks, missing `noalias`, NaN-guard overhead, bank conflicts) and latent GPU safety bugs—measuring every candidate on real GPU hardware before claiming any win.
 
-### Planned Deliverables
+### Completed Deliverables
 1. **Milestone 6A — Verbatim Production Instantiation Harnesses & PTX Opportunity Scanner (`benchmarks/upstream_max_audit/`):**
-   - Build thin concrete specialization harnesses (`dtype=bfloat16`/`float32`, serving LLM shapes like `head_dim=128`, `hidden=4096`, `page_size=16`, `top_k=2`) for 5–6 high-value verbatim production MAX kernel families:
-     1. **Paged / Ragged KV-Cache & FlashAttention** (ragged offset math, page-table indexing, causal/sliding-window masks)
-     2. **MoE Top-K Routing, Token Permutation & Scatter-Gather** (`nn/moe.mojo`, `nn/gather_scatter.mojo`)
-     3. **Quantized Dequantization & Group-Wise MatMul** (`int4`/`fp8` group indexing & bit-unpacking)
-     4. **Production RMSNorm & Softmax** (`nn/normalization.mojo`, `nn/softmax.mojo`)
-     5. **Production RoPE** (`nn/rope.mojo`)
-   - Run `mover suggest --json`, `mover audit`, and a PTX "missed-opportunity scanner" counting surviving `div.s64`/`rem.s64`, `.b8`/unaligned loads, NaN-guard `setp.nan`/`selp`, redundant bounds branches, divergent barriers, and shared-memory swizzle candidates to publish a ranked **Production Opportunity Matrix** before touching any kernel.
-2. **Milestone 6B — Production IR & Prover Hardening:**
-   - Close any real IR/prover friction surfaced by verbatim `modular/modular` kernels:
-     - `bfloat16` / `half` (`f16`) support in `src/mover/fp_analysis.py` (since production LLM serving kernels are predominantly BF16/FP16).
-     - Multi-level `LayoutTensor` / `TileTensor` descriptor `extractvalue` tracking and 128-bit (`i128`) packed vector load/store alignment.
-     - Interprocedural summary propagation across MAX stdlib helper wrappers.
-3. **Milestone 6C — Verified Minimal-Diff Patches & Apples-to-Apples GPU Evaluation:**
-   - Apply minimal-diff `# @...` / `verified_*` patches to local copies of the top 3–5 concrete opportunities from 6A.
-   - Verify 100% of obligations (`mover verify --deny-warnings`) and run a **single batched Colab GPU benchmark** (T4 / L4) comparing **verbatim production MAX `Off`** directly against **`mover`-verified** kernels.
-   - Publish **Research Note 11** with honest positive, neutral, and negative results, plus any PR-worthy upstream bug or bank-conflict findings.
+   - Built 5 thin concrete specialization harnesses (`01_kv_cache_flash_attention.mojo`, `02_moe_routing_gather.mojo`, `03_quant_dequant_matmul.mojo`, `04_rmsnorm_softmax.mojo`, `05_rope.mojo`) instantiating verbatim production MAX `.mojoc` packages (`107/107` NVPTX `.nvptx.ll` and `-O3` `.ptx` sidecars, `100,175` PTX instructions on `sm_80`).
+   - Built `benchmarks/upstream_max_audit/scan_opportunities.py` (counting `div`/`rem`, unaligned `b8` loads/stores, `v4` vector loads/stores, genuine PTX NaN guards, branches, barriers, and shared-memory ops + `mover suggest`/`mover audit` probes) and published the ranked [`OPPORTUNITY_MATRIX.md`](../benchmarks/upstream_max_audit/OPPORTUNITY_MATRIX.md) (`28` recorded IR/prover friction items).
+2. **Milestone 6B — Production IR & Prover Hardening (`tests/test_phase6b_ir_hardening.py`: `25/25`):**
+   - Added sound BF16/FP16 (`bfloat`/`half`) packed `bitcast`/`i128` tracking and NVPTX `.ftz.` abstract-interpretation rules in `src/mover/fp_analysis.py`, `half`/`bfloat`/`±inf`/`f0x<8-hex>` literal normalization and implicit-align injection in `src/mover/ir_lower.py`, and backward-compatible `address_space` FP `Pointer` overloads in `mojo/mover/contracts.mojo`.
+   - Added `"i128"` layout + multi-index constant/dynamic GEP lowering in `src/mover/llvm_parser.py`, multi-level `extractvalue` pointer-root tracking in `src/mover/fp_analysis.py`, 128B alignment upgrades + `_MAX_EXPANDED_AGG_LEAVES = 128` + fail-closed tiny pure stdlib/MAX wrapper summaries in `src/mover/prover.py`.
+3. **Milestone 6C — Verified Minimal-Diff Patches & Apples-to-Apples GPU Evaluation ([Research Note 11](research/11-phase6-verbatim-max-audit.md)):**
+   - Applied minimal-diff `# @...` / `verified_*` patches to local copies of the top 5 opportunities under `benchmarks/upstream_max_audit/patched/` (`40/40` proven, `0` failed, `0` unknown, `0` warnings under `--deny-warnings`; `01_rope_ragged_patched.mojo` and `02_kv_cache_gather_patched.mojo` pass `--forbid-axioms`).
+   - Executed a single batched Colab NVIDIA Tesla T4 (`sm_75`) benchmark (`benchmarks/upstream_max_audit/run_phase6c_gpu_bench.py`, `phase6c_gpu_results.json`; `0` spills, `0` stack bytes, `0.0` `max_abs_diff_vs_off` across all 15 variants, verified session teardown): `rope_ragged_patched` **`5.45x`** (`805.5 -> 147.7 μs`), `kv_cache_gather_ragged_patched` **`2.59x`** (`120.9 -> 46.6 μs`), `topk_bitonic_patched` **`1.78x`** (`746.7 -> 419.4 μs`), `softmax_split_partial_patched` **`1.49x`** (`957.9 -> 642.9 μs`), `scaled_fp8_quant_patched` **`1.23x`** (`328.5 -> 267.1 μs`).
 
-### Exit Criteria
-- [ ] Ranked Production Opportunity Matrix across ≥ 5 verbatim `modular/modular` GPU kernel families with exact PTX metrics and `mover suggest` output.
-- [ ] `bfloat16`/`float16` float analysis and verbatim `LayoutTensor` IR gaps resolved with unit + adversarial tests.
-- [ ] Apples-to-apples live GPU benchmark comparing verbatim production MAX `Off` vs. `mover`-verified patches documented in Research Note 11 (recording honest speedups and any confirmed latent bugs/bank conflicts).
+### Exit Criteria *(Met)*
+- [x] Ranked Production Opportunity Matrix across 5 verbatim `modular/modular` GPU kernel families (`107` NVPTX kernels, `100,175` PTX instructions) with exact PTX metrics and `mover suggest` output ([`OPPORTUNITY_MATRIX.md`](../benchmarks/upstream_max_audit/OPPORTUNITY_MATRIX.md)).
+- [x] `bfloat16`/`float16` float analysis and verbatim `LayoutTensor`/`i128` IR gaps resolved with unit + adversarial tests (`tests/test_phase6b_ir_hardening.py`: `25/25`, plus Tier 5 adversarial regression coverage).
+- [x] Apples-to-apples live Tesla T4 GPU benchmark comparing verbatim production MAX `Off` vs. `mover`-verified patches (`1.23x`–`5.45x`, `0` spills, `0.0` diff) documented in [Research Note 11](research/11-phase6-verbatim-max-audit.md).
 
 ---
 
-## Phase 7: High-Payoff Moonshots *(Speculative Research Bets — Fast Kill-Switches)*
+## Phase 7: High-Payoff Moonshots *(Complete — Empirical Kill-Switches Evaluated)*
 
-**Goal:** Explore ambitious, high-upside directions where formal proofs unlock capabilities that neither human kernel engineers nor existing compilers have today. Every moonshot is **time-boxed with an explicit empirical kill-switch** so we fail fast on dead ends and double down only on genuine breakthroughs.
+**Goal:** Explore ambitious, high-upside directions where formal proofs unlock capabilities that neither human kernel engineers nor existing compilers have today. Every moonshot was **time-boxed with an explicit empirical kill-switch** so we failed fast on dead ends and doubled down only on genuine breakthroughs ([Research Note 12](research/12-phase7-moonshots-and-killswitches.md), [ADR-0009](decisions/ADR-0009-phase6-7-production-and-moonshots.md)).
 
-### Candidate Moonshots
-1. **Moonshot 7.1 — Counterexample-Guided Swizzle & Shared-Memory Layout Synthesis (`mover synth-swizzle`):**
-   - *Idea:* Instead of only *checking* a hand-written swizzle (`prove_bank_conflict_free`), use Z3 (CEGIS — Counterexample-Guided Inductive Synthesis) to **automatically synthesize** a provably bank-conflict-free, 16B/128B-aligned XOR/affine swizzle formula for any `(tile_rows, tile_cols, dtype, vector_width, access_pattern)`—including tricky `bfloat16`/`fp8` and non-power-of-2 shapes.
-   - *Why it's huge:* Automates one of the hardest, most error-prone manual steps in GPU kernel authoring and gives coding agents a push-button optimal smem layout generator.
-   - *Kill-switch:* Prototype on 6 real `(dtype, shape, width)` GPU tiles; if Z3 synthesis takes > 10 s or fails to beat standard XOR swizzles, narrow to finite verified template search.
-2. **Moonshot 7.2 — Proof-Guided Automatic Kernel Multi-Versioning ("Safe Fast-Path Synthesis"):**
-   - *Idea:* Given an unannotated dynamic-shape kernel with slow defensive checks or `alignment=1` loads, use `mover suggest` + `candidate_preconditions` to **automatically synthesize the minimal runtime dispatch guard** (`if Int(p) % 16 == 0 and cols % 16 == 0:`), clone the hot loop into a Z3-verified fast path (with zero axioms), and keep the original code as the exact fallback.
-   - *Why it's huge:* Upgrades `mover` from a *contract verifier* to an **automatic verified optimizer** for arbitrary dynamic-shape kernels (zero manual annotations, zero UB risk).
-   - *Kill-switch:* Prototype on 3 dynamic-shape MAX kernels; abort if code-size growth or register pressure hurts occupancy on live GPU hardware.
-3. **Moonshot 7.3 — Static GPU Shared-Memory Data-Race Verification (`prove_race_free`):**
-   - *Idea:* Extend `mover`'s 2-thread Z3 warp model (from `prove_bank_conflict_free`) to prove **intra-block shared-memory race-freedom between adjacent `barrier()` calls**: verify that no two distinct threads `tid1 != tid2` in the same CTA can write to the same `ptr addrspace(3)` address (or read while another writes) without an intervening barrier—or return the exact colliding `(tid1, tid2, offset)` witness.
-   - *Why it's huge:* Catches silent, non-deterministic GPU race conditions statically across *all* input shapes (something `nvcc`, `mojo`, and dynamic `compute-sanitizer` cannot prove).
-   - *Kill-switch:* Scope strictly to `ptr addrspace(3)` between adjacent `barrier()` calls on 3 real kernels (FlashAttention, RMSNorm, Softmax); abort if 2D symbolic thread indices cause frequent Z3 timeouts.
-4. **Moonshot 7.4 — Closed-Loop Proof-Guided GPU Auto-Tuner (`mover tune`):**
-   - *Idea:* Combine `mover`'s soundness proofs (guaranteed zero UB) with `ptxas --verbose` register/spill/occupancy feedback to search over *provably equivalent* compilation strategies (`mover build` + `verified_*` vs. `mover lower --loop-unroll {auto,disable,2,4}`), automatically selecting the Pareto-optimal `(latency, registers, occupancy)` variant per target GPU (`sm_75`, `sm_80`, `sm_89`, `sm_90a`).
-   - *Why it's huge:* Eliminates manual guesswork between native `verified_*` lowering (which won on FlashAttention) and `mover lower` (which won on QuantMatMul `int4` and Softmax `--loop-unroll 2`).
-   - *Kill-switch:* Validate across the 9 MAX GPU kernels in 1 batched GPU session; abort if `ptxas` register/occupancy heuristics fail to predict real wall-clock winners.
-5. **Moonshot 7.5 — Verified Tensor-Core (`mma` / `wgmma`) & TMA Fragment Layout Proofs (`sm_80` / `sm_90a`):**
-   - *Idea:* Formally verify that a thread's `LayoutTensor` fragment coordinate mapping (`(lane_id, reg_idx) -> (row, col)`) matches NVIDIA's exact PTX `mma.sync` / `wgmma` hardware fragment layout and TMA 128B swizzle-box invariants, catching silent off-by-one fragment corruption statically.
-   - *Why it's huge:* Massive leverage for humans and AI agents authoring custom Hopper/Blackwell Tensor-Core kernels in Mojo.
-   - *Kill-switch:* Model one concrete `mma.sync.aligned.m16n8k16.f32.bf16.bf16.f32` fragment mapping in Z3 first; abort if Mojo's lowering to LLVM IR strips too much `LayoutTensor` structure before verification.
+### Evaluated Moonshots & Honest Kill-Switch Verdicts
+1. **Moonshot 7.1 — Swizzle & Shared-Memory Layout Synthesis (`mover synth-swizzle`) — PASS (`0.602 s` total across 6 tiles, budget `< 10 s`):**
+   - Implemented finite verified template search over CuTe `Swizzle<B,M,S>` + minimal row padding backed by Z3 `QF_BV` bank-conflict, bijection, in-bounds, and alignment proofs (`src/mover/synth_swizzle.py`, `tests/test_synth_swizzle.py`: `8/8`).
+   - Synthesized and proved all 6 benchmark tiles in **`601.5 ms` (`0.602 s`)** total with **`0.0%`** shared-memory overhead (independent brute-force verification across 33 tile configs confirmed 100% soundness).
+2. **Moonshot 7.2 — Proof-Guided Automatic Kernel Multi-Versioning (`mover multiversion`) — PARTIAL PASS (`2/3` live T4 kernels pass):**
+   - Implemented Mojo source-level fast-path cloning (`src/mover/multiversion.py`, `tests/test_multiversion_synth.py`: `8/8`) with per-site Z3 alignment-upgrade probes and strict `--forbid-axioms --deny-warnings` gating.
+   - Live Tesla T4 (`sm_75`) kill-switch (`4096×4096` aligned / `4096×4095` odd): `max_gpu_rmsnorm` (**`5.73x`** aligned, `-1.00%` odd, `+9.52%` regs, `0` spills) and `max_gpu_softmax` (**`3.69x`** aligned, `+1.57%` odd, `0%` regs, `0` spills) **PASS**; `max_gpu_rope` (**`1.73x`** aligned, `+6.27%` odd > `5%` cap) **FAILS** the fallback threshold (honestly documented; host-side dispatch recommended when odd shapes are hot on very short kernels).
+3. **Moonshot 7.3 — Static GPU Shared-Memory Data-Race Verification (`prove_race_free`) — PASS (`227–886 ms/kernel`, budget `< 5 s/kernel`):**
+   - Implemented CTA-barrier-delimited phase extraction with loop-backedge separation (`src/mover/divergence.py`) and 3D CTA 2-thread `QF_BV` conflict checking (`src/mover/prover.py`, `mojo/mover/gpu.mojo`, `tests/test_race_free.py`: `11/11`).
+   - Proved all 3 real MAX kernels non-vacuously (`max_gpu_flash_attention.mojo` **`227.1 ms`**, `max_gpu_rmsnorm.mojo` **`290.8 ms`**, `max_gpu_softmax.mojo` **`886.1 ms`**) while catching removed mid-loop and trailing barriers with exact `{"tid1", "tid2", "offset"}` witnesses (`[ERROR: SHARED_MEM_RACE]`).
+4. **Moonshot 7.4 — Closed-Loop Proof-Guided GPU Auto-Tuner (`mover tune`) — KILL-SWITCH TRIGGERED (`4/9 < 7/9` within 5% of empirical T4 winner -> `advisory` mode):**
+   - Implemented single-verify (`verify_passes == 1`) multi-variant Pareto search (`src/mover/tune.py`, `tests/test_tune.py`: `6/6`) over `native_assume` + `lower --loop-unroll {auto,disable,2,4}` with `ptxas --verbose` and offline PTX fallback.
+   - Live Tesla T4 (`sm_75`) 9-kernel validation: static heuristics landed within 5% of the empirical winner on **`4/9`** kernels (`4/4` HIT on memory-bound `rmsnorm`/`rope`/`gather`/`moe_routing`; `0/4` MISS on compute/ILP-bound unrolled loops `quant_matmul_{int4,int8,fp8}` and `flash_attention`; `0/1` MISS on `softmax`). Kill-switch honestly enforced by locking `TuneReport.selection_mode = "advisory"` and documenting the root cause in [Research Note 12](research/12-phase7-moonshots-and-killswitches.md).
+5. **Moonshot 7.5 — Verified Tensor-Core (`mma`) & TMA Fragment Layout Proofs (`prove_mma_fragment_layout`, `prove_tma_swizzle_box`) — IR-ONLY KILL-SWITCH TRIGGERED -> PURE-MOJO PIVOT PASS:**
+   - Live `sm_80` probe confirmed Mojo flattens `TileTensor` to 1D GEPs and scatters `d_frag` through `[4 x ptr]` stack arrays before LLVM IR, triggering the IR-only recovery kill-switch.
+   - Pivoted cleanly to verify-only pure-Mojo coordinate contracts (`prove_mma_fragment_layout[shape, operand](lane_id, reg_idx, row, col)` and `prove_tma_swizzle_box[swizzle_bytes](base_ptr, box_rows, box_cols, elem_bytes)`) backed by Z3 `QF_BV` proofs against exact NVIDIA PTX ISA specs (`tests/test_mma_tma_layouts.py`: `6/6`).
