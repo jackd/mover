@@ -1059,3 +1059,1128 @@ def test_t5_phase4_max_gpu_kernels_sound_facts_and_forbid_axioms_gate(tmp_path: 
     assert not moe_low.verification.passes_policy(forbid_axioms=True)
     assert moe_low.output_paths == []
     assert not moe_out.exists()
+
+
+# ---------------------------------------------------------------------------
+# Phase 5 (F19-F28) White-Box Adversarial Regression & Coverage-Gap Suite
+# ---------------------------------------------------------------------------
+
+
+def test_t5_f19_bug_a1_2d_tid_x_div32_without_aligned_bdimx_fails() -> None:
+    """BUG-A1: In 2D/3D CTAs without `bdim.x % 32 == 0`, `tid.x // 32` is NOT warp-uniform."""
+    ir_2d_unaligned = """\
+source_filename = "t5_f19_2d_tx_div32.mojo"
+target triple = "nvptx64-nvidia-cuda"
+
+declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+declare i32 @llvm.nvvm.read.ptx.sreg.tid.y()
+declare void @llvm.nvvm.bar.warp.sync(i32)
+
+define ptx_kernel void @k2d_warp_div_tx_div32() {
+entry:
+  %tx = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  %ty = call i32 @llvm.nvvm.read.ptx.sreg.tid.y()
+  %w = udiv i32 %tx, 32
+  %c = icmp eq i32 %w, 0
+  br i1 %c, label %then, label %done
+
+then:
+  call void @llvm.nvvm.bar.warp.sync(i32 -1)
+  br label %done
+
+done:
+  ret void
+}
+"""
+    rep_2d = verify_module(parse_llvm_ir(ir_2d_unaligned))
+    assert not rep_2d.ok
+    div_obs = [o for o in rep_2d.obligations if o.kind == "divergent_barrier"]
+    assert len(div_obs) == 1
+    assert div_obs[0].status == "FAILED"
+    assert "DIVERGENT_BARRIER" in div_obs[0].detail
+
+    # 1D kernel (no Y/Z sregs) still sanitizes `tid.x // 32` as warp-uniform.
+    ir_1d = """\
+source_filename = "t5_f19_1d_tx_div32.mojo"
+target triple = "nvptx64-nvidia-cuda"
+
+declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+declare void @llvm.nvvm.bar.warp.sync(i32)
+
+define ptx_kernel void @k1d_warp_uniform_tx_div32() {
+entry:
+  %tx = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  %w = udiv i32 %tx, 32
+  %c = icmp eq i32 %w, 0
+  br i1 %c, label %then, label %done
+
+then:
+  call void @llvm.nvvm.bar.warp.sync(i32 -1)
+  br label %done
+
+done:
+  ret void
+}
+"""
+    rep_1d = verify_module(parse_llvm_ir(ir_1d))
+    assert rep_1d.ok
+    assert not [o for o in rep_1d.obligations if o.kind == "divergent_barrier"]
+
+    # 2D kernel WITH unconditional `requires(bdim.x % 32 == 0)` is warp-uniform.
+    ir_2d_aligned = """\
+source_filename = "t5_f19_2d_tx_div32_aligned.mojo"
+target triple = "nvptx64-nvidia-cuda"
+
+declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+declare i32 @llvm.nvvm.read.ptx.sreg.tid.y()
+declare i32 @llvm.nvvm.read.ptx.sreg.ntid.x()
+declare void @llvm.nvvm.bar.warp.sync(i32)
+declare void @__mover_requires(i1)
+
+define ptx_kernel void @k2d_warp_uniform_aligned() {
+entry:
+  %bx = call i32 @llvm.nvvm.read.ptx.sreg.ntid.x()
+  %rem = urem i32 %bx, 32
+  %aligned = icmp eq i32 %rem, 0
+  call void @__mover_requires(i1 %aligned)
+  %tx = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  %ty = call i32 @llvm.nvvm.read.ptx.sreg.tid.y()
+  %w = udiv i32 %tx, 32
+  %c = icmp eq i32 %w, 0
+  br i1 %c, label %then, label %done
+
+then:
+  call void @llvm.nvvm.bar.warp.sync(i32 -1)
+  br label %done
+
+done:
+  ret void
+}
+"""
+    rep_aligned = verify_module(parse_llvm_ir(ir_2d_aligned))
+    assert rep_aligned.ok
+    assert not [o for o in rep_aligned.obligations if o.kind == "divergent_barrier"]
+
+
+def test_t5_f19_bug_a2_cond_req_bdimx_does_not_leak_to_sibling_branch() -> None:
+    """BUG-A2: Conditional `requires(bdim.x % 32 == 0)` must NOT leak into sibling branches."""
+    ir = """\
+source_filename = "t5_f19_cond_req_bdimx.mojo"
+target triple = "nvptx64-nvidia-cuda"
+
+declare i32 @llvm.nvvm.read.ptx.sreg.tid.y()
+declare i32 @llvm.nvvm.read.ptx.sreg.ntid.x()
+declare void @llvm.nvvm.bar.warp.sync(i32)
+declare void @__mover_requires(i1)
+
+define ptx_kernel void @k2d_cond_req_bdimx(i1 %mode) {
+entry:
+  %ty = call i32 @llvm.nvvm.read.ptx.sreg.tid.y()
+  %bx = call i32 @llvm.nvvm.read.ptx.sreg.ntid.x()
+  br i1 %mode, label %mode_true, label %mode_false
+
+mode_true:
+  %rem = urem i32 %bx, 32
+  %aligned = icmp eq i32 %rem, 0
+  call void @__mover_requires(i1 %aligned)
+  br label %exit
+
+mode_false:
+  %cy = icmp eq i32 %ty, 0
+  br i1 %cy, label %sync_blk, label %exit
+
+sync_blk:
+  call void @llvm.nvvm.bar.warp.sync(i32 -1)
+  br label %exit
+
+exit:
+  ret void
+}
+"""
+    rep = verify_module(parse_llvm_ir(ir))
+    assert not rep.ok
+    div_obs = [o for o in rep.obligations if o.kind == "divergent_barrier"]
+    assert len(div_obs) == 1
+    assert div_obs[0].status == "FAILED"
+    assert "DIVERGENT_BARRIER" in div_obs[0].detail
+
+
+def test_t5_f19_gap_a4_divergent_loop_barrier_vs_post_loop_reconvergence() -> None:
+    """Gap A4: Barrier inside divergent loop fails; uniform barrier after reconvergence passes."""
+    ir_div_loop = """\
+source_filename = "t5_f19_div_loop.mojo"
+target triple = "nvptx64-nvidia-cuda"
+
+declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+declare void @llvm.nvvm.barrier.cta.sync.aligned.all(i32)
+
+define ptx_kernel void @div_loop_barrier() {
+entry:
+  %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  br label %header
+
+header:
+  %i = phi i32 [ 0, %entry ], [ %i.next, %body ]
+  %cond = icmp slt i32 %i, %tid
+  br i1 %cond, label %body, label %exit
+
+body:
+  call void @llvm.nvvm.barrier.cta.sync.aligned.all(i32 0)
+  %i.next = add i32 %i, 1
+  br label %header
+
+exit:
+  ret void
+}
+"""
+    rep_div = verify_module(parse_llvm_ir(ir_div_loop))
+    assert not rep_div.ok
+    div_obs = [o for o in rep_div.obligations if o.kind == "divergent_barrier"]
+    assert len(div_obs) == 1
+    assert div_obs[0].status == "FAILED"
+
+    ir_reconverged = """\
+source_filename = "t5_f19_post_loop_uniform.mojo"
+target triple = "nvptx64-nvidia-cuda"
+
+declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+declare void @llvm.nvvm.barrier.cta.sync.aligned.all(i32)
+
+define ptx_kernel void @uniform_barrier_after_div_loop(i1 %uflag) {
+entry:
+  %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  br label %header
+
+header:
+  %i = phi i32 [ 0, %entry ], [ %i.next, %body ]
+  %cond = icmp slt i32 %i, %tid
+  br i1 %cond, label %body, label %after
+
+body:
+  %i.next = add i32 %i, 1
+  br label %header
+
+after:
+  br i1 %uflag, label %sync_blk, label %done
+
+sync_blk:
+  call void @llvm.nvvm.barrier.cta.sync.aligned.all(i32 0)
+  br label %done
+
+done:
+  ret void
+}
+"""
+    rep_ok = verify_module(parse_llvm_ir(ir_reconverged))
+    assert rep_ok.ok
+    assert not [o for o in rep_ok.obligations if o.kind == "divergent_barrier"]
+
+
+def test_t5_f20_gap_a5_multibank_8b_16b_broadcast_and_unaligned_smem() -> None:
+    """Gap A5: 8B/16B multi-bank transactions, broadcast, and unaligned `addrspace(3)` base."""
+    ir = """\
+source_filename = "t5_f20_multibank.mojo"
+target triple = "nvptx64-nvidia-cuda"
+
+@smem = internal addrspace(3) global [1024 x i8] undef, align 128
+
+declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+declare void @__mover_prove_bank_conflict_free_as3(ptr addrspace(3), i64, i64, i64)
+
+define ptx_kernel void @ok_8b_stride8() {
+entry:
+  %t32 = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  %t = zext i32 %t32 to i64
+  %off = mul i64 %t, 8
+  %p = getelementptr i8, ptr addrspace(3) @smem, i64 %off
+  call void @__mover_prove_bank_conflict_free_as3(ptr addrspace(3) %p, i64 8, i64 32, i64 32)
+  ret void
+}
+
+define ptx_kernel void @bad_8b_stride16() {
+entry:
+  %t32 = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  %t = zext i32 %t32 to i64
+  %off = mul i64 %t, 16
+  %p = getelementptr i8, ptr addrspace(3) @smem, i64 %off
+  call void @__mover_prove_bank_conflict_free_as3(ptr addrspace(3) %p, i64 8, i64 32, i64 32)
+  ret void
+}
+
+define ptx_kernel void @ok_16b_stride16() {
+entry:
+  %t32 = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  %t = zext i32 %t32 to i64
+  %off = mul i64 %t, 16
+  %p = getelementptr i8, ptr addrspace(3) @smem, i64 %off
+  call void @__mover_prove_bank_conflict_free_as3(ptr addrspace(3) %p, i64 16, i64 32, i64 32)
+  ret void
+}
+
+define ptx_kernel void @bad_16b_wrap4() {
+entry:
+  %t32 = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  %t = zext i32 %t32 to i64
+  %m = and i64 %t, 3
+  %off = mul i64 %m, 16
+  %p = getelementptr i8, ptr addrspace(3) @smem, i64 %off
+  call void @__mover_prove_bank_conflict_free_as3(ptr addrspace(3) %p, i64 16, i64 32, i64 32)
+  ret void
+}
+
+define ptx_kernel void @broadcast_conservative_fail() {
+entry:
+  %t32 = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  %p = getelementptr i8, ptr addrspace(3) @smem, i64 0
+  call void @__mover_prove_bank_conflict_free_as3(ptr addrspace(3) %p, i64 4, i64 32, i64 32)
+  ret void
+}
+
+define ptx_kernel void @unaligned_smem_param(ptr addrspace(3) %base) {
+entry:
+  %t32 = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  %t = zext i32 %t32 to i64
+  %off = mul i64 %t, 4
+  %p = getelementptr i8, ptr addrspace(3) %base, i64 %off
+  call void @__mover_prove_bank_conflict_free_as3(ptr addrspace(3) %p, i64 4, i64 32, i64 32)
+  ret void
+}
+"""
+    rep = verify_module(parse_llvm_ir(ir))
+    by_fn = {o.function: o for o in rep.obligations}
+
+    assert by_fn["ok_8b_stride8"].status == "PROVEN"
+    assert by_fn["ok_16b_stride16"].status == "PROVEN"
+
+    b8 = by_fn["bad_8b_stride16"]
+    assert b8.status == "FAILED"
+    assert {"tid1", "tid2", "bank"} <= set(b8.counterexample)
+    assert b8.counterexample["tid2"] - b8.counterexample["tid1"] == 8
+
+    b16 = by_fn["bad_16b_wrap4"]
+    assert b16.status == "FAILED"
+    assert {"tid1", "tid2", "bank"} <= set(b16.counterexample)
+    assert b16.counterexample["tid1"] < b16.counterexample["tid2"]
+
+    assert by_fn["broadcast_conservative_fail"].status == "FAILED"
+    assert by_fn["unaligned_smem_param"].status == "FAILED"
+
+
+def test_t5_f21_gap_a6_ping_pong_smem_disjoint_slice_boundaries() -> None:
+    """Gap A6: Ping-pong `addrspace(3)` disjoint-slice 1B overlap, adjacency, negative, overflow."""
+    disj_sig = "ptr addrspace(3), i64, i64, ptr addrspace(3), i64, i64"
+    ir = (
+        'source_filename = "t5_f21_ping_pong_bounds.mojo"\n'
+        'target triple = "nvptx64-nvidia-cuda"\n\n'
+        "@smem = internal addrspace(3) global [256 x i8] undef, align 128\n\n"
+        f"declare void @__mover_prove_disjoint_slices_as3({disj_sig})\n\n"
+        "define ptx_kernel void @overlap_1byte() {\n"
+        "entry:\n"
+        "  %a = getelementptr i8, ptr addrspace(3) @smem, i64 0\n"
+        "  %b = getelementptr i8, ptr addrspace(3) @smem, i64 63\n"
+        "  call void @__mover_prove_disjoint_slices_as3("
+        "ptr addrspace(3) %a, i64 16, i64 4, ptr addrspace(3) %b, i64 16, i64 4)\n"
+        "  ret void\n"
+        "}\n\n"
+        "define ptx_kernel void @exact_adjacent() {\n"
+        "entry:\n"
+        "  %a = getelementptr i8, ptr addrspace(3) @smem, i64 0\n"
+        "  %b = getelementptr i8, ptr addrspace(3) @smem, i64 64\n"
+        "  call void @__mover_prove_disjoint_slices_as3("
+        "ptr addrspace(3) %a, i64 16, i64 4, ptr addrspace(3) %b, i64 16, i64 4)\n"
+        "  ret void\n"
+        "}\n\n"
+        "define ptx_kernel void @negative_len() {\n"
+        "entry:\n"
+        "  %a = getelementptr i8, ptr addrspace(3) @smem, i64 0\n"
+        "  %b = getelementptr i8, ptr addrspace(3) @smem, i64 64\n"
+        "  call void @__mover_prove_disjoint_slices_as3("
+        "ptr addrspace(3) %a, i64 -1, i64 4, ptr addrspace(3) %b, i64 16, i64 4)\n"
+        "  ret void\n"
+        "}\n\n"
+        "define ptx_kernel void @overflow_len() {\n"
+        "entry:\n"
+        "  %a = getelementptr i8, ptr addrspace(3) @smem, i64 0\n"
+        "  %b = getelementptr i8, ptr addrspace(3) @smem, i64 64\n"
+        "  call void @__mover_prove_disjoint_slices_as3("
+        "ptr addrspace(3) %a, i64 2305843009213693952, i64 4, "
+        "ptr addrspace(3) %b, i64 16, i64 4)\n"
+        "  ret void\n"
+        "}\n"
+    )
+    rep = verify_module(parse_llvm_ir(ir))
+    by_fn = {o.function: o for o in rep.obligations}
+    assert by_fn["overlap_1byte"].status == "FAILED"
+    assert by_fn["exact_adjacent"].status == "PROVEN"
+    assert by_fn["negative_len"].status == "FAILED"
+    assert by_fn["overflow_len"].status == "FAILED"
+
+
+def test_t5_f22_bug_a3_missing_fp_arg_at_gpu_launch_fails_closed() -> None:
+    """BUG-A3: Missing/out-of-range FP arg at GPU launch or call site must fail closed."""
+    dim_ty = "{ { { i64, i64, i64 } } }"
+    grid_val = f"{dim_ty} {{ {{ {{ i64, i64, i64 }} {{ i64 1, i64 1, i64 1 }} }} }}"
+    blk_val = f"{dim_ty} {{ {{ {{ i64, i64, i64 }} {{ i64 32, i64 1, i64 1 }} }} }}"
+    ir = (
+        'source_filename = "t5_f22_launch_missing_fp_arg.mojo"\n\n'
+        '@.str.k = private unnamed_addr constant [8 x i8] c"k_fp_rq\\00", align 1\n\n'
+        "declare void @__mover_requires_isfinite__float32_1(float)\n"
+        'declare void @"max::gpu::host::_enqueue_packed_checked"'
+        f"(ptr, ptr, ptr, ptr, ptr, ptr, i64, {dim_ty}, {dim_ty})\n\n"
+        "define ptx_kernel void @k_fp_rq(ptr %buf, float %eps) {\n"
+        "entry:\n"
+        "  call void @__mover_requires_isfinite__float32_1(float %eps)\n"
+        "  ret void\n"
+        "}\n\n"
+        "define void @host_launch_too_few_args(ptr %ctx, ptr %fn_h, ptr %arr) {\n"
+        "entry:\n"
+        '  call void @"max::gpu::host::_enqueue_packed_checked"('
+        "ptr %ctx, ptr %fn_h, ptr null, ptr @.str.k, ptr %arr, ptr null, i64 1, "
+        f"{grid_val}, {blk_val})\n"
+        "  ret void\n"
+        "}\n"
+    )
+    rep = verify_module(parse_llvm_ir(ir))
+    assert not rep.ok
+    failed_fp_reqs = [
+        o
+        for o in rep.obligations
+        if o.kind == "call_requires"
+        and o.status == "FAILED"
+        and "k_fp_rq" in o.detail
+        and "isfinite" in o.detail
+    ]
+    assert len(failed_fp_reqs) == 1
+    assert failed_fp_reqs[0].hint
+    assert len(failed_fp_reqs[0].candidate_preconditions) >= 1
+    for cand in failed_fp_reqs[0].candidate_preconditions:
+        assert "axiom" not in cand.contract_mojo.lower()
+        assert "axiom" not in cand.contract_comment.lower()
+
+
+def test_t5_f22_gap_a7_non_kernel_function_gets_no_gpu_sreg_bounds() -> None:
+    """Gap A7: Plain non-kernel functions must NOT receive automatic GPU ISA sreg bounds."""
+    ir = """\
+source_filename = "t5_f22_non_kernel.mojo"
+
+declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+declare void @__mover_prove(i1)
+
+define void @non_kernel_no_sreg_bounds() {
+entry:
+  %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  %c = icmp sge i32 %tid, 0
+  call void @__mover_prove(i1 %c)
+  ret void
+}
+"""
+    mod = parse_llvm_ir(ir)
+    assert mod.functions["non_kernel_no_sreg_bounds"].is_gpu_kernel is False
+    rep = verify_module(mod)
+    assert not rep.ok
+    prvs = [o for o in rep.obligations if o.kind == "prove"]
+    assert len(prvs) == 1
+    assert prvs[0].status == "FAILED"
+    assert prvs[0].counterexample
+
+
+def test_t5_f23_gap_a8_unsound_multiversion_guards_fail() -> None:
+    """Gap A8: Insufficient alignment guard (`& 7`) or unguarded second pointer must FAIL."""
+    ir = """\
+source_filename = "t5_f23_bad_guards.mojo"
+
+declare void @__mover_prove_aligned(ptr, i64)
+
+define void @weak_guard_8_for_16(ptr %p) {
+entry:
+  %addr = ptrtoint ptr %p to i64
+  %m = and i64 %addr, 7
+  %ok = icmp eq i64 %m, 0
+  br i1 %ok, label %fast, label %slow
+
+fast:
+  call void @__mover_prove_aligned(ptr %p, i64 16)
+  ret void
+
+slow:
+  ret void
+}
+
+define void @two_ptr_guard_only_first(ptr %p, ptr %q) {
+entry:
+  %addr = ptrtoint ptr %p to i64
+  %m = and i64 %addr, 15
+  %ok = icmp eq i64 %m, 0
+  br i1 %ok, label %fast, label %slow
+
+fast:
+  call void @__mover_prove_aligned(ptr %p, i64 16)
+  call void @__mover_prove_aligned(ptr %q, i64 16)
+  ret void
+
+slow:
+  ret void
+}
+"""
+    rep = verify_module(parse_llvm_ir(ir))
+    assert not rep.ok
+    weak_obs = [o for o in rep.obligations if o.function == "weak_guard_8_for_16"]
+    assert len(weak_obs) == 1
+    assert weak_obs[0].status == "FAILED"
+
+    two_obs = [o for o in rep.obligations if o.function == "two_ptr_guard_only_first"]
+    assert len(two_obs) == 2
+    assert two_obs[0].status == "PROVEN"
+    assert two_obs[1].status == "FAILED"
+
+
+def test_t5_f24_gap_a9_reachable_unreachable_straight_line_and_loop() -> None:
+    """Gap A9: Reachable `verified_unreachable()` fails in straight-line and inside loops."""
+    ir = """\
+source_filename = "t5_f24_reachable_unreach.mojo"
+
+declare void @__mover_unreachable()
+
+define void @straight_line_unreach() {
+entry:
+  call void @__mover_unreachable()
+  ret void
+}
+
+define void @loop_reachable_unreach(i64 %n) {
+entry:
+  br label %header
+
+header:
+  %i = phi i64 [ 0, %entry ], [ %i.next, %latch ]
+  %c = icmp slt i64 %i, %n
+  br i1 %c, label %body, label %exit
+
+body:
+  %hit = icmp eq i64 %i, 2
+  br i1 %hit, label %trap, label %latch
+
+trap:
+  call void @__mover_unreachable()
+  br label %latch
+
+latch:
+  %i.next = add i64 %i, 1
+  br label %header
+
+exit:
+  ret void
+}
+"""
+    rep = verify_module(parse_llvm_ir(ir))
+    assert not rep.ok
+    s_obs = [o for o in rep.obligations if o.function == "straight_line_unreach"]
+    assert len(s_obs) == 1
+    assert s_obs[0].status == "FAILED"
+
+    l_obs = [o for o in rep.obligations if o.function == "loop_reachable_unreach"]
+    assert len(l_obs) == 1
+    assert l_obs[0].status == "FAILED"
+    assert l_obs[0].counterexample
+
+
+def test_t5_f25_gap_a10_cross_domain_interproc_soundness_matrix() -> None:
+    """Gap A10: Cross-domain Z3/FP interprocedural summary gating matrix."""
+    ir = """\
+source_filename = "t5_f25_cross_domain.mojo"
+
+declare void @__mover_requires(i1)
+declare void @__mover_prove(i1)
+declare void @__mover_requires_aligned(ptr, i64)
+declare void @__mover_ensures_aligned(ptr, i64)
+declare void @__mover_prove_aligned(ptr, i64)
+declare void @__mover_ensures_disjoint(ptr, ptr)
+declare void @__mover_prove_disjoint(ptr, ptr)
+declare void @__mover_prove_isfinite(float)
+declare void @__mover_ensures_isfinite(float)
+declare void @__mover_requires_positive(float)
+declare void @__mover_ensures_positive(float)
+declare void @__mover_prove_positive(float)
+
+; 1. Callee fails unrelated Z3 prove -> ensures_aligned must NOT propagate.
+define ptr @callee_bad_z3(ptr %p, i64 %x) {
+entry:
+  call void @__mover_requires_aligned(ptr %p, i64 16)
+  %bad = icmp sgt i64 %x, 0
+  call void @__mover_prove(i1 %bad)
+  call void @__mover_ensures_aligned(ptr %p, i64 16)
+  ret ptr %p
+}
+
+define void @caller_bad_z3(ptr %p, i64 %x) {
+entry:
+  call void @__mover_requires_aligned(ptr %p, i64 16)
+  %r = call ptr @callee_bad_z3(ptr %p, i64 %x)
+  call void @__mover_prove_aligned(ptr %r, i64 16)
+  ret void
+}
+
+; 2. Callee fails unrelated FP prove_isfinite -> ensures_aligned must NOT propagate.
+define ptr @callee_bad_fp(ptr %p, float %u) {
+entry:
+  call void @__mover_requires_aligned(ptr %p, i64 16)
+  call void @__mover_prove_isfinite(float %u)
+  call void @__mover_ensures_aligned(ptr %p, i64 16)
+  ret ptr %p
+}
+
+define void @caller_bad_fp(ptr %p, float %u) {
+entry:
+  call void @__mover_requires_aligned(ptr %p, i64 16)
+  %r = call ptr @callee_bad_fp(ptr %p, float %u)
+  call void @__mover_prove_aligned(ptr %r, i64 16)
+  ret void
+}
+
+; 3. Callee fails ensures_disjoint -> caller prove_disjoint must FAIL.
+define ptr @callee_bad_disjoint(ptr %a, ptr %b) {
+entry:
+  call void @__mover_ensures_disjoint(ptr %a, ptr %b)
+  ret ptr %a
+}
+
+define void @caller_bad_disjoint(ptr %a, ptr %b) {
+entry:
+  %r = call ptr @callee_bad_disjoint(ptr %a, ptr %b)
+  call void @__mover_prove_disjoint(ptr %r, ptr %b)
+  ret void
+}
+
+; 4. Callee has Z3 requires(n > 0) + FP ensures_isfinite(1.0); caller violates n > 0.
+define float @callee_z3_req_fp_ens(i64 %n) {
+entry:
+  %c = icmp sgt i64 %n, 0
+  call void @__mover_requires(i1 %c)
+  call void @__mover_ensures_isfinite(float 1.000000e+00)
+  ret float 1.000000e+00
+}
+
+define void @caller_violates_z3_req() {
+entry:
+  %v = call float @callee_z3_req_fp_ens(i64 0)
+  call void @__mover_prove_isfinite(float %v)
+  ret void
+}
+
+; 5. Caller passes -0.0 to requires_positive + ensures_positive.
+define float @callee_pos(float %x) {
+entry:
+  call void @__mover_requires_positive(float %x)
+  call void @__mover_ensures_positive(float %x)
+  ret float %x
+}
+
+define void @caller_neg_zero() {
+entry:
+  %v = call float @callee_pos(float -0.000000e+00)
+  call void @__mover_prove_positive(float %v)
+  ret void
+}
+
+; 6. requires(x > 0.0) allows +Inf -> ensures_positive(x) (requires finite) MUST FAIL.
+define float @inf_allows_gt_zero(float %x) {
+entry:
+  %c = fcmp ogt float %x, 0.000000e+00
+  call void @__mover_requires(i1 %c)
+  call void @__mover_ensures_positive(float %x)
+  ret float %x
+}
+"""
+    rep = verify_module(parse_llvm_ir(ir))
+    assert not rep.ok
+
+    def _obs(fn: str, kind: str) -> list[str]:
+        return [o.status for o in rep.obligations if o.function == fn and o.kind == kind]
+
+    assert _obs("caller_bad_z3", "prove") == ["FAILED"]
+    assert _obs("caller_bad_fp", "prove") == ["FAILED"]
+    assert _obs("caller_bad_disjoint", "prove") == ["FAILED"]
+    assert _obs("caller_violates_z3_req", "call_requires") == ["FAILED"]
+    assert _obs("caller_violates_z3_req", "prove") == ["FAILED"]
+    assert _obs("caller_neg_zero", "call_requires") == ["FAILED"]
+    assert _obs("caller_neg_zero", "prove") == ["FAILED"]
+    assert _obs("inf_allows_gt_zero", "ensures") == ["FAILED"]
+
+
+def test_t5_f26_bug_b1_shared_callee_not_dropped_on_cache_hit(tmp_path: Path) -> None:
+    """BUG-B1: Shared callee called by `caller_a` and `caller_b` must replay on cache hit."""
+    from mover.cache import VerificationCache
+
+    ir_run1 = """\
+source_filename = "t5_f26_shared_callee.mojo"
+
+declare void @__mover_requires(i1)
+
+define void @callee_c(i64 %x) {
+entry:
+  %c = icmp sgt i64 %x, 0
+  call void @__mover_requires(i1 %c)
+  ret void
+}
+
+define void @caller_a() {
+entry:
+  call void @callee_c(i64 1)
+  ret void
+}
+
+define void @caller_b() {
+entry:
+  call void @callee_c(i64 2)
+  ret void
+}
+"""
+    ir_run2 = """\
+source_filename = "t5_f26_shared_callee.mojo"
+
+declare void @__mover_requires(i1)
+
+define void @callee_c(i64 %x) {
+entry:
+  %c = icmp sgt i64 %x, 0
+  call void @__mover_requires(i1 %c)
+  ret void
+}
+
+define void @caller_a() {
+entry:
+  ret void
+}
+
+define void @caller_b() {
+entry:
+  call void @callee_c(i64 2)
+  ret void
+}
+"""
+    cache = VerificationCache(tmp_path / "z3_cache")
+    rep1 = verify_module(parse_llvm_ir(ir_run1), cache=cache)
+    assert rep1.ok
+    assert rep1.entrypoint_preconditions == []
+    assert rep1.passes_policy(forbid_axioms=True)
+
+    rep2 = verify_module(parse_llvm_ir(ir_run2), cache=cache)
+    assert rep2.ok
+    assert rep2.cache_stats.hits >= 2  # callee_c + caller_b hit cache
+    assert rep2.entrypoint_preconditions == []
+    assert rep2.passes_policy(forbid_axioms=True)
+
+
+def test_t5_f26_bug_b2_corrupt_cache_non_bool_and_invariant_violations_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """BUG-B2: Non-bool `ensures_verified`, `PROVEN`+candidates, or axiom candidates fail closed."""
+    from mover.cache import VerificationCache, decode_cached_function_result
+
+    ir = """\
+source_filename = "t5_f26_corrupt_bool.mojo"
+
+declare void @__mover_ensures(i1)
+
+define i64 @bad_callee(i64 %x) {
+entry:
+  %c = icmp sgt i64 %x, 0
+  call void @__mover_ensures(i1 %c)
+  ret i64 %x
+}
+"""
+    cache_dir = tmp_path / "z3_cache"
+    cache = VerificationCache(cache_dir)
+    rep1 = verify_module(parse_llvm_ir(ir), cache=cache)
+    assert not rep1.ok
+    assert rep1.cache_stats.misses == 1
+
+    cache_files = list(cache_dir.rglob("*.json"))
+    assert len(cache_files) == 1
+    payload = json.loads(cache_files[0].read_text(encoding="utf-8"))
+    assert payload["ensures_verified"] is False
+
+    # 1. Corrupt `"ensures_verified": "false"` (truthy string!) -> MUST miss & self-heal.
+    corrupt_bool = dict(payload)
+    corrupt_bool["ensures_verified"] = "false"
+    cache_files[0].write_text(json.dumps(corrupt_bool), encoding="utf-8")
+
+    rep2 = verify_module(parse_llvm_ir(ir), cache=cache)
+    assert not rep2.ok
+    assert rep2.cache_stats.hits == 0
+    assert rep2.cache_stats.misses == 1
+    healed = json.loads(cache_files[0].read_text(encoding="utf-8"))
+    assert healed["ensures_verified"] is False
+
+    # 2. Direct decode check: `status == "PROVEN"` with non-empty `candidate_preconditions`.
+    corrupt_proven = json.loads(json.dumps(payload))
+    corrupt_proven["obligations"][0]["status"] = "PROVEN"
+    assert (
+        decode_cached_function_result(
+            corrupt_proven, fn_loc=None, base_ir=1, callee_locs={}, file_bases={}
+        )
+        is None
+    )
+
+    # 3. Direct decode check: cached candidate containing `"axiom"`.
+    corrupt_axiom = json.loads(json.dumps(payload))
+    corrupt_axiom["obligations"][0]["candidate_preconditions"] = [
+        {
+            "contract_mojo": "axiom(x > 0)",
+            "contract_comment": '# @axiom("bad") x > 0',
+            "category": "bounds",
+            "confidence": "high",
+            "rationale": "injected",
+        }
+    ]
+    assert (
+        decode_cached_function_result(
+            corrupt_axiom, fn_loc=None, base_ir=1, callee_locs={}, file_bases={}
+        )
+        is None
+    )
+
+
+def test_t5_f26_bug_b3_multi_callee_loc_remaps_to_enclosing_callee(tmp_path: Path) -> None:
+    """BUG-B3: Multi-callee `callee_loc` anchors to enclosing callee and remaps when shifted."""
+    from mover.cache import VerificationCache
+
+    def _make_ir(helper_b_line: int, req_line: int) -> str:
+        return f"""\
+source_filename = "multi_callee.mojo"
+
+declare void @__mover_requires(i1)
+
+define void @helper_a() !dbg !10 {{
+entry:
+  ret void, !dbg !11
+}}
+
+define void @helper_b(i64 %x) !dbg !20 {{
+entry:
+  %c = icmp sgt i64 %x, 0, !dbg !21
+  call void @__mover_requires(i1 %c), !dbg !21
+  ret void, !dbg !22
+}}
+
+define void @caller() !dbg !30 {{
+entry:
+  call void @helper_a(), !dbg !31
+  call void @helper_b(i64 0), !dbg !32
+  ret void, !dbg !33
+}}
+
+!llvm.dbg.cu = !{{!0}}
+!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1)
+!1 = !DIFile(filename: "multi_callee.mojo", directory: "/tmp")
+!10 = distinct !DISubprogram(name: "helper_a", file: !1, line: 10, unit: !0)
+!11 = !DILocation(line: 11, column: 3, scope: !10)
+!20 = distinct !DISubprogram(name: "helper_b", file: !1, line: {helper_b_line}, unit: !0)
+!21 = !DILocation(line: {req_line}, column: 5, scope: !20)
+!22 = !DILocation(line: {req_line + 1}, column: 3, scope: !20)
+!30 = distinct !DISubprogram(name: "caller", file: !1, line: 100, unit: !0)
+!31 = !DILocation(line: 101, column: 3, scope: !30)
+!32 = !DILocation(line: 102, column: 3, scope: !30)
+!33 = !DILocation(line: 103, column: 3, scope: !30)
+"""
+
+    cache = VerificationCache(tmp_path / "z3_cache")
+    rep1 = verify_module(parse_llvm_ir(_make_ir(50, 52)), cache=cache)
+    assert not rep1.ok
+    req1 = [o for o in rep1.obligations if o.function == "caller" and o.kind == "call_requires"]
+    assert len(req1) == 1
+    assert req1[0].callee_loc is not None
+    assert req1[0].callee_loc.line == 52
+
+    # Shift helper_b down by 5 lines (50 -> 55, requires 52 -> 57); helper_a stays at line 10.
+    rep2 = verify_module(parse_llvm_ir(_make_ir(55, 57)), cache=cache)
+    assert not rep2.ok
+    assert rep2.cache_stats.hits == 3
+    req2 = [o for o in rep2.obligations if o.function == "caller" and o.kind == "call_requires"]
+    assert len(req2) == 1
+    assert req2[0].callee_loc is not None
+    assert req2[0].callee_loc.line == 57
+
+
+def test_t5_f26_gap_b1_cache_invalidation_options_gpu_smem_and_2hop_callee(
+    tmp_path: Path,
+) -> None:
+    """Gap B1: Cache invalidates on options, `is_gpu_kernel`, `global_aligns`, and 2-hop callee."""
+    from mover.cache import VerificationCache
+
+    cache = VerificationCache(tmp_path / "z3_cache")
+
+    # 1. Prover options (`timeout_ms`, `max_paths`) and `is_gpu_kernel` invalidation.
+    ir_opt = """\
+source_filename = "t5_f26_opts.mojo"
+declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+declare void @__mover_prove(i1)
+
+define void @f_opt() {
+entry:
+  %t = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  %c = icmp sge i32 %t, 0
+  call void @__mover_prove(i1 %c)
+  ret void
+}
+"""
+    r_base = verify_module(parse_llvm_ir(ir_opt), timeout_ms=5000, max_paths=128, cache=cache)
+    assert r_base.cache_stats.misses == 1
+    assert not r_base.ok
+
+    r_to = verify_module(parse_llvm_ir(ir_opt), timeout_ms=1000, max_paths=128, cache=cache)
+    assert r_to.cache_stats.misses == 1
+
+    r_mp = verify_module(parse_llvm_ir(ir_opt), timeout_ms=5000, max_paths=64, cache=cache)
+    assert r_mp.cache_stats.misses == 1
+
+    mod_gpu = parse_llvm_ir(ir_opt)
+    mod_gpu.functions["f_opt"].is_gpu_kernel = True
+    r_gpu = verify_module(mod_gpu, timeout_ms=5000, max_paths=128, cache=cache)
+    assert r_gpu.cache_stats.misses == 1
+    assert r_gpu.ok
+
+    # 2. `global_aligns` (`@smem` align 16 -> 4) invalidates cache and flips PROVEN -> FAILED.
+    def _smem_ir(align: int) -> str:
+        return f"""\
+source_filename = "t5_f26_smem.mojo"
+target triple = "nvptx64-nvidia-cuda"
+
+@smem = internal addrspace(3) global [64 x float] undef, align {align}
+declare void @__mover_prove_aligned_as3(ptr addrspace(3), i64)
+
+define ptx_kernel void @k_smem() {{
+entry:
+  call void @__mover_prove_aligned_as3(ptr addrspace(3) @smem, i64 16)
+  ret void
+}}
+"""
+
+    r_s16 = verify_module(parse_llvm_ir(_smem_ir(16)), cache=cache)
+    assert r_s16.ok
+    assert r_s16.cache_stats.misses == 1
+
+    r_s4 = verify_module(parse_llvm_ir(_smem_ir(4)), cache=cache)
+    assert not r_s4.ok
+    assert r_s4.cache_stats.misses == 1
+
+    # 3. 2-hop transitive callee invalidation (`caller -> mid -> leaf`).
+    def _two_hop_ir(leaf_ok: bool) -> str:
+        leaf_ret = "1" if leaf_ok else "-1"
+        return f"""\
+source_filename = "t5_f26_2hop.mojo"
+
+declare void @__mover_ensures(i1)
+declare void @__mover_prove(i1)
+
+define i64 @leaf() {{
+entry:
+  %c = icmp sgt i64 {leaf_ret}, 0
+  call void @__mover_ensures(i1 %c)
+  ret i64 {leaf_ret}
+}}
+
+define i64 @mid() {{
+entry:
+  %v = call i64 @leaf()
+  %c = icmp sgt i64 %v, 0
+  call void @__mover_ensures(i1 %c)
+  ret i64 %v
+}}
+
+define void @top_caller() {{
+entry:
+  %v = call i64 @mid()
+  %c = icmp sgt i64 %v, 0
+  call void @__mover_prove(i1 %c)
+  ret void
+}}
+"""
+
+    r_2h_ok = verify_module(parse_llvm_ir(_two_hop_ir(True)), cache=cache)
+    assert r_2h_ok.ok
+
+    r_2h_bad = verify_module(parse_llvm_ir(_two_hop_ir(False)), cache=cache)
+    assert not r_2h_bad.ok
+    assert r_2h_bad.cache_stats.hits == 0
+    top_obs = [o for o in r_2h_bad.obligations if o.function == "top_caller"]
+    assert len(top_obs) == 1
+    assert top_obs[0].status == "FAILED"
+
+
+def test_t5_f27_gap_b2_candidate_preconditions_axiom_sanitization_and_edge_cases() -> None:
+    """Gap B2: Adversarial axiom injection, malformed counterexamples, and JSON schema."""
+    from mover.cli import _report_to_dict
+    from mover.diagnostics import build_candidate_preconditions
+
+    # 1. Adversarial `"axiom"` injection across callee_snippet, source_snippet, and fp_var_name.
+    cands_adv = build_candidate_preconditions(
+        status="FAILED",
+        kind="call_requires",
+        detail="call to k: requires_isfinite failed",
+        counterexample={"": 0, "123bad": -1, "addr()": 4, "len()": 0},
+        callee_name="k",
+        callee_snippet='axiom(x > 0) # @axiom("r") x > 0',
+        source_snippet='axiom(x > 0) # @axiom("r") x > 0',
+        fp_req_kind="isfinite",
+        fp_var_name="axiom_x",
+    )
+    assert isinstance(cands_adv, tuple)
+    for c in cands_adv:
+        assert "axiom" not in c.contract_mojo.lower()
+        assert "axiom" not in c.contract_comment.lower()
+
+    # 2. Malformed counterexample keys with `source_snippet=None` never crash or emit axioms.
+    cands_mal = build_candidate_preconditions(
+        status="FAILED",
+        kind="prove",
+        detail="alignment check failed",
+        counterexample={"": 0, "123bad": -1, "addr()": 4, "len()": 0},
+        source_snippet=None,
+    )
+    assert isinstance(cands_mal, tuple)
+    for c in cands_mal:
+        assert "axiom" not in c.contract_mojo.lower()
+        assert "axiom" not in c.contract_comment.lower()
+
+    # 3. `status="PROVEN"` always returns empty tuple.
+    assert (
+        build_candidate_preconditions(
+            status="PROVEN",
+            kind="prove",
+            detail="proven",
+            counterexample={"x": -1},
+            source_snippet="prove(x >= 0)",
+        )
+        == ()
+    )
+
+    # 4. `divergent_barrier` failure serializes `"candidate_preconditions": []` in JSON.
+    ir_bar = """\
+source_filename = "t5_f27_div_bar.mojo"
+target triple = "nvptx64-nvidia-cuda"
+declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+declare void @llvm.nvvm.barrier.cta.sync.aligned.all(i32)
+define ptx_kernel void @k_div() {
+entry:
+  %t = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  %c = icmp eq i32 %t, 0
+  br i1 %c, label %then, label %done
+then:
+  call void @llvm.nvvm.barrier.cta.sync.aligned.all(i32 0)
+  br label %done
+done:
+  ret void
+}
+"""
+    rep = verify_module(parse_llvm_ir(ir_bar))
+    payload = _report_to_dict(rep)
+    div_obs = [o for o in payload["obligations"] if o["kind"] == "divergent_barrier"]
+    assert len(div_obs) == 1
+    assert div_obs[0]["candidate_preconditions"] == []
+
+
+def test_t5_f28_gap_b3_audit_excluded_only_invalid_top_and_policy_matrix(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Gap B3: `mover audit` excluded-only dir, `--top -1`, and policy exit-code matrix."""
+    # 1. Directory containing ONLY excluded paths fails closed (`rc == 1`, `files_scanned == 0`).
+    excl_dir = tmp_path / "excluded_only"
+    for rel in (
+        ".git/a.mojo",
+        ".venv/b.mojo",
+        "tmp/c.mojo",
+        ".mover-cache/d.mojo",
+        "x.desugared.mojo",
+    ):
+        p = excl_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("def main():\n    pass\n", encoding="utf-8")
+
+    before_tree = sorted(str(p.relative_to(excl_dir)) for p in excl_dir.rglob("*"))
+    ext_cache = tmp_path / "ext_cache"
+    rc_excl = cli_main(["audit", str(excl_dir), "--cache-dir", str(ext_cache), "--json"])
+    payload_excl = json.loads(capsys.readouterr().out)
+    assert rc_excl == 1
+    assert payload_excl["ok"] is False
+    assert payload_excl["files_scanned"] == 0
+    assert sorted(str(p.relative_to(excl_dir)) for p in excl_dir.rglob("*")) == before_tree
+
+    # 2. Invalid `--top -1 --json` returns `rc == 2` with ValueError JSON envelope.
+    rc_top = cli_main(["audit", str(excl_dir), "--top", "-1", "--json"])
+    payload_top = json.loads(capsys.readouterr().out)
+    assert rc_top == 2
+    assert payload_top["ok"] is False
+    assert payload_top["error"]["type"] == "ValueError"
+
+    # 3. Policy exit-code matrix on a real `# @requires` file (read-only target dir).
+    proj_dir = tmp_path / "policy_proj"
+    proj_dir.mkdir()
+    src = proj_dir / "comment_req.mojo"
+    src.write_text(
+        "@export('f')\n"
+        "@no_inline\n"
+        'def f(x: Int) abi("C") -> Int:\n'
+        "    # @requires(x >= 0)\n"
+        "    # @prove(x >= 0)\n"
+        "    return x\n"
+        "\n"
+        "def main():\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    before_proj = sorted(str(p.relative_to(proj_dir)) for p in proj_dir.rglob("*"))
+
+    # `--forbid-axioms` fails (rc=1) because `f` is an entrypoint with a `requires` precondition.
+    rc_forbid = cli_main(
+        [
+            "audit",
+            str(proj_dir),
+            "--comments",
+            "--forbid-axioms",
+            "--no-suggest",
+            "--cache-dir",
+            str(ext_cache),
+            "--json",
+        ]
+    )
+    p_forbid = json.loads(capsys.readouterr().out)
+    assert rc_forbid == 1
+    assert p_forbid["ok"] is False
+    assert p_forbid["entrypoint_preconditions_total"] >= 1
+
+    # `--no-auto-comments --deny-warnings` fails (rc=1) due to `UNPARSED_COMMENT_CONTRACTS`.
+    rc_warn = cli_main(
+        [
+            "audit",
+            str(proj_dir),
+            "--no-auto-comments",
+            "--deny-warnings",
+            "--no-suggest",
+            "--cache-dir",
+            str(ext_cache),
+            "--json",
+        ]
+    )
+    p_warn = json.loads(capsys.readouterr().out)
+    assert rc_warn == 1
+    assert p_warn["ok"] is False
+    assert p_warn["warnings_total"] >= 1
+
+    # `--comments` (without `--forbid-axioms`) passes cleanly (rc=0).
+    rc_ok = cli_main(
+        [
+            "audit",
+            str(proj_dir),
+            "--comments",
+            "--no-suggest",
+            "--cache-dir",
+            str(ext_cache),
+            "--json",
+        ]
+    )
+    p_ok = json.loads(capsys.readouterr().out)
+    assert rc_ok == 0
+    assert p_ok["ok"] is True
+    assert p_ok["files_passed"] == 1
+    assert sorted(str(p.relative_to(proj_dir)) for p in proj_dir.rglob("*")) == before_proj

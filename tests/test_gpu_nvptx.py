@@ -112,7 +112,8 @@ def test_gpu_benchmarks_verify_and_diff_ptx_without_warnings(tmp_path: Path) -> 
         target_accelerator="sm_80",
     )
     assert p0_rep.passes_policy(deny_warnings=True), p0_rep.format_text(deny_warnings=True)
-    assert p0_rep.proven_count == 7
+    assert sum(1 for ob in p0_rep.obligations if ob.kind == "prove" and ob.status == "PROVEN") == 7
+    assert p0_rep.proven_count >= 7
     assert p0_rep.warnings == []
 
     nn_diff = diff_verified(
@@ -121,7 +122,15 @@ def test_gpu_benchmarks_verify_and_diff_ptx_without_warnings(tmp_path: Path) -> 
         target_accelerator="sm_80",
     )
     assert nn_diff.verification.passes_policy(deny_warnings=True), nn_diff.format_markdown()
-    assert nn_diff.verification.proven_count == 17
+    assert (
+        sum(
+            1
+            for ob in nn_diff.verification.obligations
+            if ob.kind == "prove" and ob.status == "PROVEN"
+        )
+        == 17
+    )
+    assert nn_diff.verification.proven_count >= 17
     assert nn_diff.verification.warnings == []
     by_name = {r.display_name: r for r in nn_diff.rows}
     for k in (
