@@ -95,6 +95,8 @@ class LowerIRResult:
 # ---------------------------------------------------------------------------
 
 _FLOAT_DEC_RE = re.compile(r"\bfloat\s+([-+]?\d+\.\d+e[-+]?\d+)\b")
+_HALF_DEC_RE = re.compile(r"\bhalf\s+([-+]?\d+\.\d+e[-+]?\d+)\b")
+_BFLOAT_DEC_RE = re.compile(r"\bbfloat\s+([-+]?\d+\.\d+e[-+]?\d+)\b")
 _FLOAT_F0X_RE = re.compile(r"\bf0x([0-9A-Fa-f]{8})\b")
 
 
@@ -111,25 +113,130 @@ def _normalize_float32_literal(match: re.Match[str]) -> str:
     return f"float 0x{bits:016X}"
 
 
+def _normalize_half_literal(match: re.Match[str]) -> str:
+    raw = match.group(1)
+    try:
+        d_val = float(raw)
+        packed = struct.pack(">e", d_val)
+        f16_val = struct.unpack(">e", packed)[0]
+    except (OverflowError, ValueError):
+        return match.group(0)
+    if d_val == f16_val:
+        return match.group(0)
+    bits = struct.unpack(">H", packed)[0]
+    return f"half 0xH{bits:04X}"
+
+
+def _normalize_bfloat_literal(match: re.Match[str]) -> str:
+    raw = match.group(1)
+    try:
+        d_val = float(raw)
+        f32_bits = struct.unpack(">I", struct.pack(">f", d_val))[0]
+    except (OverflowError, ValueError):
+        return match.group(0)
+    if (f32_bits & 0x7FFFFFFF) > 0x7F800000:
+        bf16 = ((f32_bits >> 16) | 0x0040) & 0xFFFF
+    else:
+        rounding_bias = 0x7FFF + ((f32_bits >> 16) & 1)
+        bf16 = ((f32_bits + rounding_bias) >> 16) & 0xFFFF
+    bf_val = struct.unpack(">f", struct.pack(">I", bf16 << 16))[0]
+    if d_val == bf_val:
+        return match.group(0)
+    return f"bfloat 0xR{bf16:04X}"
+
+
 def _normalize_f0x_literal(match: re.Match[str]) -> str:
     f32_val = struct.unpack(">f", struct.pack(">I", int(match.group(1), 16)))[0]
     bits = struct.unpack(">Q", struct.pack(">d", f32_val))[0]
     return f"0x{bits:016X}"
 
 
+_UNTYPED_FP_SPECIAL_RE = re.compile(r"(?:^|(?<=[\s\[,(]))([+-](?:inf|qnan))(?=$|[\s,\])}])")
+_LINE_FP_TYPE_RE = re.compile(r"\b(bfloat|half|float|double)\b")
+_FP_SPECIAL_HEX: dict[str, dict[str, str]] = {
+    "bfloat": {
+        "+inf": "0xR7F80",
+        "-inf": "0xRFF80",
+        "+qnan": "0xR7FC0",
+        "-qnan": "0xRFFC0",
+    },
+    "half": {
+        "+inf": "0xH7C00",
+        "-inf": "0xHFC00",
+        "+qnan": "0xH7E00",
+        "-qnan": "0xHFE00",
+    },
+    "float": {
+        "+inf": "0x7FF0000000000000",
+        "-inf": "0xFFF0000000000000",
+        "+qnan": "0x7FF8000000000000",
+        "-qnan": "0xFFF8000000000000",
+    },
+    "double": {
+        "+inf": "0x7FF0000000000000",
+        "-inf": "0xFFF0000000000000",
+        "+qnan": "0x7FF8000000000000",
+        "-qnan": "0xFFF8000000000000",
+    },
+}
+
+
+def _normalize_untyped_fp_specials_line(line: str) -> str:
+    """Replace bare `-inf`/`+inf`/`+qnan`/`-qnan` tokens on typed FP IR lines (e.g. `phi float`)."""
+    if "inf" not in line and "qnan" not in line:
+        return line
+    # Split off trailing comment outside quotes so comments/strings are untouched.
+    in_quotes = False
+    code_end = len(line)
+    for idx, ch in enumerate(line):
+        if ch == '"':
+            in_quotes = not in_quotes
+        elif ch == ";" and not in_quotes:
+            code_end = idx
+            break
+    code_part = line[:code_end]
+    m_ty = _LINE_FP_TYPE_RE.search(code_part)
+    if m_ty is None:
+        return line
+    hex_map = _FP_SPECIAL_HEX[m_ty.group(1)]
+    if '"' not in code_part:
+        replaced = _UNTYPED_FP_SPECIAL_RE.sub(lambda m: hex_map[m.group(1)], code_part)
+        return replaced + line[code_end:]
+    # Only rewrite outside quoted string segments.
+    segs = code_part.split('"')
+    for i in range(0, len(segs), 2):
+        segs[i] = _UNTYPED_FP_SPECIAL_RE.sub(lambda m: hex_map[m.group(1)], segs[i])
+    return '"'.join(segs) + line[code_end:]
+
+
 def normalize_llvm_ir_for_opt22(ir_text: str) -> str:
     """Normalize Modular's LLVM 22 float literal extensions for upstream `opt-22`/`llc-22`.
 
-    Modular's bundled LLVM 22 prints `f0x<8-hex>`, non-exact decimal `float`, and
-    `+qnan`/`-qnan` literals; upstream LLVM 22 expects canonical 16-hex IEEE-754 double
-    encoding for float32/float64 constants.
+    Modular's bundled LLVM 22 prints `f0x<8-hex>`, non-exact decimal `float`/`half`/`bfloat`,
+    `+inf`/`-inf`, and `+qnan`/`-qnan` literals; upstream LLVM 22 expects canonical hex encodings.
     """
     out = _FLOAT_DEC_RE.sub(_normalize_float32_literal, ir_text)
+    out = _HALF_DEC_RE.sub(_normalize_half_literal, out)
+    out = _BFLOAT_DEC_RE.sub(_normalize_bfloat_literal, out)
     out = _FLOAT_F0X_RE.sub(_normalize_f0x_literal, out)
+    out = out.replace("bfloat +qnan", "bfloat 0xR7FC0")
+    out = out.replace("bfloat -qnan", "bfloat 0xRFFC0")
+    out = out.replace("bfloat +inf", "bfloat 0xR7F80")
+    out = out.replace("bfloat -inf", "bfloat 0xRFF80")
+    out = out.replace("half +qnan", "half 0xH7E00")
+    out = out.replace("half -qnan", "half 0xHFE00")
+    out = out.replace("half +inf", "half 0xH7C00")
+    out = out.replace("half -inf", "half 0xHFC00")
     out = out.replace("float +qnan", "float 0x7FF8000000000000")
     out = out.replace("float -qnan", "float 0xFFF8000000000000")
+    out = out.replace("float +inf", "float 0x7FF0000000000000")
+    out = out.replace("float -inf", "float 0xFFF0000000000000")
     out = out.replace("double +qnan", "double 0x7FF8000000000000")
     out = out.replace("double -qnan", "double 0xFFF8000000000000")
+    out = out.replace("double +inf", "double 0x7FF0000000000000")
+    out = out.replace("double -inf", "double 0xFFF0000000000000")
+    if "inf" in out or "qnan" in out:
+        out = "\n".join(_normalize_untyped_fp_specials_line(ln) for ln in out.split("\n"))
     return out
 
 
@@ -143,6 +250,38 @@ _MOVER_CALL_RE = re.compile(
 )
 _MOVER_DECL_RE = re.compile(r'^\s*declare\s+void\s+@(?:"__mover_[^"]*"|__mover_[^\s(]+)\s*\(')
 _ALIGN_TOKEN_RE = re.compile(r"(,\s*align\s+)\d+")
+_NONATOMIC_MEM_INST_RE = re.compile(
+    r"^\s*(?:(?:%\"[^\"]*\"|%[A-Za-z0-9_.$-]+)\s*=\s*)?load\s+(?!atomic\b)|^\s*store\s+(?!atomic\b)"
+)
+
+
+def _inject_mem_align(line: str, new_align: int) -> str | None:
+    """Inject `, align <new_align>` into a non-atomic `load`/`store` lacking an align token."""
+    if _NONATOMIC_MEM_INST_RE.match(line) is None:
+        return None
+    in_quotes = False
+    depth = 0
+    for i, ch in enumerate(line):
+        if ch == '"':
+            in_quotes = not in_quotes
+            continue
+        if in_quotes:
+            continue
+        if ch in "([{<":
+            depth += 1
+        elif ch in ")]}>":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if ch == ";":
+                prefix = line[:i].rstrip()
+                ws = line[len(prefix) : i]
+                return f"{prefix}, align {new_align}{ws}{line[i:]}"
+            if ch == "," and line[i + 1 :].lstrip().startswith("!"):
+                prefix = line[:i].rstrip()
+                return f"{prefix}, align {new_align}{line[i:]}"
+    return f"{line.rstrip()}, align {new_align}"
+
+
 _BR_COND_RE = re.compile(r"^(\s*br\s+i1\s+)([^\s,]+)(,\s*label\s+.*)$")
 _BR_ANY_RE = re.compile(r"^\s*br\s+(?:label\s+|i1\s+)")
 _MCPU_SYNTAX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
@@ -427,6 +566,9 @@ def _rewrite_mover_marker_call(
             "__mover_requires_disjoint_slices",
             "__mover_prove_disjoint_slices",
             "__mover_prove_bank_conflict_free",
+            "__mover_prove_race_free",
+            "__mover_prove_mma_fragment_layout",
+            "__mover_prove_tma_swizzle_box",
             "__mover_requires_isfinite",
             "__mover_prove_isfinite",
             "__mover_ensures_isfinite",
@@ -849,6 +991,11 @@ def lower_llvm_ir(
             if count == 1:
                 out_lines[idx] = rewritten
                 stats.mem_aligns_upgraded += 1
+            else:
+                injected = _inject_mem_align(line, new_align)
+                if injected is not None:
+                    out_lines[idx] = injected
+                    stats.mem_aligns_upgraded += 1
 
         # 2b) Attach `!alias.scope` / `!noalias` metadata for proven disjoint slice scopes.
         if ir_line in fn_alias_scopes or ir_line in fn_noalias_scopes:

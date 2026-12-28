@@ -1,0 +1,237 @@
+{
+  "gpu": "Tesla T4",
+  "ptx_target_sm": "sm_75",
+  "detected_gpu_sm": "sm_75",
+  "kernels": {
+    "01_rope_ragged_patched": {
+      "function": "rope_ragged_patched",
+      "family": "Family 5 (RoPE)",
+      "upstream_ref": "nn/rope.mojo",
+      "variants": {
+        "off": {
+          "median_us": 805.503,
+          "speedup_vs_off": 1.0,
+          "ptxas": {
+            "regs": 61,
+            "spill_bytes": 0,
+            "stack_bytes": 0
+          },
+          "parity": {
+            "max_abs_diff_vs_off": 0.0,
+            "max_abs_diff_vs_ref": 0.015625
+          }
+        },
+        "assume": {
+          "median_us": 435.272,
+          "speedup_vs_off": 1.8506,
+          "ptxas": {
+            "regs": 59,
+            "spill_bytes": 0,
+            "stack_bytes": 0
+          },
+          "parity": {
+            "max_abs_diff_vs_off": 0.0,
+            "max_abs_diff_vs_ref": 0.015625
+          }
+        },
+        "lower_auto": {
+          "median_us": 147.685,
+          "speedup_vs_off": 5.4542,
+          "ptxas": {
+            "regs": 28,
+            "spill_bytes": 0,
+            "stack_bytes": 0
+          },
+          "parity": {
+            "max_abs_diff_vs_off": 0.0,
+            "max_abs_diff_vs_ref": 0.015625
+          }
+        }
+      }
+    },
+    "02_kv_cache_gather_patched": {
+      "function": "kv_cache_gather_ragged_patched",
+      "family": "Family 1 (KV-Cache)",
+      "upstream_ref": "nn/kv_cache_gather.mojo",
+      "variants": {
+        "off": {
+          "median_us": 120.85,
+          "speedup_vs_off": 1.0,
+          "ptxas": {
+            "regs": 48,
+            "spill_bytes": 0,
+            "stack_bytes": 0
+          },
+          "parity": {
+            "max_abs_diff_vs_off": 0.0,
+            "max_abs_diff_vs_ref": 0.0
+          }
+        },
+        "assume": {
+          "median_us": 46.604,
+          "speedup_vs_off": 2.5932,
+          "ptxas": {
+            "regs": 16,
+            "spill_bytes": 0,
+            "stack_bytes": 0
+          },
+          "parity": {
+            "max_abs_diff_vs_off": 0.0,
+            "max_abs_diff_vs_ref": 0.0
+          }
+        },
+        "lower_auto": {
+          "median_us": 46.671,
+          "speedup_vs_off": 2.5894,
+          "ptxas": {
+            "regs": 16,
+            "spill_bytes": 0,
+            "stack_bytes": 0
+          },
+          "parity": {
+            "max_abs_diff_vs_off": 0.0,
+            "max_abs_diff_vs_ref": 0.0
+          }
+        }
+      }
+    },
+    "03_scaled_fp8_quant_patched": {
+      "function": "scaled_fp8_quant_patched",
+      "family": "Family 3 (Quant/FP8)",
+      "upstream_ref": "linalg/fp8_quantization.mojo",
+      "variants": {
+        "off": {
+          "median_us": 328.499,
+          "speedup_vs_off": 1.0,
+          "ptxas": {
+            "regs": 36,
+            "spill_bytes": 0,
+            "stack_bytes": 0
+          },
+          "parity": {
+            "max_abs_diff_vs_off": 0.0,
+            "max_abs_diff_vs_ref": 1.0
+          }
+        },
+        "assume": {
+          "median_us": 293.443,
+          "speedup_vs_off": 1.1195,
+          "ptxas": {
+            "regs": 51,
+            "spill_bytes": 0,
+            "stack_bytes": 0
+          },
+          "parity": {
+            "max_abs_diff_vs_off": 0.0,
+            "max_abs_diff_vs_ref": 1.0
+          }
+        },
+        "lower_auto": {
+          "median_us": 267.059,
+          "speedup_vs_off": 1.2301,
+          "ptxas": {
+            "regs": 38,
+            "spill_bytes": 0,
+            "stack_bytes": 0
+          },
+          "parity": {
+            "max_abs_diff_vs_off": 0.0,
+            "max_abs_diff_vs_ref": 1.0
+          }
+        }
+      }
+    },
+    "04_softmax_split_partial_patched": {
+      "function": "softmax_split_partial_patched",
+      "family": "Family 4 (Softmax)",
+      "upstream_ref": "nn/softmax.mojo",
+      "variants": {
+        "off": {
+          "median_us": 957.925,
+          "speedup_vs_off": 1.0,
+          "ptxas": {
+            "regs": 28,
+            "spill_bytes": 0,
+            "stack_bytes": 0
+          },
+          "parity": {
+            "max_abs_diff_vs_off": 0.0,
+            "max_abs_diff_vs_ref": 3.0517578125e-05
+          }
+        },
+        "assume": {
+          "median_us": 850.719,
+          "speedup_vs_off": 1.126,
+          "ptxas": {
+            "regs": 24,
+            "spill_bytes": 0,
+            "stack_bytes": 0
+          },
+          "parity": {
+            "max_abs_diff_vs_off": 0.0,
+            "max_abs_diff_vs_ref": 3.0517578125e-05
+          }
+        },
+        "lower_auto": {
+          "median_us": 642.909,
+          "speedup_vs_off": 1.49,
+          "ptxas": {
+            "regs": 21,
+            "spill_bytes": 0,
+            "stack_bytes": 0
+          },
+          "parity": {
+            "max_abs_diff_vs_off": 0.0,
+            "max_abs_diff_vs_ref": 3.0517578125e-05
+          }
+        }
+      }
+    },
+    "05_topk_bitonic_patched": {
+      "function": "topk_bitonic_patched",
+      "family": "Family 2 (MoE/TopK)",
+      "upstream_ref": "nn/topk_per_row.mojo",
+      "variants": {
+        "off": {
+          "median_us": 746.725,
+          "speedup_vs_off": 1.0,
+          "ptxas": {
+            "regs": 31,
+            "spill_bytes": 0,
+            "stack_bytes": 0
+          },
+          "parity": {
+            "max_abs_diff_vs_off": 0.0,
+            "max_abs_diff_vs_ref": 0.0
+          }
+        },
+        "assume": {
+          "median_us": 450.145,
+          "speedup_vs_off": 1.6589,
+          "ptxas": {
+            "regs": 37,
+            "spill_bytes": 0,
+            "stack_bytes": 0
+          },
+          "parity": {
+            "max_abs_diff_vs_off": 0.0,
+            "max_abs_diff_vs_ref": 0.0
+          }
+        },
+        "lower_auto": {
+          "median_us": 419.361,
+          "speedup_vs_off": 1.7806,
+          "ptxas": {
+            "regs": 47,
+            "spill_bytes": 0,
+            "stack_bytes": 0
+          },
+          "parity": {
+            "max_abs_diff_vs_off": 0.0,
+            "max_abs_diff_vs_ref": 0.0
+          }
+        }
+      }
+    }
+  }
+}

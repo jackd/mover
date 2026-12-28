@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import os
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -342,6 +344,7 @@ def audit_file(
     deny_warnings: bool = False,
     include_suggest: bool = True,
     cache: VerificationCache | None = None,
+    _z3_lock: threading.Lock | None = None,
 ) -> AuditFileResult:
     """Compile, verify, and (optionally) suggest contracts for a single `.mojo` file."""
     src_abs = source.resolve()
@@ -388,39 +391,47 @@ def audit_file(
                     desugar=desugar_res,
                 )
 
-            v_report = verify_module(
-                vir_module,
-                timeout_ms=timeout_ms,
-                collect_facts=include_suggest,
-                cache=cache,
-            )
-            if desugar_res is None:
-                _append_unparsed_comment_warnings(v_report, src_abs)
-
-            sugs: list[AuditSuggestionItem] = []
-            if include_suggest:
-                sug_report = suggest_contracts_for_module(
+            def _run_verify_and_suggest() -> tuple[Any, list[AuditSuggestionItem]]:
+                vr = verify_module(
                     vir_module,
-                    source_file=str(src_abs),
                     timeout_ms=timeout_ms,
-                    report=v_report,
+                    collect_facts=include_suggest,
+                    cache=cache,
                 )
-                for s in sug_report.suggestions:
-                    sugs.append(
-                        AuditSuggestionItem(
-                            file=rel_path,
-                            category=s.category,
-                            impact=s.impact,
-                            function=s.function,
-                            line=s.loc.line if s.loc is not None else None,
-                            ir_line=s.ir_line,
-                            contract_comment=s.contract_comment,
-                            contract_mojo=s.contract_mojo,
-                            reason=s.reason,
-                            expected_unlock=s.expected_unlock,
-                            trust_note=s.trust_note,
-                        )
+                if desugar_res is None:
+                    _append_unparsed_comment_warnings(vr, src_abs)
+
+                sug_items: list[AuditSuggestionItem] = []
+                if include_suggest:
+                    sug_report = suggest_contracts_for_module(
+                        vir_module,
+                        source_file=str(src_abs),
+                        timeout_ms=timeout_ms,
+                        report=vr,
                     )
+                    for s in sug_report.suggestions:
+                        sug_items.append(
+                            AuditSuggestionItem(
+                                file=rel_path,
+                                category=s.category,
+                                impact=s.impact,
+                                function=s.function,
+                                line=s.loc.line if s.loc is not None else None,
+                                ir_line=s.ir_line,
+                                contract_comment=s.contract_comment,
+                                contract_mojo=s.contract_mojo,
+                                reason=s.reason,
+                                expected_unlock=s.expected_unlock,
+                                trust_note=s.trust_note,
+                            )
+                        )
+                return vr, sug_items
+
+            if _z3_lock is not None:
+                with _z3_lock:
+                    v_report, sugs = _run_verify_and_suggest()
+            else:
+                v_report, sugs = _run_verify_and_suggest()
 
         violations = v_report.policy_violations(
             forbid_axioms=forbid_axioms, deny_warnings=deny_warnings
@@ -486,9 +497,10 @@ def audit_directory(
     results: list[AuditFileResult] = []
     total_hits = 0
     total_misses = 0
-    for fpath in files:
+
+    def _audit_one(fpath: Path, lock: threading.Lock | None) -> AuditFileResult:
         disp = fpath.relative_to(root_abs).as_posix() if root_abs.is_dir() else fpath.name
-        res = audit_file(
+        return audit_file(
             fpath,
             display_path=disp,
             include_dirs=include_dirs,
@@ -500,8 +512,17 @@ def audit_directory(
             deny_warnings=deny_warnings,
             include_suggest=include_suggest,
             cache=z3_cache,
+            _z3_lock=lock,
         )
-        results.append(res)
+
+    if len(files) > 1:
+        z3_lock = threading.Lock()
+        with ThreadPoolExecutor(max_workers=min(3, len(files))) as pool:
+            results = list(pool.map(lambda fp: _audit_one(fp, z3_lock), files))
+    elif files:
+        results = [_audit_one(files[0], None)]
+
+    for res in results:
         total_hits += res.cache_hits
         total_misses += res.cache_misses
 

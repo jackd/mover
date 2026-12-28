@@ -56,6 +56,7 @@ from mover.vir import (
     SourceLoc,
     UnknownInst,
     VIRFunction,
+    VIRType,
 )
 
 FPSign = Literal["any", "nonneg", "pos", "nonzero"]
@@ -241,12 +242,45 @@ _STORE_RE = re.compile(
 _ANY_STORE_PTR_RE = re.compile(
     r"\bstore\b[^,]*,\s*ptr(?:\s+addrspace\(\d+\))?\s+(%(?:\"[^\"]*\"|[A-Za-z0-9_.$-]+))"
 )
+_PACKED_INT_STORE_RE = re.compile(
+    r"\bstore\s+(?:(?:atomic|volatile)\s+)*"
+    r"(i\d+|<\s*\d+\s*x\s*i\d+\s*>)\s+"
+    r"(%(?:\"[^\"]*\"|[A-Za-z0-9_.$-]+))\s*,\s*"
+    r"ptr(?:\s+addrspace\(\d+\))?\s+(%(?:\"[^\"]*\"|[A-Za-z0-9_.$-]+))"
+)
+_INT_VEC_TY_RE = re.compile(r"^<\s*(\d+)\s*x\s*i(\d+)\s*>$")
 
 
 def _fp_scalar_elem_type(raw_ty: str) -> str | None:
     """Return the scalar FP element type (`half`/`bfloat`/`float`/`double`) or None."""
     m = _FP_SCALAR_TY_RE.search(raw_ty)
     return m.group(1) if m is not None else None
+
+
+def _type_total_bits(ty: VIRType) -> int | None:
+    """Return total bitwidth for scalar/vector int or float types, else None."""
+    if ty.kind in ("int", "float") and ty.bits > 0 and ty.vec_lanes > 0:
+        return ty.bits * ty.vec_lanes
+    m = _INT_VEC_TY_RE.match(ty.raw.strip())
+    if m is not None:
+        lanes, bits = int(m.group(1)), int(m.group(2))
+        if lanes > 0 and bits > 0:
+            return lanes * bits
+    return None
+
+
+def _raw_int_type_bits(raw_ty: str) -> int | None:
+    """Return total bitwidth for a raw LLVM int or int-vector type string, else None."""
+    s = raw_ty.strip()
+    if s.startswith("i") and s[1:].isdigit():
+        b = int(s[1:])
+        return b if b > 0 else None
+    m = _INT_VEC_TY_RE.match(s)
+    if m is not None:
+        lanes, bits = int(m.group(1)), int(m.group(2))
+        if lanes > 0 and bits > 0:
+            return lanes * bits
+    return None
 
 
 _INSERTELEMENT_LANE0_RE = re.compile(
@@ -292,6 +326,23 @@ _PURE_LLVM_INTRINSIC_PREFIXES: tuple[str, ...] = (
     "llvm.nvvm.lg2.approx.",
     "llvm.nvvm.rcp.approx.",
     "llvm.nvvm.read.ptx.sreg.",
+    "llvm.nvvm.fma.",
+    "llvm.nvvm.add.",
+    "llvm.nvvm.mul.",
+    "llvm.nvvm.div.",
+    "llvm.nvvm.sqrt.",
+    "llvm.nvvm.rsqrt.",
+    "llvm.nvvm.fabs.",
+    "llvm.nvvm.fmax.",
+    "llvm.nvvm.fmin.",
+    "llvm.nvvm.sin.",
+    "llvm.nvvm.cos.",
+    "llvm.nvvm.tanh.",
+    "llvm.nvvm.d2f.",
+    "llvm.nvvm.f2h.",
+    "llvm.nvvm.ff2bf16x2.",
+    "llvm.nvvm.ff2f16x2.",
+    "llvm.nvvm.f2bf16.",
     "llvm.vector.splice.",
     "llvm.vector.reduce.",
     "llvm.bitreverse.",
@@ -315,33 +366,54 @@ def _build_def_map(fn: VIRFunction) -> dict[str, Instruction]:
 
 
 def _trace_ptr_root(ssa: str, def_map: dict[str, Instruction], *, max_depth: int = 16) -> str:
-    """Trace a pointer SSA value back through GEP / casts / Span extractvalue to its root."""
+    """Trace a pointer SSA value back through GEP / casts / aggregate extractvalue to its root."""
     cur = normalize_local_ssa_name(ssa)
-    seen: set[str] = set()
+    path: tuple[int, ...] = ()
+    seen: set[tuple[str, tuple[int, ...]]] = set()
     for _ in range(max_depth):
-        if cur in seen:
+        state = (cur, path)
+        if state in seen:
             break
-        seen.add(cur)
+        seen.add(state)
         inst = def_map.get(cur)
         if inst is None:
             break
-        if isinstance(inst, GepInst) and inst.base.var:
+        if not path and isinstance(inst, GepInst) and inst.base.var:
             cur = normalize_local_ssa_name(inst.base.var)
             continue
-        if isinstance(inst, CastInst) and inst.op in ("addrspacecast", "bitcast") and inst.val.var:
+        if (
+            not path
+            and isinstance(inst, CastInst)
+            and inst.op in ("addrspacecast", "bitcast")
+            and inst.val.var
+        ):
             cur = normalize_local_ssa_name(inst.val.var)
             continue
-        if isinstance(inst, ExtractValueInst) and inst.indices == (0,) and inst.agg.var:
+        if isinstance(inst, ExtractValueInst) and inst.agg.var:
+            path = (*inst.indices, *path)
             cur = normalize_local_ssa_name(inst.agg.var)
             continue
         if isinstance(inst, InsertValueInst):
-            if inst.indices == (0,) and inst.val.var:
-                cur = normalize_local_ssa_name(inst.val.var)
-                continue
-            if inst.indices != (0,) and inst.agg.var:
-                cur = normalize_local_ssa_name(inst.agg.var)
-                continue
-        if isinstance(inst, PhiInst) and inst.incoming:
+            if not path:
+                if inst.indices == (0,) and inst.val.var:
+                    cur = normalize_local_ssa_name(inst.val.var)
+                    continue
+                if inst.indices != (0,) and inst.agg.var:
+                    cur = normalize_local_ssa_name(inst.agg.var)
+                    continue
+            else:
+                n_idx = len(inst.indices)
+                if path[:n_idx] == inst.indices:
+                    if inst.val.var:
+                        path = path[n_idx:]
+                        cur = normalize_local_ssa_name(inst.val.var)
+                        continue
+                    break
+                if inst.indices[: len(path)] != path and inst.agg.var:
+                    cur = normalize_local_ssa_name(inst.agg.var)
+                    continue
+                break
+        if not path and isinstance(inst, PhiInst) and inst.incoming:
             roots: set[str] = set()
             ok = True
             for op, _pred in inst.incoming:
@@ -349,13 +421,15 @@ def _trace_ptr_root(ssa: str, def_map: dict[str, Instruction], *, max_depth: int
                     ok = False
                     break
                 r = normalize_local_ssa_name(op.var)
-                if r not in seen:
+                if (r, ()) not in seen:
                     roots.add(_trace_ptr_root(r, def_map, max_depth=max_depth - 1))
             if ok and len(roots) == 1:
                 return next(iter(roots))
             break
         break
-    return cur
+    if not path or all(i == 0 for i in path):
+        return cur
+    return f"{cur}#{'.'.join(str(i) for i in path)}"
 
 
 def _strip_lhs(raw: str) -> str:
@@ -772,7 +846,18 @@ def _transfer_fp_intrinsic(
 ) -> tuple[FPState, tuple[str, ...]]:
     """Sound IEEE-754 transfer function for recognized FP intrinsics."""
     name = inst.name
-    if name in ("fp_maxnum", "fp_minnum", "fp_maximum", "fp_minimum") and len(inst.args) == 2:
+    if (
+        name
+        in (
+            "fp_maxnum",
+            "fp_minnum",
+            "fp_maximum",
+            "fp_minimum",
+            "fp_maxnum_ftz",
+            "fp_minnum_ftz",
+        )
+        and len(inst.args) == 2
+    ):
         a = _eval_operand(inst.args[0], val_env)
         b = _eval_operand(inst.args[1], val_env)
         flags: list[str] = []
@@ -780,7 +865,15 @@ def _transfer_fp_intrinsic(
             flags.append("nnan")
         if a.no_inf and b.no_inf:
             flags.append("ninf")
-        return join_fp_state(a, b), tuple(flags)
+        out = join_fp_state(a, b)
+        if name.endswith("_ftz"):
+            # Under PTX FTZ, subnormals flush to +/-0.0, so `pos` -> `nonneg`
+            # and `nonzero` -> `any`.
+            ftz_sign: FPSign = (
+                "nonneg" if out.sign == "pos" else ("any" if out.sign == "nonzero" else out.sign)
+            )
+            out = FPState(out.no_nan, out.no_inf, ftz_sign)
+        return out, tuple(flags)
 
     if name in ("fp_reduce_fmax", "fp_reduce_fmin") and len(inst.args) == 1:
         a = _eval_operand(inst.args[0], val_env)
@@ -791,9 +884,13 @@ def _transfer_fp_intrinsic(
             flags.append("ninf")
         return a, tuple(flags)
 
-    if name == "fp_fabs" and len(inst.args) == 1:
+    if name in ("fp_fabs", "fp_fabs_ftz") and len(inst.args) == 1:
         a = _eval_operand(inst.args[0], val_env)
-        out_sign: FPSign = "pos" if a.is_nonzero else ("nonneg" if a.no_nan else "any")
+        if name == "fp_fabs_ftz":
+            # Under PTX FTZ, subnormals flush to +0.0, so fabs_ftz is at most `nonneg`.
+            out_sign: FPSign = "nonneg" if a.no_nan else "any"
+        else:
+            out_sign = "pos" if a.is_nonzero else ("nonneg" if a.no_nan else "any")
         flags = []
         if a.no_nan:
             flags.append("nnan")
@@ -809,6 +906,42 @@ def _transfer_fp_intrinsic(
             if a.no_inf:
                 flags.append("ninf")
             return FPState(True, a.no_inf, out_sign), tuple(flags)
+        return TOP, ()
+
+    if name == "fp_sqrt_ftz" and len(inst.args) == 1:
+        a = _eval_operand(inst.args[0], val_env)
+        if a.no_nan and a.is_nonneg:
+            # Under PTX FTZ (Flush-To-Zero), positive subnormals flush to +0.0 before sqrt,
+            # so sqrt_ftz of a strictly positive value can be +0.0 (`nonneg`, never `pos`).
+            flags = ["nnan"]
+            if a.no_inf:
+                flags.append("ninf")
+            return FPState(True, a.no_inf, "nonneg"), tuple(flags)
+        return TOP, ()
+
+    if name in ("fp_fma", "fp_fma_ftz") and len(inst.args) == 3:
+        a = _eval_operand(inst.args[0], val_env)
+        b = _eval_operand(inst.args[1], val_env)
+        c = _eval_operand(inst.args[2], val_env)
+        if a.is_finite and b.is_finite and c.is_finite:
+            if name == "fp_fma_ftz":
+                # Under PTX FTZ, positive subnormals flush to +0.0, so fma_ftz
+                # never produces strictly positive (`pos`), at most `nonneg`.
+                out_sign = "nonneg" if (a.is_nonneg and b.is_nonneg and c.is_nonneg) else "any"
+            else:
+                out_sign = (
+                    "pos"
+                    if (a.is_nonneg and b.is_nonneg and c.is_pos)
+                    else ("nonneg" if (a.is_nonneg and b.is_nonneg and c.is_nonneg) else "any")
+                )
+            return FPState(True, False, out_sign), ("nnan",)
+        return TOP, ()
+
+    if name == "fp_exp" and len(inst.args) == 1:
+        a = _eval_operand(inst.args[0], val_env)
+        if a.no_nan:
+            # exp(-Inf) = +0.0, exp(+Inf) = +Inf, neither is NaN; can overflow to +Inf.
+            return FPState(True, False, "nonneg"), ("nnan",)
         return TOP, ()
 
     if name == "fp_rsqrt_ftz" and len(inst.args) == 1:
@@ -960,6 +1093,7 @@ def analyze_function_fp(
     gpu_launch_sites: dict[int, list[tuple[str, tuple[Operand, ...]]]] | None = None,
     query_int_sign: IntSignQuery | None = None,
     norm_loc: Callable[[SourceLoc | None], SourceLoc | None] | None = None,
+    infer_return_ensures: bool = False,
 ) -> FPAnalysisResult:
     """Run sound IEEE-754 abstract interpretation on `fn`.
 
@@ -1055,15 +1189,30 @@ def analyze_function_fp(
         ptr_ty = dict(in_ptr_ty)
         disjoint_env = set(in_disjoint)
         splat_lane0: dict[str, FPState] = {}
+        packed_int_loads: dict[str, tuple[str, FPState, str | None, int]] = {}
+        packed_fp_bits: dict[str, tuple[FPState, str, int]] = {}
 
         def _are_disjoint(r1: str, r2: str) -> bool:
             return r1 != r2 and (r1, r2) in disjoint_env
 
+        def _pin_packed_loads_ty(root: str, elem_ty: str) -> None:
+            for k, (r, st, s_ty, bits) in list(packed_int_loads.items()):
+                if r == root:
+                    if s_ty is None:
+                        packed_int_loads[k] = (r, st, elem_ty, bits)
+                    elif s_ty != elem_ty:
+                        packed_int_loads.pop(k, None)
+
         def _invalidate_ptr_root(root: str) -> None:
+            cur_ty = ptr_ty.get(root)
+            if cur_ty is not None:
+                _pin_packed_loads_ty(root, cur_ty)
             ptr_env.pop(root, None)
             ptr_ty.pop(root, None)
 
         def _clear_ptr_env() -> None:
+            for r, cur_ty in list(ptr_ty.items()):
+                _pin_packed_loads_ty(r, cur_ty)
             ptr_env.clear()
             ptr_ty.clear()
 
@@ -1236,9 +1385,86 @@ def analyze_function_fp(
                 continue
 
             if isinstance(inst, CastInst):
+                dest = normalize_local_ssa_name(inst.dest)
+                if inst.op == "bitcast":
+                    src_bits = _type_total_bits(inst.src_ty)
+                    dst_bits = _type_total_bits(inst.dst_ty)
+                    if src_bits is not None and dst_bits is not None and src_bits == dst_bits:
+                        if inst.src_ty.kind == "float" and inst.dst_ty.kind != "float":
+                            st = _eval_operand(inst.val, val_env)
+                            elem_ty = _fp_scalar_elem_type(inst.src_ty.raw)
+                            if st != TOP and elem_ty is not None:
+                                packed_fp_bits[dest] = (st, elem_ty, dst_bits)
+                            else:
+                                packed_fp_bits.pop(dest, None)
+                            packed_int_loads.pop(dest, None)
+                        elif inst.src_ty.kind != "float" and inst.dst_ty.kind == "float":
+                            dst_elem = _fp_scalar_elem_type(inst.dst_ty.raw)
+                            out_st = TOP
+                            if dst_elem is not None and inst.val.var is not None:
+                                src_var = normalize_local_ssa_name(inst.val.var)
+                                if src_var in packed_fp_bits:
+                                    fp_st, fp_elem, fp_bits = packed_fp_bits[src_var]
+                                    if fp_bits == dst_bits and fp_elem == dst_elem:
+                                        out_st = fp_st
+                                elif src_var in packed_int_loads:
+                                    root, snap_st, snap_ty, load_bits = packed_int_loads[src_var]
+                                    if load_bits == dst_bits:
+                                        cur_ptr_ty = ptr_ty.get(root)
+                                        if (snap_ty is not None and snap_ty != dst_elem) or (
+                                            cur_ptr_ty is not None and cur_ptr_ty != dst_elem
+                                        ):
+                                            _invalidate_ptr_root(root)
+                                            out_st = TOP
+                                        else:
+                                            if root in ptr_env:
+                                                ptr_ty[root] = dst_elem
+                                            _pin_packed_loads_ty(root, dst_elem)
+                                            out_st = snap_st
+                            if out_st != TOP:
+                                val_env[dest] = out_st
+                            else:
+                                val_env.pop(dest, None)
+                        elif inst.src_ty.kind == "float" and inst.dst_ty.kind == "float":
+                            src_elem = _fp_scalar_elem_type(inst.src_ty.raw)
+                            dst_elem = _fp_scalar_elem_type(inst.dst_ty.raw)
+                            if src_elem is not None and src_elem == dst_elem:
+                                out_st = _eval_operand(inst.val, val_env)
+                            else:
+                                out_st = TOP
+                            if out_st != TOP:
+                                val_env[dest] = out_st
+                            else:
+                                val_env.pop(dest, None)
+                        else:
+                            if inst.val.var is not None:
+                                src_var = normalize_local_ssa_name(inst.val.var)
+                                if (
+                                    src_var in packed_fp_bits
+                                    and packed_fp_bits[src_var][2] == dst_bits
+                                ):
+                                    packed_fp_bits[dest] = packed_fp_bits[src_var]
+                                else:
+                                    packed_fp_bits.pop(dest, None)
+                                if (
+                                    src_var in packed_int_loads
+                                    and packed_int_loads[src_var][3] == dst_bits
+                                ):
+                                    packed_int_loads[dest] = packed_int_loads[src_var]
+                                else:
+                                    packed_int_loads.pop(dest, None)
+                            else:
+                                packed_fp_bits.pop(dest, None)
+                                packed_int_loads.pop(dest, None)
+                    else:
+                        if inst.dst_ty.kind == "float":
+                            val_env.pop(dest, None)
+                        else:
+                            packed_fp_bits.pop(dest, None)
+                            packed_int_loads.pop(dest, None)
+                    continue
                 if inst.dst_ty.kind == "float":
                     out_st = _transfer_cast(inst, val_env, query_int_sign)
-                    dest = normalize_local_ssa_name(inst.dest)
                     if out_st != TOP:
                         val_env[dest] = out_st
                     else:
@@ -1443,6 +1669,7 @@ def analyze_function_fp(
                                 val_env.pop(dest, None)
                             else:
                                 ptr_ty[root] = ld_elem_ty
+                                _pin_packed_loads_ty(root, ld_elem_ty)
                                 st = ptr_env[root]
                                 if st != TOP:
                                     val_env[dest] = st
@@ -1450,6 +1677,28 @@ def analyze_function_fp(
                                     val_env.pop(dest, None)
                         else:
                             val_env.pop(dest, None)
+                    continue
+
+                # Packed integer load (`i16`/`i32`/`i64`/`i128`/`<N x iM>`) from a tracked
+                # FP pointer root: snapshot state at load time for subsequent `bitcast`.
+                if inst.dest is not None and inst.ty.kind != "float" and rhs.startswith("load"):
+                    load_bits = _type_total_bits(inst.ty)
+                    m_ld = _FP_LOAD_PTR_RE.search(rhs)
+                    dest = normalize_local_ssa_name(inst.dest)
+                    if load_bits is not None and m_ld is not None:
+                        root = _trace_ptr_root(m_ld.group(1), def_map)
+                        if root in ptr_env and ptr_env[root] != TOP:
+                            packed_int_loads[dest] = (
+                                root,
+                                ptr_env[root],
+                                ptr_ty.get(root),
+                                load_bits,
+                            )
+                        else:
+                            packed_int_loads.pop(dest, None)
+                    else:
+                        packed_int_loads.pop(dest, None)
+                    packed_fp_bits.pop(dest, None)
                     continue
 
                 # SIMD splat / extractelement propagation (sound lane tracking).
@@ -1499,24 +1748,59 @@ def analyze_function_fp(
                                     prev_ty is not None and prev_ty != st_elem_ty
                                 ):
                                     # Mixed-width FP store type-punning: invalidate `ptr_env`.
+                                    if st_elem_ty is not None:
+                                        _pin_packed_loads_ty(root, st_elem_ty)
                                     _invalidate_ptr_root(root)
                                 else:
                                     merged = join_fp_state(ptr_env[root], stored_st)
                                     if merged == TOP:
+                                        _pin_packed_loads_ty(root, st_elem_ty)
                                         _invalidate_ptr_root(root)
                                     else:
                                         ptr_env[root] = merged
                                         ptr_ty[root] = st_elem_ty
+                                        _pin_packed_loads_ty(root, st_elem_ty)
                     else:
-                        m_any_st = _ANY_STORE_PTR_RE.search(rhs)
-                        if m_any_st is not None:
-                            dst_root = _trace_ptr_root(m_any_st.group(1), def_map)
+                        m_pk_st = _PACKED_INT_STORE_RE.search(rhs)
+                        pk_info: tuple[FPState, str, int] | None = None
+                        if m_pk_st is not None:
+                            pk_ty_bits = _raw_int_type_bits(m_pk_st.group(1))
+                            pk_val_var = normalize_local_ssa_name(m_pk_st.group(2))
+                            cand = packed_fp_bits.get(pk_val_var)
+                            if (
+                                cand is not None
+                                and pk_ty_bits is not None
+                                and cand[2] == pk_ty_bits
+                            ):
+                                pk_info = cand
+                        if m_pk_st is not None and pk_info is not None:
+                            stored_st, st_elem_ty, _pk_bits = pk_info
+                            dst_root = _trace_ptr_root(m_pk_st.group(3), def_map)
                             for root in list(ptr_env):
                                 if not _are_disjoint(root, dst_root):
-                                    _invalidate_ptr_root(root)
+                                    prev_ty = ptr_ty.get(root)
+                                    if prev_ty is not None and prev_ty != st_elem_ty:
+                                        _pin_packed_loads_ty(root, st_elem_ty)
+                                        _invalidate_ptr_root(root)
+                                    else:
+                                        merged = join_fp_state(ptr_env[root], stored_st)
+                                        if merged == TOP:
+                                            _pin_packed_loads_ty(root, st_elem_ty)
+                                            _invalidate_ptr_root(root)
+                                        else:
+                                            ptr_env[root] = merged
+                                            ptr_ty[root] = st_elem_ty
+                                            _pin_packed_loads_ty(root, st_elem_ty)
                         else:
-                            # Unparsed store: conservatively invalidate all tracked pointers.
-                            _clear_ptr_env()
+                            m_any_st = _ANY_STORE_PTR_RE.search(rhs)
+                            if m_any_st is not None:
+                                dst_root = _trace_ptr_root(m_any_st.group(1), def_map)
+                                for root in list(ptr_env):
+                                    if not _are_disjoint(root, dst_root):
+                                        _invalidate_ptr_root(root)
+                            else:
+                                # Unparsed store: conservatively invalidate all tracked pointers.
+                                _clear_ptr_env()
                     continue
 
                 # Indirect calls, invoke, callbr, or atomic RMW/cmpxchg can mutate aliased memory.
@@ -1708,11 +1992,13 @@ def analyze_function_fp(
     # Extract verified interprocedural FP postcondition summary by joining across
     # EVERY reachable `RetTerm` block (fail-closed if any return path lacks the fact
     # or any FP obligation in `fn` failed).
-    if saw_any_ensures and all(ob.status == "PROVEN" for ob in result.obligations):
+    if (saw_any_ensures or infer_return_ensures) and all(
+        ob.status == "PROVEN" for ob in result.obligations
+    ):
         ret_blocks = [lbl for lbl in rpo if isinstance(bmap[lbl].terminator, RetTerm)]
         if ret_blocks:
             ret_val_state: FPState = TOP
-            if has_val_ensures and fn.ret_ty.kind == "float":
+            if (has_val_ensures or infer_return_ensures) and fn.ret_ty.kind == "float":
                 val_states: list[FPState] = []
                 for lbl in ret_blocks:
                     term = bmap[lbl].terminator
