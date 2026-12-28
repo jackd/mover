@@ -144,32 +144,33 @@
 
 ---
 
-## Phase 5: GPU Correctness Verification, Host→GPU Proofs & Agent Scale *(Planned)*
+## Phase 5: GPU Correctness Verification, Host→GPU Proofs & Agent Scale *(Complete — Live GPU Execution Benchmarks Deferred)*
 
 **Goal:** Extend `mover` beyond compiler hints into high-value GPU safety/performance verification that no existing Mojo/CUDA compiler performs statically, close the host→GPU trust boundary, and make iterative agent verification fast across multi-file kernel codebases.
 
-### Planned Deliverables
-1. **Static GPU Correctness & Performance Proofs (Zero-Cost Static Bug-Finding):**
-   - **Divergent-barrier deadlock detection (`[ERROR: DIVERGENT_BARRIER]`):** Extend `src/mover/divergence.py` to flag any `barrier()` / `syncwarp()` (`@llvm.nvvm.barrier.*`) reached under a thread-divergent path condition.
-   - **Shared-memory bank-conflict verification (`prove_bank_conflict_free`):** Reuse `mover`'s `ptr addrspace(3)` symbolic address model to run a 2-thread Z3 query (`∀ tid1 != tid2` in a 32-thread warp, `(addr(tid1)/4) % 32 != (addr(tid2)/4) % 32`), returning an explicit colliding `(tid1, tid2)` counterexample when a swizzle has bank conflicts.
-   - **Hopper/Blackwell (`sm_90a` / `sm_100`) async-copy & TMA invariants:** Verify 16B/128B `cp.async`/TMA tile alignment and pairwise non-overlap of multi-stage ping-pong shared-memory buffers (`stage 0` vs. `stage 1`).
-2. **End-to-End Host → GPU Launch Verification & Multi-Versioning:**
-   - **Host-to-GPU launch contract checking:** Verify `ctx.enqueue_function[kernel](..., grid_dim=..., block_dim=...)` call sites against the target GPU kernel's `requires(...)` (`block_dim` → `bdim`, `grid_dim` → `gdim`, host buffer alignment/shapes), eliminating boundary axioms between Mojo host dispatchers and GPU kernels.
-   - **Verified runtime fast-path multi-versioning:** Support single-source kernels with an explicit runtime guard (`if Int(p) % 16 == 0 and cols % 4 == 0:`) where Z3 proves the fast branch satisfies all `verified_*` intrinsics with zero axioms and a safe fallback for unaligned/odd shapes.
-3. **Targeted Verified Mojo-Level Intrinsics & Interprocedural Coverage:**
-   - **`verified_inbounds_load` / `verified_inbounds_store` (or `verified_unreachable`):** Prove `0 <= idx < len` (or unreachable bounds-check branch) in `verify` mode and lower to zero-bounds-check access in native `mojo build -O3` (`assume` mode) for `gather`, `moe`, and checked `TileTensor`/`Span` indexing.
-   - **Interprocedural pointer & float summaries:** Propagate `ensures_aligned`, `ensures_disjoint`, and `ensures_isfinite` across `@no_inline` helper boundaries so multi-function kernels verify without duplicating contracts.
-4. **Agent-First Scale & Ergonomics:**
-   - **Function-level incremental Z3 cache:** Content-hash each function's normalized VIR and callee summaries so repeated `mover verify` runs during an agent edit loop only re-prove changed functions.
-   - **Actionable missing-precondition synthesis in `--json`:** When `mover verify` fails, emit structured candidate missing preconditions (e.g., `requires_aligned[16](p)` or `requires(x >= 0)`) alongside the counterexample.
-   - **Repo-wide `mover audit`:** Read-only directory summary reporting verified kernels, proven obligations, remaining trusted axioms by file, and top high-impact `mover suggest` opportunities for CI.
+### Completed Deliverables ([ADR-0008](decisions/ADR-0008-phase5-gpu-correctness-launch-and-scale.md), [Research Note 10](research/10-phase5-gpu-correctness-launch-and-scale.md))
+1. **Static GPU Correctness & Performance Proofs (`F19`–`F21`, Zero-Cost Static Bug-Finding):**
+   - **Divergent-barrier deadlock detection (`[ERROR: DIVERGENT_BARRIER]`):** Extended `src/mover/divergence.py` with a coupled `div_vars` ↔ `div_blocks` fixed-point (tainting `PhiInst` on divergent predecessors and guarding 2D/3D `tid.x // 32` sanitization on `bdim.x % 32 == 0`) to flag any `barrier()` / `syncwarp()` (`@llvm.nvvm.barrier.*`, `bar.warp.sync`, `amdgcn.s.barrier`, or inline PTX `bar.sync`/`barrier.sync`) reached under a thread-divergent path condition as a failing `divergent_barrier` obligation.
+   - **Shared-memory bank-conflict verification (`prove_bank_conflict_free`):** Reuses `mover`'s `ptr addrspace(3)` symbolic address model to run a 2-thread QF_BV Z3 query (`tid1 <u tid2` in the same warp transaction group), returning an explicit `{"tid1", "tid2", "bank"}` counterexample on collision. Proves FlashAttention's 8-way XOR swizzle (`tid & 7`) conflict-free (`9/9` obligations) while rejecting colliding `tid & 3` / unswizzled layouts.
+   - **Hopper/Blackwell (`sm_90a` / `sm_100`) async-copy & TMA invariants:** Added `AddressSpace.global`/`AddressSpace.shared` (`_as1`/`_as3`) alignment overloads and 4-argument `(p1, len1, p2, len2)` slice disjointness, verifying 16B `cp.async.cg`, 128B TMA tile alignment, and pairwise non-overlap of multi-stage ping-pong shared-memory buffers (`stage 0` vs. `stage 1`) on `sm_90a` and `sm_100`.
+2. **End-to-End Host → GPU Launch Verification & Multi-Versioning (`F22`–`F23`):**
+   - **Host-to-GPU launch contract checking:** Automatically asserts zero-axiom NVPTX/AMDGPU ISA sreg invariants on `is_gpu_kernel` functions, models `LegacyDeviceContext::enqueue_create_buffer` as fresh 256B-aligned disjoint device buffers, and verifies `_load_function`/`_enqueue_packed_checked` call sites (`block_dim` → `bdim`, `grid_dim` → `gdim`, host buffer alignment/disjointness/scalars/floats) against the target GPU kernel's `requires*`. Proves `benchmarks/max_kernels/max_gpu_rmsnorm_host_launch.mojo` end-to-end with **0 boundary axioms, 0 entrypoint preconditions, and 0 warnings** (`--forbid-axioms --deny-warnings`).
+   - **Verified runtime fast-path multi-versioning:** Single-source CPU and GPU kernels with an explicit runtime guard (`if Int(p) % 16 == 0 and cols % 4 == 0:`) verify all `verified_*` intrinsics in the fast branch with 0 axioms while keeping a safe unaligned/odd fallback.
+3. **Targeted Verified Mojo-Level Intrinsics & Interprocedural Coverage (`F24`–`F25`):**
+   - **`verified_inbounds_load`, `verified_inbounds_store`, and `verified_unreachable()`:** Prove `0 <= idx < len` (or dead error branches) in `verify` mode using verify-only markers (`emits_assume=False`, zero false `DIVERGENT_ASSUME`/`PURE_FN_ASSUME` warnings) and lower to zero-bounds-check access or `assume(False)` in native `mojo build -O3` (`assume` mode).
+   - **Interprocedural pointer & float summaries:** Propagate `ensures_aligned[align]`, `ensures_disjoint`, and `ensures_isfinite`/`positive`/`nonneg` (pure-Mojo and body/signature `--comments`) across `@no_inline` helper boundaries in `prover.py` and `fp_analysis.py` (fail-closed: only exported when callee `ensures` are `PROVEN` and caller satisfies all callee `requires`).
+4. **Agent-First Scale & Ergonomics (`F26`–`F28`):**
+   - **Function-level incremental Z3 cache (`src/mover/cache.py`):** Content-hashes normalized VIR (per-file relative lines), options, and transitive callee summaries into `.mover-cache/z3_cache/v1/` with `--no-cache` / `--cache-dir`, strict fail-closed JSON validation, and additive `--json` `"cache"` stats.
+   - **Actionable missing-precondition synthesis in `--json` (`src/mover/diagnostics.py`):** Emits structured `candidate_preconditions` (`contract_mojo`, `contract_comment`, `category`, `confidence`, `rationale`) on every failed/unknown obligation (`[]` on `PROVEN`, never emitting `axiom`).
+   - **Repo-wide `mover audit` (`src/mover/audit.py`):** Strictly read-only directory summary reporting verified kernels, proven obligations, axioms by file, cache stats, and top `mover suggest` opportunities in human or `--json` format, documented in `.agents/skills/mover-usage/SKILL.md`.
 
 ### Explicit Non-Goals (Anti-Bloat Guardrails)
 - **No `inbounds` / `nsw` / `nuw` lowering pass:** Empirically measured as `0` PTX change on 5/7 GPU kernels and `0` AVX-512 change on CPU ([Research Note 09 § 5.5](research/09-phase4-lowering-suggest-and-llm-kernels.md)).
 - **No general nonlinear invariant synthesis or full ULP floating-point error proofs:** High solver fragility and timeout risk with low ROI for NN kernels.
 - **No legacy LLVM/Mojo compatibility shims:** Track MAX/Mojo's current LLVM version cleanly.
 
-### Exit Criteria
-- [ ] Static `[ERROR: DIVERGENT_BARRIER]` and `prove_bank_conflict_free` verified on positive and adversarial negative GPU kernels (including FlashAttention XOR swizzle vs. unswizzled colliding baseline).
-- [ ] Host → GPU launch contract checking proves at least one end-to-end MAX GPU kernel with **0 boundary axioms** (`--forbid-axioms --deny-warnings`) from host launcher through GPU PTX.
-- [ ] `verified_inbounds_load`/`verified_inbounds_store`, interprocedural pointer/float summaries, incremental Z3 caching, and `mover audit` covered by automated unit and E2E tests.
+### Exit Criteria *(Met Offline; Live GPU Execution Benchmarks Deferred)*
+- [x] Static `[ERROR: DIVERGENT_BARRIER]` and `prove_bank_conflict_free` verified on positive and adversarial negative GPU kernels (including FlashAttention XOR swizzle `tid & 7` vs. unswizzled/colliding `tid & 3` baseline) (`tests/test_gpu_correctness.py`, `tests/e2e/`).
+- [x] Host → GPU launch contract checking proves `benchmarks/max_kernels/max_gpu_rmsnorm_host_launch.mojo` with **0 boundary axioms** (`--forbid-axioms --deny-warnings`) from host launcher through `sm_80` GPU PTX (`tests/test_host_gpu_launch.py`, `tests/e2e/`).
+- [x] `verified_inbounds_load`/`verified_inbounds_store`/`verified_unreachable`, interprocedural pointer/float summaries, incremental Z3 caching, `candidate_preconditions`, and `mover audit` covered by automated unit, Tier 5 white-box adversarial (`41/41`), and opaque-box E2E (`231/231`) tests (**584/584** total passing, `0` skipped).
+- [ ] *Deferred (no GPU access in current environment):* Live GPU hardware execution benchmarks for Phase 5 kernels (all NVPTX compilation targeting `sm_75`/`sm_80`/`sm_90a`/`sm_100` and local LLVM 22 / Z3 verification passed locally).

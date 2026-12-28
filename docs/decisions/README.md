@@ -13,6 +13,7 @@ We record non-trivial architectural and workflow decisions here so future agents
 | [ADR-0005](ADR-0005-subslice-gpu-and-cli-workbench.md) | Sub-Slice Disjointness, Static Hint Lints, Stratified Overflow Promotion, and Strict CI Workbench | Accepted | 2026-12-23 |
 | [ADR-0006](ADR-0006-phase2-verified-ir-lowering.md) | Phase 2 Verified LLVM IR Lowering Pass (Solving All Three Empirical Compiler Gaps) | Accepted | 2026-12-23 |
 | [ADR-0007](ADR-0007-phase2a-native-lowering-and-agent-dx.md) | Phase 2A Native Execution, Per-Instruction Div/Rem & Alias Lowering, and Agent DX | Accepted | 2026-12-25 |
+| [ADR-0008](ADR-0008-phase5-gpu-correctness-launch-and-scale.md) | Phase 5 GPU Correctness Proofs, Zero-Axiom Host→GPU Launch Checking, Verified Intrinsics, and Incremental Agent Scale | Accepted | 2026-12-27 |
 
 ## Template (for new ADRs)
 
