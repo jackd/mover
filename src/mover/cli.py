@@ -27,6 +27,10 @@ from mover.synth_swizzle import DTYPE_BYTES, synthesize_swizzle
 from mover.tune import DEFAULT_TUNE_VARIANTS, TuneReport, tune_file
 
 
+def _json_dumps(payload: Any) -> str:
+    return json.dumps(payload, indent=2, allow_nan=False)
+
+
 def _lowering_stats_to_dict(st: LoweringStats) -> dict[str, int]:
     return {
         "functions_lowered": st.functions_lowered,
@@ -391,6 +395,44 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip contract discovery suggestions.",
     )
+    p_audit.add_argument(
+        "--ptx",
+        action="store_true",
+        help=(
+            "Compile GPU PTX sidecars and report PTX optimization opportunities "
+            "(requires --target-accelerator)."
+        ),
+    )
+    p_audit.add_argument(
+        "--include-imports",
+        action="store_true",
+        help="Also audit imported module functions (with 500 KB sidecar IR safety cap).",
+    )
+    p_audit.add_argument(
+        "--filter-module",
+        dest="filter_modules",
+        action="append",
+        default=[],
+        help=(
+            "Filter audited VIR functions and PTX opportunities by module/symbol "
+            "pattern (repeatable)."
+        ),
+    )
+    p_audit.add_argument(
+        "--format",
+        dest="output_format",
+        choices=("text", "markdown"),
+        default="text",
+        help=(
+            "Human-readable output format when --json is not set: text or markdown (default: text)."
+        ),
+    )
+    p_audit.add_argument(
+        "--output-md",
+        type=Path,
+        default=None,
+        help="Write the Markdown audit report to this file path.",
+    )
     _add_cache_args(p_audit)
     p_audit.add_argument("--json", dest="as_json", action="store_true")
 
@@ -455,6 +497,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_mv.add_argument("-I", "--include", dest="includes", type=Path, action="append", default=[])
     p_mv.add_argument("--timeout-ms", type=int, default=5000)
     p_mv.add_argument(
+        "--dispatch",
+        choices=("device", "host"),
+        default="device",
+        help=(
+            "Multi-version dispatch mode: 'device' (in-kernel if/else, default) or "
+            "'host' (split <kernel>_aligned/<kernel>_fallback with hoisted host enqueue guard)."
+        ),
+    )
+    p_mv.add_argument(
         "--dry-run",
         action="store_true",
         help="Synthesize and verify without writing `-o` output file.",
@@ -497,6 +548,41 @@ def _build_parser() -> argparse.ArgumentParser:
         "--deny-warnings",
         action="store_true",
         help="Fail tuning if any compiler-hint hazard warning is emitted.",
+    )
+    p_tune.add_argument(
+        "--bench",
+        action="store_true",
+        help=(
+            "Enable empirical GPU micro-benchmarking (requires --bench-cmd, "
+            "--bench-results, or a local CUDA benchmark harness)."
+        ),
+    )
+    p_tune.add_argument(
+        "--bench-cmd",
+        type=str,
+        default=None,
+        help=(
+            "External benchmark command to run against staged variants "
+            "(receives MOVER_TUNE_MANIFEST env var and optional {manifest} placeholder)."
+        ),
+    )
+    p_tune.add_argument(
+        "--bench-results",
+        type=Path,
+        default=None,
+        help="Path to pre-measured empirical variant timing JSON file.",
+    )
+    p_tune.add_argument(
+        "--emit-variants-dir",
+        type=Path,
+        default=None,
+        help="Directory to export verified variant PTX/cubin artifacts and manifest.json.",
+    )
+    p_tune.add_argument(
+        "--max-abs-diff-tol",
+        type=float,
+        default=0.0,
+        help="Maximum allowed abs diff vs reference for empirical parity gate (default: 0.0).",
     )
     _add_cache_args(p_tune)
     p_tune.add_argument("--json", dest="as_json", action="store_true")
@@ -584,7 +670,7 @@ def main(argv: list[str] | None = None) -> int:
                 payload["codegen_diff"] = diff_rows
                 if diff_report.lower_stats is not None:
                     payload["lower_stats"] = _lowering_stats_to_dict(diff_report.lower_stats)
-                print(json.dumps(payload, indent=2))
+                print(_json_dumps(payload))
             else:
                 print(diff_report.format_markdown())
                 for v in diff_report.verification.policy_violations(
@@ -630,7 +716,7 @@ def main(argv: list[str] | None = None) -> int:
                     **stats_dict,
                     "outputs": [str(p) for p in lower_report.output_paths],
                 }
-                print(json.dumps(payload, indent=2))
+                print(_json_dumps(payload))
             else:
                 print(
                     lower_report.verification.format_text(
@@ -670,7 +756,7 @@ def main(argv: list[str] | None = None) -> int:
                 desugar_comments=args.comments,
             )
             if args.as_json:
-                print(json.dumps(suggest_report.to_dict(), indent=2))
+                print(_json_dumps(suggest_report.to_dict()))
             else:
                 print(suggest_report.format_text(style=args.style))
             return 0
@@ -692,9 +778,22 @@ def main(argv: list[str] | None = None) -> int:
                 include_suggest=not args.no_suggest,
                 use_cache=not args.no_cache,
                 cache_dir=args.cache_dir,
+                ptx_scan=args.ptx,
+                include_imports=args.include_imports,
+                filter_modules=args.filter_modules or None,
             )
+            if args.output_md is not None:
+                if args.output_md.exists() and args.output_md.is_dir():
+                    raise ValueError(f"--output-md path is a directory: {args.output_md}")
+                args.output_md.parent.mkdir(parents=True, exist_ok=True)
+                args.output_md.write_text(
+                    audit_report.format_markdown() + "\n",
+                    encoding="utf-8",
+                )
             if args.as_json:
-                print(json.dumps(audit_report.to_dict(), indent=2))
+                print(_json_dumps(audit_report.to_dict()))
+            elif args.output_format == "markdown":
+                print(audit_report.format_markdown())
             else:
                 print(audit_report.format_text())
             return 0 if audit_report.ok else 1
@@ -711,7 +810,7 @@ def main(argv: list[str] | None = None) -> int:
                 timeout_ms=args.timeout_ms,
             )
             if args.as_json:
-                print(json.dumps(swz_result.to_dict(), indent=2))
+                print(_json_dumps(swz_result.to_dict()))
             else:
                 print(swz_result.format_text())
             return 0 if swz_result.ok else 1
@@ -726,6 +825,7 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run,
                 use_cache=not args.no_cache,
                 cache_dir=args.cache_dir,
+                dispatch=args.dispatch,
             )
             if args.as_json:
                 v_dict = (
@@ -737,7 +837,7 @@ def main(argv: list[str] | None = None) -> int:
                     if mv_report.verification is not None
                     else None
                 )
-                print(json.dumps(mv_report.to_dict(verification_dict=v_dict), indent=2))
+                print(_json_dumps(mv_report.to_dict(verification_dict=v_dict)))
             else:
                 print(mv_report.format_text())
             return 0 if mv_report.ok else 1
@@ -754,6 +854,11 @@ def main(argv: list[str] | None = None) -> int:
                 deny_warnings=args.deny_warnings,
                 use_cache=not args.no_cache,
                 cache_dir=args.cache_dir,
+                bench=args.bench,
+                bench_cmd=args.bench_cmd,
+                bench_results=args.bench_results,
+                emit_variants_dir=args.emit_variants_dir,
+                max_abs_diff_tol=args.max_abs_diff_tol,
             )
             if args.as_json:
                 payload = _report_to_dict(
@@ -761,20 +866,8 @@ def main(argv: list[str] | None = None) -> int:
                     forbid_axioms=args.forbid_axioms,
                     deny_warnings=args.deny_warnings,
                 )
-                payload.update(
-                    {
-                        "ok": tune_report.ok,
-                        "source_file": tune_report.source_file,
-                        "target_accelerator": tune_report.target_accelerator,
-                        "ptxas_available": tune_report.ptxas_available,
-                        "verify_passes": tune_report.verify_passes,
-                        "selection_mode": tune_report.selection_mode,
-                        "recommended": tune_report.recommended,
-                        "pareto_frontier": list(tune_report.pareto_frontier),
-                        "variants": [v.to_dict() for v in tune_report.variants],
-                    }
-                )
-                print(json.dumps(payload, indent=2))
+                payload.update(tune_report.to_dict())
+                print(_json_dumps(payload))
             else:
                 print(
                     tune_report.format_text(
@@ -798,10 +891,10 @@ def main(argv: list[str] | None = None) -> int:
                 target_accelerator=args.target_accelerator,
                 use_cache=not args.no_cache,
             )
-    except (FileNotFoundError, MojoCompileError, IRLoweringError, ValueError) as exc:
+    except (OSError, MojoCompileError, IRLoweringError, ValueError) as exc:
         if getattr(args, "as_json", False):
             print(
-                json.dumps(
+                _json_dumps(
                     {
                         "ok": False,
                         "passed": False,
@@ -809,8 +902,7 @@ def main(argv: list[str] | None = None) -> int:
                             "type": type(exc).__name__,
                             "message": str(exc),
                         },
-                    },
-                    indent=2,
+                    }
                 )
             )
         else:
@@ -823,13 +915,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.as_json:
         print(
-            json.dumps(
+            _json_dumps(
                 _report_to_dict(
                     report,
                     forbid_axioms=args.forbid_axioms,
                     deny_warnings=args.deny_warnings,
-                ),
-                indent=2,
+                )
             )
         )
     else:

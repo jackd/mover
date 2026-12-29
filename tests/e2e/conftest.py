@@ -901,3 +901,83 @@ def cached_python_script(
     )
     _PYTHON_SCRIPT_CACHE[key] = res
     return res
+
+
+PHASE8_FIXTURES_DIR: Path = FIXTURES_DIR / "phase8"
+
+
+def assert_multiversion_host_json_schema(
+    data: dict[str, Any],
+    *,
+    expected_kernel: str | None = None,
+) -> list[dict[str, Any]]:
+    """Validate `mover multiversion --dispatch host --json` output against Contract 8.1."""
+    assert data.get("ok") is True, f"Expected ok=True from host multiversion: {data}"
+    assert data.get("dispatch") == "host", f"Expected dispatch='host', got: {data.get('dispatch')}"
+    functions = data.get("functions")
+    assert isinstance(functions, list) and len(functions) >= 1, (
+        f"Expected non-empty functions list in host multiversion: {data}"
+    )
+    for fn in functions:
+        assert isinstance(fn, dict), f"Function entry must be dict: {fn!r}"
+        name = fn.get("name")
+        assert isinstance(name, str) and name, f"Function entry missing name: {fn}"
+        assert fn.get("aligned_name") == f"{name}_aligned", (
+            f"Expected aligned_name='{name}_aligned', got: {fn}"
+        )
+        assert fn.get("fallback_name") == f"{name}_fallback", (
+            f"Expected fallback_name='{name}_fallback', got: {fn}"
+        )
+    if expected_kernel is not None:
+        names = {str(fn["name"]) for fn in functions}
+        assert expected_kernel in names, (
+            f"Expected kernel {expected_kernel!r} in multiversion functions {names}: {data}"
+        )
+    return functions
+
+
+def assert_tune_empirical_json_schema(
+    data: dict[str, Any],
+    *,
+    expected_backend: str | None = None,
+) -> list[dict[str, Any]]:
+    """Validate `mover tune --json` empirical output against Contract 8.2."""
+    variants = assert_tune_json_schema(data)
+    assert data.get("selection_mode") == "empirical", (
+        f"Expected selection_mode='empirical', got: {data.get('selection_mode')}"
+    )
+    assert data.get("verify_passes") == 1, (
+        f"Expected single Z3 verify pass (verify_passes==1), got: {data.get('verify_passes')}"
+    )
+    if expected_backend is not None:
+        assert data.get("bench_backend") == expected_backend, (
+            f"Expected bench_backend={expected_backend!r}, got: {data.get('bench_backend')!r}"
+        )
+    for var in variants:
+        assert "latency_us" in var, f"Variant missing latency_us: {var}"
+        assert "bench_ok" in var, f"Variant missing bench_ok: {var}"
+        assert "speedup_vs_native" in var, f"Variant missing speedup_vs_native: {var}"
+    return variants
+
+
+def assert_audit_ptx_json_schema(
+    data: dict[str, Any],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Validate `mover audit --ptx --json` output against Contract 8.3."""
+    assert_audit_json_schema(data)
+    assert "ptx_summary" in data, f"Missing 'ptx_summary' in audit --ptx JSON: {sorted(data)}"
+    assert "ptx_opportunities" in data, (
+        f"Missing 'ptx_opportunities' in audit --ptx JSON: {sorted(data)}"
+    )
+    ptx_summary = data["ptx_summary"]
+    ptx_opps = data["ptx_opportunities"]
+    assert isinstance(ptx_summary, dict), f"ptx_summary must be dict: {ptx_summary!r}"
+    assert isinstance(ptx_opps, list), f"ptx_opportunities must be list: {ptx_opps!r}"
+    for opp in ptx_opps:
+        assert isinstance(opp, dict), f"PTX opportunity entry must be dict: {opp!r}"
+        metrics = opp.get("metrics") if isinstance(opp.get("metrics"), dict) else opp
+        score = opp.get("opportunity_score")
+        assert isinstance(score, int | float) and score >= 0, opp
+        total_insns = metrics.get("total_ptx_insns")
+        assert isinstance(total_insns, int) and total_insns >= 0, opp
+    return ptx_summary, ptx_opps

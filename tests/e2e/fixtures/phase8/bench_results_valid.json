@@ -1,0 +1,16 @@
+{
+  "native_assume": {
+    "latency_us": 40.0,
+    "max_abs_diff": 0.0,
+    "regs": 32,
+    "spill_bytes": 0,
+    "stack_bytes": 0
+  },
+  "lower_auto": {
+    "latency_us": 20.0,
+    "max_abs_diff": 0.0,
+    "regs": 28,
+    "spill_bytes": 0,
+    "stack_bytes": 0
+  }
+}

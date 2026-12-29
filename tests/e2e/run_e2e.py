@@ -27,42 +27,50 @@ TIER_CONFIG: dict[str, tuple[list[str], int]] = {
         [
             "tests/e2e/test_tier1_features.py",
             "tests/e2e/test_tier1_phase6_7.py",
+            "tests/e2e/test_tier1_phase8.py",
         ],
-        118,
+        136,
     ),
     "2": (
         [
             "tests/e2e/test_tier2_boundaries.py",
             "tests/e2e/test_tier2_phase6_7.py",
+            "tests/e2e/test_tier2_phase8.py",
         ],
-        110,
+        128,
     ),
     "3": (
         [
             "tests/e2e/test_tier3_combinations.py",
             "tests/e2e/test_tier3_phase6_7.py",
+            "tests/e2e/test_tier3_phase8.py",
         ],
-        26,
+        31,
     ),
     "4": (
         [
             "tests/e2e/test_tier4_workloads.py",
             "tests/e2e/test_tier4_phase6_7.py",
+            "tests/e2e/test_tier4_phase8.py",
         ],
-        14,
+        17,
     ),
     "all": (
         [
             "tests/e2e/test_tier1_features.py",
             "tests/e2e/test_tier1_phase6_7.py",
+            "tests/e2e/test_tier1_phase8.py",
             "tests/e2e/test_tier2_boundaries.py",
             "tests/e2e/test_tier2_phase6_7.py",
+            "tests/e2e/test_tier2_phase8.py",
             "tests/e2e/test_tier3_combinations.py",
             "tests/e2e/test_tier3_phase6_7.py",
+            "tests/e2e/test_tier3_phase8.py",
             "tests/e2e/test_tier4_workloads.py",
             "tests/e2e/test_tier4_phase6_7.py",
+            "tests/e2e/test_tier4_phase8.py",
         ],
-        270,
+        314,
     ),
 }
 

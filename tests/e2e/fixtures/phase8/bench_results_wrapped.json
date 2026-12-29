@@ -1,0 +1,20 @@
+{
+  "gpu_name": "Mock-GPU-A100",
+  "clock_mhz": 1410,
+  "variants": {
+    "native_assume": {
+      "latency_us": 30.0,
+      "max_abs_diff": 0.0,
+      "regs": 36,
+      "spill_bytes": 0,
+      "stack_bytes": 0
+    },
+    "lower_auto": {
+      "latency_us": 15.0,
+      "max_abs_diff": 0.0,
+      "regs": 28,
+      "spill_bytes": 0,
+      "stack_bytes": 0
+    }
+  }
+}

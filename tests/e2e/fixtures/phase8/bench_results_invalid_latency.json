@@ -1,0 +1,10 @@
+{
+  "native_assume": {
+    "latency_us": 0.0,
+    "max_abs_diff": 0.0
+  },
+  "lower_auto": {
+    "latency_us": -2.0,
+    "max_abs_diff": 0.0
+  }
+}
