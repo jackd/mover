@@ -219,3 +219,29 @@
 5. **Moonshot 7.5 — Verified Tensor-Core (`mma`) & TMA Fragment Layout Proofs (`prove_mma_fragment_layout`, `prove_tma_swizzle_box`) — IR-ONLY KILL-SWITCH TRIGGERED -> PURE-MOJO PIVOT PASS:**
    - Live `sm_80` probe confirmed Mojo flattens `TileTensor` to 1D GEPs and scatters `d_frag` through `[4 x ptr]` stack arrays before LLVM IR, triggering the IR-only recovery kill-switch.
    - Pivoted cleanly to verify-only pure-Mojo coordinate contracts (`prove_mma_fragment_layout[shape, operand](lane_id, reg_idx, row, col)` and `prove_tma_swizzle_box[swizzle_bytes](base_ptr, box_rows, box_cols, elem_bytes)`) backed by Z3 `QF_BV` proofs against exact NVIDIA PTX ISA specs (`tests/test_mma_tma_layouts.py`: `6/6`).
+
+---
+
+## Phase 8: High-Leverage Follow-Ups & Modern GPU Validation *(Planned)*
+
+**Goal:** Turn the empirical lessons from Phases 6 and 7 into lean, high-payoff upgrades—zero speculative bloat, every item directly motivated by measured gaps—while tracking standalone upstream MAX PR candidates in [`docs/UPSTREAM_MAX_PRS.md`](UPSTREAM_MAX_PRS.md).
+
+### Planned Workstreams
+1. **8.1 — Host-Side Kernel Multi-Versioning (`mover multiversion --dispatch=host`):**
+   - *Motivation:* Phase 7.2 showed in-kernel `if aligned:` cloning delivers **1.73×–5.73×** aligned speedups with `0` axioms, but adds `+6.27%` odd-shape overhead on short kernels (`max_gpu_rope`) due to per-thread branch and instruction-footprint cost.
+   - *Plan:* Emit two separate GPU kernel definitions (`<kernel>_aligned` + `<kernel>_fallback`) and hoist the runtime alignment/divisibility dispatch into the CPU host launch wrapper (`DeviceContext.enqueue_function`), verified end-to-end with `--forbid-axioms --deny-warnings`.
+   - *Exit Criteria:* `0%` odd-shape GPU latency overhead and `0%` register growth across all 3 dynamic-shape MAX GPU kernels (`rmsnorm`, `softmax`, `rope`) while preserving the full `1.73×–5.73×` aligned speedups.
+2. **8.2 — Live Empirical Micro-Benchmarking Backend for `mover tune` (`mover tune --bench`):**
+   - *Motivation:* Phase 7.4 proved that single-verify 5-variant lowering uncovers real wins (`lower_unroll_4` beat default `mover lower` by **10–14%** on quantized MatMul), while static PTX heuristics fail on compute/ILP-bound unrolled loops (`4/9` hit rate).
+   - *Plan:* Add an optional, clean `--bench` execution hook (supporting local CUDA or batched Colab micro-timing of the 5 pre-verified cubins) that elevates `TuneReport.selection_mode` from `"advisory"` to `"empirical"` when real GPU timing is supplied—without adding brittle static cost models.
+   - *Exit Criteria:* Picks the true fastest variant (within `2%` of optimal) across all 9 MAX GPU kernels in a single batched GPU timing pass, with `0.0` numerical diff verified against `Off`.
+3. **8.3 — Fold Phase 6A PTX Opportunity Scanner & `--include-imports` into `mover audit`:**
+   - *Motivation:* Phase 6A's ad-hoc [`scan_opportunities.py`](../benchmarks/upstream_max_audit/scan_opportunities.py) found the highest-value real-world wins (`192` `b8` loads in `rope.mojo`, `div.s64` + `130` `b8` stores in `kv_cache_gather.mojo`), whereas default `mover audit` / `mover suggest` skips imported `.mojoc` kernels due to `!DIFile` filtering.
+   - *Plan:* Promote `--ptx` opportunity scanning (ranked `b8` loads/stores, `div.s64`, NaN guards, spill bytes, shared-mem/barrier density) and opt-in `--include-imports` / `--filter-module` into `mover audit` (`src/mover/audit.py`), emitting unified machine-readable JSON + markdown reports.
+   - *Exit Criteria:* `mover audit --ptx --include-imports` reproduces Phase 6A's ranked opportunity matrix on verbatim MAX harnesses with zero ad-hoc scripts and clean CLI/JSON E2E coverage.
+4. **8.4 — Newer NVIDIA GPU Architecture Validation (`L4` `sm_89` / `A100` `sm_80` / `H100` `sm_90a`):**
+   - *Motivation:* All live Phase 5–7 GPU benchmarks ran on Tesla T4 (`sm_75`), which predates native `bf16` Tensor Cores, `cp.async`, and Hopper TMA (`wgmma`). `google-colab-cli` supports `--gpu L4`, `A100`, and `H100`.
+   - *Plan:* Run a single batched benchmark session on `L4` (`sm_89`) and/or `A100` (`sm_80`) / `H100` (`sm_90a`) re-evaluating Phase 6C `bf16`/`fp8` patches, Phase 8.1 host-side multi-versioning, Phase 8.2 empirical `mover tune --bench`, and Hopper/Ampere `cp.async`/TMA/swizzle kernels; publish Research Note 13.
+   - *Exit Criteria:* Verified wall-clock speedups, `ptxas` register/spill profiles, and `0.0` numerical parity on `sm_80+` hardware, with immediate verified Colab session teardown.
+5. **8.5 — Upstream `modular/modular` PR Submissions (External / As Time Permits):**
+   - Tracked in [`docs/UPSTREAM_MAX_PRS.md`](UPSTREAM_MAX_PRS.md) (`nn/rope.mojo`, `nn/kv_cache_gather.mojo`, `linalg/fp8_quantization.mojo`, and `block.sum[256]` 3D CTA launch guard).
