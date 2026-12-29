@@ -2705,6 +2705,18 @@ def _resolve_named_llvm_type(
     return s
 
 
+def _lookup_datalayout_ptr_size_align(
+    addrspace: int, type_defs: dict[str, str] | None
+) -> tuple[int, int]:
+    if type_defs:
+        for key in (f"__dl_ptr_{addrspace}__", "__dl_ptr_0__"):
+            raw_dl = type_defs.get(key)
+            if raw_dl is not None:
+                sz_s, al_s = raw_dl.split(":", 1)
+                return int(sz_s), int(al_s)
+    return (8, 8)
+
+
 def _llvm_type_size_and_align(
     ty_str: str,
     type_defs: dict[str, str] | None = None,
@@ -2721,13 +2733,14 @@ def _llvm_type_size_and_align(
         "float": (4, 4),
         "i64": (8, 8),
         "double": (8, 8),
-        "ptr": (8, 8),
         "i128": (16, 16),
     }
     if s in fixed:
         return fixed[s]
-    if _PTR_ADDRSPACE_RE.match(s) is not None:
-        return (8, 8)
+    m_ptr = _PTR_ADDRSPACE_RE.match(s)
+    if m_ptr is not None:
+        addrspace = int(m_ptr.group(1)) if m_ptr.group(1) else 0
+        return _lookup_datalayout_ptr_size_align(addrspace, type_defs)
     if s.startswith("%"):
         if not type_defs or s in _seen or s not in type_defs:
             return None
@@ -4703,9 +4716,24 @@ def _skip_unparsed_define_body(
     return start_idx + 1, start_idx + 1, None
 
 
+_DATALAYOUT_DECL_RE = re.compile(r'^\s*target\s+datalayout\s*=\s*"([^"]*)"')
+_DATALAYOUT_PTR_SPEC_RE = re.compile(r"^p(\d*):(\d+):(\d+)(?::\d+)*$")
+
+
 def _parse_module_type_defs(lines: list[str]) -> dict[str, str]:
-    """Scan module-level `%Name = type <rhs>` declarations outside function bodies."""
+    """Scan module-level `%Name = type <rhs>` and `target datalayout` outside function bodies."""
     type_defs: dict[str, str] = {}
+    for raw_ln in lines[:40]:
+        m_dl = _DATALAYOUT_DECL_RE.match(_strip_llvm_comment(raw_ln))
+        if m_dl is not None:
+            for spec in m_dl.group(1).split("-"):
+                m_ps = _DATALAYOUT_PTR_SPEC_RE.match(spec.strip())
+                if m_ps is not None:
+                    as_num = int(m_ps.group(1)) if m_ps.group(1) else 0
+                    sz_bits, abi_bits = int(m_ps.group(2)), int(m_ps.group(3))
+                    if sz_bits >= 8 and sz_bits % 8 == 0 and abi_bits >= 8 and abi_bits % 8 == 0:
+                        type_defs[f"__dl_ptr_{as_num}__"] = f"{sz_bits // 8}:{abi_bits // 8}"
+            break
     in_fn = False
     brace_depth = 0
     body_in_quotes = False

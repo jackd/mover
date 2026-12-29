@@ -3073,3 +3073,127 @@ def main():
 
     with pytest.raises(MojoCompileError, match="floating-point"):
         verify_file(bad_mojo, cache_dir=tmp_path / "c_int", use_cache=False)
+
+
+def test_t5_gpu_divergence_alloca_store_load_and_quoted_ssa() -> None:
+    """Soundness: thread-divergent state stored into a stack `alloca` (or carried in a
+    quoted/`$` SSA register) must propagate taint across `load` so divergent `barrier0()`
+    and PTX 6.0+ `barrier.cta.sync` trigger `[ERROR: DIVERGENT_BARRIER]` and cannot split
+    `prove_race_free()` phases.
+    """
+    ir = """\
+target triple = "nvptx64-nvidia-cuda"
+@smem = internal addrspace(3) global [64 x i32] zeroinitializer, align 16
+declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+declare void @llvm.nvvm.barrier0()
+declare void @__mover_prove_race_free()
+
+define ptx_kernel void @alloca_divergent_barrier() {
+entry:
+  call void @__mover_prove_race_free()
+  %flag = alloca i1, align 1
+  store i1 false, ptr %flag, align 1
+  %"tid$raw" = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  %is0 = icmp eq i32 %"tid$raw", 0
+  br i1 %is0, label %then, label %merge
+
+then:
+  store i1 true, ptr %flag, align 1
+  br label %merge
+
+merge:
+  %tid_z = zext i32 %"tid$raw" to i64
+  %wptr = getelementptr i32, ptr addrspace(3) @smem, i64 %tid_z
+  store i32 %"tid$raw", ptr addrspace(3) %wptr, align 4
+  %"cond$q" = load i1, ptr %flag, align 1
+  br i1 %"cond$q", label %bar_blk, label %after_bar
+
+bar_blk:
+  call void @llvm.nvvm.barrier0()
+  call void asm sideeffect "barrier.cta.sync 0;", ""()
+  br label %after_bar
+
+after_bar:
+  %nbr = add i32 %"tid$raw", 1
+  %nbr_masked = and i32 %nbr, 31
+  %nbr_z = zext i32 %nbr_masked to i64
+  %rptr = getelementptr i32, ptr addrspace(3) @smem, i64 %nbr_z
+  %val = load i32, ptr addrspace(3) %rptr, align 4
+  ret void
+}
+"""
+    mod = parse_llvm_ir(ir)
+    rep = verify_module(mod)
+    assert not rep.ok, rep.format_text()
+    div_bar_obs = [o for o in rep.obligations if o.kind == "divergent_barrier"]
+    assert len(div_bar_obs) == 2, div_bar_obs
+    assert all(o.status == "FAILED" for o in div_bar_obs)
+    rf_obs = [
+        o for o in rep.obligations if "prove_race_free" in o.detail or "SHARED_MEM_RACE" in o.detail
+    ]
+    assert len(rf_obs) == 1
+    assert rf_obs[0].status == "FAILED"
+
+
+def test_t5_gpu_partial_and_arrive_barriers_do_not_split_race_free_phases() -> None:
+    """Soundness: non-blocking `barrier.cta.arrive` and partial-thread-count `bar.sync 1, 128;`
+    must NOT be treated as full-CTA phase separators in `prove_race_free()`.
+    """
+    for bad_bar_call in (
+        'call void asm sideeffect "bar.sync 1, 128;", ""()',
+        'call void asm sideeffect "barrier.cta.arrive 0, 128;", ""()',
+        "call void @llvm.nvvm.barrier.cta.sync.aligned.count(i32 0, i32 128)",
+    ):
+        ir = f"""\
+target triple = "nvptx64-nvidia-cuda"
+@smem = internal addrspace(3) global [64 x i32] zeroinitializer, align 16
+declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+declare void @llvm.nvvm.barrier.cta.sync.aligned.count(i32, i32)
+declare void @__mover_prove_race_free()
+
+define ptx_kernel void @partial_bar_race() {{
+entry:
+  call void @__mover_prove_race_free()
+  %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  %tid_m = and i32 %tid, 31
+  %wptr = getelementptr i32, ptr addrspace(3) @smem, i32 %tid_m
+  store i32 %tid, ptr addrspace(3) %wptr, align 4
+  {bad_bar_call}
+  %nbr = add i32 %tid, 1
+  %nbr_m = and i32 %nbr, 31
+  %rptr = getelementptr i32, ptr addrspace(3) @smem, i32 %nbr_m
+  %v = load i32, ptr addrspace(3) %rptr, align 4
+  ret void
+}}
+"""
+        rep = verify_module(parse_llvm_ir(ir))
+        assert not rep.ok, f"Expected race failure for {bad_bar_call}:\n{rep.format_text()}"
+
+
+def test_t5_nvptx_datalayout_32bit_addrspace3_ptr_gep_stride() -> None:
+    """Soundness: under NVPTX `p3:32:32` datalayout, `ptr addrspace(3)` is 4 bytes (not 8 bytes),
+    so multi-index GEPs over structs/arrays of `ptr addrspace(3)` must step by 4 bytes per field
+    (failing `prove_aligned[8]` at index 1 while passing `prove_aligned[4]`).
+    """
+    ir = """\
+target datalayout = "e-p:64:64:64-p3:32:32-p5:32:32-i64:64"
+target triple = "nvptx64-nvidia-cuda"
+
+%SmemPtrPair = type { ptr addrspace(3), ptr addrspace(3) }
+
+declare void @__mover_requires_aligned(ptr, i64)
+declare void @__mover_prove_aligned(ptr, i64)
+
+define void @check_short_smem_ptr_gep(ptr %table) {
+entry:
+  call void @__mover_requires_aligned(ptr %table, i64 16)
+  %f1 = getelementptr inbounds %SmemPtrPair, ptr %table, i64 0, i32 1
+  call void @__mover_prove_aligned(ptr %f1, i64 4)
+  call void @__mover_prove_aligned(ptr %f1, i64 8)
+  ret void
+}
+"""
+    rep = verify_module(parse_llvm_ir(ir))
+    assert len(rep.obligations) == 2, rep.obligations
+    assert rep.obligations[0].status == "PROVEN"
+    assert rep.obligations[1].status == "FAILED"

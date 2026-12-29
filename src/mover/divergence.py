@@ -17,6 +17,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from mover.llvm_parser import normalize_local_ssa_name
 from mover.vir import (
     BinOpInst,
     BrTerm,
@@ -51,19 +52,36 @@ _GPU_DIVERGENT_INTRINSIC_PREFIXES = (
 _GPU_CTA_BARRIER_INTRINSIC_PREFIXES = (
     "llvm.nvvm.barrier.",
     "llvm.nvvm.barrier0",
+    "llvm.nvvm.barrier",
     "llvm.nvvm.bar.sync",
     "llvm.amdgcn.s.barrier",
 )
 
 _GPU_WARP_BARRIER_INTRINSIC_PREFIXES = (
     "llvm.nvvm.bar.warp.sync",
+    "llvm.nvvm.barrier.warp.sync",
     "llvm.amdgcn.wave.barrier",
 )
 
 _INLINE_ASM_BARRIER_RE = re.compile(
-    r'\basm\b[^"]*"[^"]*\b(bar\.sync|barrier\.sync|bar\.warp\.sync|s_barrier)\b'
+    r'\basm\b[^"]*"[^"]*\b('
+    r"bar\.warp\.sync|barrier\.warp\.sync|"
+    r"barrier\.cta\.sync|barrier\.cta\.arrive|"
+    r"bar\.sync|bar\.arrive|barrier\.sync|barrier\.arrive|"
+    r"s_barrier"
+    r")\b"
 )
-_SSA_VAR_RE = re.compile(r"%[A-Za-z0-9_.-]+")
+_INLINE_ASM_FULL_CTA_SYNC_RE = re.compile(r'\basm\b[^"]*"([^"]*)"')
+_PTX_CTA_SYNC_STMT_RE = re.compile(
+    r"^\s*(?:bar\.sync|barrier\.sync|barrier\.cta\.sync(?:\.aligned)?)\s+([^;,]+)\s*$"
+)
+_SSA_VAR_RE = re.compile(r'%(?:"[^"]*"|[A-Za-z0-9_.$-]+)')
+_LOAD_SRC_PTR_RE = re.compile(
+    r"\bload\b[^,]*,\s*ptr(?:\s+addrspace\(\d+\))?\s+(%(?:\"[^\"]*\"|[A-Za-z0-9_.$-]+))"
+)
+_STORE_DST_PTR_RE = re.compile(
+    r"\bstore\b(.*),\s*ptr(?:\s+addrspace\(\d+\))?\s+(%(?:\"[^\"]*\"|[A-Za-z0-9_.$-]+))"
+)
 
 
 @dataclass(frozen=True)
@@ -545,16 +563,91 @@ def _compute_divergence_sets(
         nonneg_linear_tid_vars = set()
         zero_vars = set()
 
-    # 2) Coupled fixed-point: SSA data-dependence <-> control-dependence (`div_blocks`).
+    def_map: dict[str, object] = {}
+    alloca_roots: set[str] = set()
+    for blk in fn.blocks:
+        for inst in blk.instructions:
+            inst_dest = getattr(inst, "dest", None)
+            if isinstance(inst_dest, str) and inst_dest:
+                norm_d = normalize_local_ssa_name(inst_dest)
+                def_map[norm_d] = inst
+                if isinstance(inst, UnknownInst):
+                    rhs_d = (
+                        inst.raw.split("=", 1)[1].strip() if "=" in inst.raw else inst.raw.strip()
+                    )
+                    if rhs_d.startswith("alloca ") or rhs_d == "alloca":
+                        alloca_roots.add(norm_d)
+
+    def _trace_alloca_root(ssa: str) -> str | None:
+        cur = normalize_local_ssa_name(ssa)
+        seen_r: set[str] = set()
+        for _ in range(16):
+            if cur in alloca_roots:
+                return cur
+            if cur in seen_r:
+                return None
+            seen_r.add(cur)
+            d_inst = def_map.get(cur)
+            if isinstance(d_inst, GepInst) and d_inst.base.var is not None:
+                cur = normalize_local_ssa_name(d_inst.base.var)
+            elif (
+                isinstance(d_inst, CastInst)
+                and d_inst.op in ("bitcast", "addrspacecast")
+                and d_inst.val.var is not None
+            ):
+                cur = normalize_local_ssa_name(d_inst.val.var)
+            else:
+                return None
+        return cur if cur in alloca_roots else None
+
+    # 2) Coupled fixed-point: SSA/alloca data-dependence <-> control-dependence (`div_blocks`).
+    div_alloca_roots: set[str] = set()
     changed = True
     while changed:
         changed = False
         for blk in fn.blocks:
+            in_div_blk = blk.label in div_blocks
             for inst in blk.instructions:
                 if warp_level and _is_warp_uniform_sanitizer(
                     inst, linear_tid_vars, nonneg_linear_tid_vars
                 ):
                     continue
+                if (
+                    isinstance(inst, CallInst)
+                    and inst.callee.startswith(("llvm.memcpy.", "llvm.memmove.", "llvm.memset."))
+                    and inst.args
+                    and inst.args[0].var is not None
+                ):
+                    a_root = _trace_alloca_root(inst.args[0].var)
+                    if a_root is not None and a_root not in div_alloca_roots:
+                        src_tainted = (
+                            len(inst.args) >= 2
+                            and inst.args[1].var is not None
+                            and _trace_alloca_root(inst.args[1].var) in div_alloca_roots
+                        )
+                        if (
+                            in_div_blk
+                            or src_tainted
+                            or any(_op_is_divergent(a, div_vars) for a in inst.args)
+                        ):
+                            div_alloca_roots.add(a_root)
+                            changed = True
+                if isinstance(inst, UnknownInst) and inst.dest is None:
+                    m_st = _STORE_DST_PTR_RE.search(inst.raw)
+                    if m_st is not None:
+                        val_part, dst_ptr_tok = m_st.group(1), m_st.group(2)
+                        a_root = _trace_alloca_root(dst_ptr_tok)
+                        if a_root is not None and a_root not in div_alloca_roots:
+                            dst_norm = normalize_local_ssa_name(dst_ptr_tok)
+                            val_div = any(
+                                normalize_local_ssa_name(t) in div_vars
+                                for t in _SSA_VAR_RE.findall(val_part)
+                            )
+                            if in_div_blk or dst_norm in div_vars or val_div:
+                                div_alloca_roots.add(a_root)
+                                changed = True
+                    continue
+
                 dest: str | None = None
                 is_div = False
                 if isinstance(inst, (BinOpInst, ICmpInst, FPBinOpInst, FCmpInst)):
@@ -608,7 +701,17 @@ def _compute_divergence_sets(
                 elif isinstance(inst, UnknownInst) and inst.dest is not None:
                     dest = inst.dest
                     rhs = inst.raw.split("=", 1)[1] if "=" in inst.raw else inst.raw
-                    is_div = any(tok in div_vars for tok in _SSA_VAR_RE.findall(rhs))
+                    is_div = any(
+                        normalize_local_ssa_name(tok) in div_vars
+                        for tok in _SSA_VAR_RE.findall(rhs)
+                    )
+                    if not is_div and rhs.lstrip().startswith("load"):
+                        m_ld = _LOAD_SRC_PTR_RE.search(rhs)
+                        if (
+                            m_ld is not None
+                            and _trace_alloca_root(m_ld.group(1)) in div_alloca_roots
+                        ):
+                            is_div = True
 
                 if dest is not None and is_div and dest not in div_vars:
                     div_vars.add(dest)
@@ -742,17 +845,17 @@ def analyze_divergent_barriers(
             barrier_name: str | None = None
             is_warp_barrier = False
             if isinstance(inst, CallInst):
-                if inst.callee.startswith(_GPU_CTA_BARRIER_INTRINSIC_PREFIXES):
-                    barrier_name = inst.callee
-                elif inst.callee.startswith(_GPU_WARP_BARRIER_INTRINSIC_PREFIXES):
+                if inst.callee.startswith(_GPU_WARP_BARRIER_INTRINSIC_PREFIXES):
                     barrier_name = inst.callee
                     is_warp_barrier = True
+                elif inst.callee.startswith(_GPU_CTA_BARRIER_INTRINSIC_PREFIXES):
+                    barrier_name = inst.callee
             elif isinstance(inst, UnknownInst):
                 m = _INLINE_ASM_BARRIER_RE.search(inst.raw)
                 if m is not None:
                     op_name = m.group(1)
                     barrier_name = f"inline asm `{op_name}`"
-                    is_warp_barrier = op_name == "bar.warp.sync"
+                    is_warp_barrier = op_name in ("bar.warp.sync", "barrier.warp.sync")
             if barrier_name is None:
                 continue
             if is_warp_barrier:
@@ -814,13 +917,29 @@ def find_divergent_contract_lines(
 
 
 def is_cta_barrier_inst(inst: object) -> bool:
-    """Return True if ``inst`` is a CTA-wide GPU synchronization barrier."""
+    """Return True iff ``inst`` is a blocking, full-CTA GPU synchronization barrier."""
     if isinstance(inst, CallInst):
-        return inst.callee.startswith(_GPU_CTA_BARRIER_INTRINSIC_PREFIXES)
+        c = inst.callee
+        if c.startswith(_GPU_WARP_BARRIER_INTRINSIC_PREFIXES) or ".arrive" in c:
+            return False
+        if c in ("llvm.nvvm.barrier0", "llvm.amdgcn.s.barrier"):
+            return True
+        if c == "llvm.nvvm.barrier.cta.sync.aligned.all":
+            return len(inst.args) <= 1
+        if c in ("llvm.nvvm.bar.sync", "llvm.nvvm.barrier"):
+            if len(inst.args) <= 1:
+                return True
+            return len(inst.args) == 2 and inst.args[1].const_int == 0
+        return False
     if isinstance(inst, UnknownInst):
-        m = _INLINE_ASM_BARRIER_RE.search(inst.raw)
+        m = _INLINE_ASM_FULL_CTA_SYNC_RE.search(inst.raw)
         if m is not None:
-            return m.group(1) != "bar.warp.sync"
+            for stmt in m.group(1).split(";"):
+                s = stmt.strip()
+                if not s:
+                    continue
+                if s == "s_barrier" or _PTX_CTA_SYNC_STMT_RE.match(s) is not None:
+                    return True
     return False
 
 
