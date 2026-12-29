@@ -2770,3 +2770,140 @@ def test_tier5_tune_advisory_mode_and_missing_arch_cli_exit_2(
     assert ranked[-1].name == "lower_unroll_4"
     assert "lower_auto" in frontier
     assert "native_assume" in frontier
+
+
+def test_t5_race_free_struct_wrapped_smem_helper_and_global_helper_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """F34 soundness: non-inlined helpers taking struct-wrapped `addrspace(3)` pointers or
+    writing directly to a module-level `addrspace(3)` global must fail closed (`UNKNOWN`),
+    never returning a false `PROVEN` verdict.
+    """
+    # (a) Real Mojo 1.3.0 sm_80 kernel passing a struct wrapping Pointer[..., AddressSpace.shared]
+    # to a @no_inline helper before an unbarriered cross-thread read.
+    src = tmp_path / "racy_struct_smem_helper.mojo"
+    src.write_text(
+        """\
+from std.memory import Pointer, stack_allocation
+from max.gpu.memory import AddressSpace
+from max.gpu import thread_idx
+from max.gpu.host import DeviceContext
+
+
+struct SmemView[origin: MutOrigin]:
+    var ptr: Pointer[Float32, Self.origin, address_space = AddressSpace.shared]
+    var n: Int
+
+    def __init__(
+        out self,
+        ptr: Pointer[Float32, Self.origin, address_space = AddressSpace.shared],
+        n: Int,
+    ):
+        self.ptr = ptr
+        self.n = n
+
+
+@no_inline
+def helper_write[origin: MutOrigin](view: SmemView[origin], tid: Int):
+    view.ptr[unsafe_offset=tid] = Float32(1.0)
+
+
+def racy_struct_smem_kernel(out_ptr: Pointer[Float32, MutAnyOrigin]):
+    var tid = Int(thread_idx.x)
+    var smem = stack_allocation[32, Float32, address_space = AddressSpace.shared]()
+    var view = SmemView(smem, 32)
+    helper_write(view, tid)
+    var v = smem[unsafe_offset = tid ^ 1]
+    out_ptr[unsafe_offset=tid] = v
+    # @prove_race_free()
+
+
+def main() raises:
+    with DeviceContext() as ctx:
+        var d_out = ctx.enqueue_create_buffer[DType.float32](32)
+        ctx.enqueue_function[racy_struct_smem_kernel](
+            d_out.unsafe_ptr(),
+            grid_dim=1,
+            block_dim=32,
+        )
+        ctx.synchronize()
+""",
+        encoding="utf-8",
+    )
+    rep_mojo = verify_file(
+        src,
+        target_accelerator="sm_80",
+        desugar_comments=True,
+        use_cache=False,
+    )
+    assert not rep_mojo.ok, rep_mojo.format_text()
+    rf_obs_mojo = [o for o in rep_mojo.obligations if "prove_race_free" in o.detail]
+    assert len(rf_obs_mojo) == 1, rep_mojo.obligations
+    assert rf_obs_mojo[0].status == "UNKNOWN"
+    assert rf_obs_mojo[0].unknown_reason == "unsupported_smem_op"
+
+    # (b) LLVM IR helper writing directly to a module-level addrspace(3) global.
+    ir_global_helper = """\
+source_filename = "t5_race_free_global_helper.mojo"
+
+@g_smem = internal addrspace(3) global [32 x float] zeroinitializer, align 16
+
+declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+declare void @__mover_prove_race_free()
+
+define internal void @helper_write_global_smem(i32 %tid) {
+entry:
+  %p = getelementptr inbounds float, ptr addrspace(3) @g_smem, i32 %tid
+  store float 1.000000e+00, ptr addrspace(3) %p, align 4
+  ret void
+}
+
+define ptx_kernel void @kernel_calls_global_smem_helper(ptr %out) {
+entry:
+  %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  call void @helper_write_global_smem(i32 %tid)
+  %other = xor i32 %tid, 1
+  %q = getelementptr inbounds float, ptr addrspace(3) @g_smem, i32 %other
+  %v = load float, ptr addrspace(3) %q, align 4
+  %op = getelementptr inbounds float, ptr %out, i32 %tid
+  store float %v, ptr %op, align 4
+  call void @__mover_prove_race_free()
+  ret void
+}
+"""
+    rep_ir = verify_module(parse_llvm_ir(ir_global_helper))
+    assert not rep_ir.ok, rep_ir.format_text()
+    rf_obs_ir = [o for o in rep_ir.obligations if "prove_race_free" in o.detail]
+    assert len(rf_obs_ir) == 1, rep_ir.obligations
+    assert rf_obs_ir[0].status == "UNKNOWN"
+    assert rf_obs_ir[0].unknown_reason == "unsupported_smem_op"
+
+
+def test_t5_fp_packed_store_top_vector_blocks_cross_type_bitcast() -> None:
+    """F30 soundness: `store i128` of a `TOP` (unproven) `<4 x float>` packed vector must still
+    pin prior `load i128` snapshots to `float` so a later `bitcast i128 -> <8 x bfloat>` cannot
+    falsely inherit `isfinite`.
+    """
+    ir = """\
+source_filename = "t5_fp_packed_store_top_vec.mojo"
+
+declare void @__mover_requires_isfinite_ptr(ptr)
+declare void @__mover_prove_isfinite(bfloat)
+
+define void @packed_top_store_pun(ptr %p, <4 x float> %maybe_nan_vec) {
+entry:
+  call void @__mover_requires_isfinite_ptr(ptr %p)
+  %bits = load i128, ptr %p, align 16
+  %f128 = bitcast <4 x float> %maybe_nan_vec to i128
+  store i128 %f128, ptr %p, align 16
+  %bfvec = bitcast i128 %bits to <8 x bfloat>
+  %bf0 = extractelement <8 x bfloat> %bfvec, i32 0
+  call void @__mover_prove_isfinite(bfloat %bf0)
+  ret void
+}
+"""
+    rep = verify_module(parse_llvm_ir(ir))
+    assert not rep.ok, rep.format_text()
+    prvs = [o for o in rep.obligations if o.kind == "prove"]
+    assert len(prvs) == 1
+    assert prvs[0].status == "FAILED"

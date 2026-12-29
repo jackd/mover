@@ -3204,7 +3204,7 @@ def _compute_smem_ssa_vars(fn: VIRFunction, shared_globals: set[str] | frozenset
     """Compute the set of SSA/global pointer names rooted in ``ptr addrspace(3)``."""
     smem_vars: set[str] = set(shared_globals)
     for p in fn.params:
-        if p.ty.raw == "ptr addrspace(3)":
+        if "addrspace(3)" in p.ty.raw:
             smem_vars.add(p.name)
             smem_vars.add(normalize_local_ssa_name(p.name))
 
@@ -3212,12 +3212,12 @@ def _compute_smem_ssa_vars(fn: VIRFunction, shared_globals: set[str] | frozenset
         for inst in blk.instructions:
             if (
                 isinstance(inst, CastInst)
-                and (inst.src_ty.raw == "ptr addrspace(3)" or inst.dst_ty.raw == "ptr addrspace(3)")
+                and ("addrspace(3)" in inst.src_ty.raw or "addrspace(3)" in inst.dst_ty.raw)
             ) or (
                 isinstance(inst, UnknownInst)
                 and inst.dest is not None
                 and "addrspace(3)" in inst.raw
-                and inst.ty.kind == "ptr"
+                and (inst.ty.kind == "ptr" or "addrspace(3)" in inst.ty.raw)
             ):
                 dest = inst.dest
                 if dest is not None:
@@ -3245,24 +3245,49 @@ def _compute_smem_ssa_vars(fn: VIRFunction, shared_globals: set[str] | frozenset
                 if (
                     (
                         isinstance(inst, GepInst)
-                        and (inst.base.ty.raw == "ptr addrspace(3)" or _has_var(inst.base.var))
+                        and ("addrspace(3)" in inst.base.ty.raw or _has_var(inst.base.var))
                         and _add_var(inst.dest)
                     )
                     or (
                         isinstance(inst, CastInst)
-                        and inst.dst_ty.kind == "ptr"
+                        and (inst.dst_ty.kind == "ptr" or "addrspace(3)" in inst.dst_ty.raw)
                         and _has_var(inst.val.var)
                         and _add_var(inst.dest)
                     )
                     or (
+                        isinstance(inst, InsertValueInst)
+                        and (
+                            "addrspace(3)" in inst.agg_ty.raw
+                            or _has_var(inst.agg.var)
+                            or _has_var(inst.val.var)
+                        )
+                        and _add_var(inst.dest)
+                    )
+                    or (
+                        isinstance(inst, ExtractValueInst)
+                        and (
+                            "addrspace(3)" in inst.ty.raw
+                            or (inst.ty.kind == "ptr" and _has_var(inst.agg.var))
+                        )
+                        and _add_var(inst.dest)
+                    )
+                    or (
                         isinstance(inst, PhiInst)
-                        and inst.ty.kind == "ptr"
+                        and (
+                            inst.ty.kind == "ptr"
+                            or inst.ty.kind == "other"
+                            or "addrspace(3)" in inst.ty.raw
+                        )
                         and any(_has_var(op.var) for op, _ in inst.incoming)
                         and _add_var(inst.dest)
                     )
                     or (
                         isinstance(inst, SelectInst)
-                        and inst.ty.kind == "ptr"
+                        and (
+                            inst.ty.kind == "ptr"
+                            or inst.ty.kind == "other"
+                            or "addrspace(3)" in inst.ty.raw
+                        )
                         and (_has_var(inst.true_val.var) or _has_var(inst.false_val.var))
                         and _add_var(inst.dest)
                     )
@@ -6059,12 +6084,57 @@ class ModuleVerifier:
                         wl.append(succ)
 
         def _is_smem_op(op: Operand) -> bool:
-            if op.ty.raw == "ptr addrspace(3)":
+            if "addrspace(3)" in op.ty.raw:
                 return True
             return op.var is not None and (
                 op.var in self._fn_smem_ssa_vars
                 or normalize_local_ssa_name(op.var) in self._fn_smem_ssa_vars
             )
+
+        def _is_safe_race_free_call(call_inst: CallInst) -> bool:
+            c = call_inst.callee
+            return (
+                is_cta_barrier_inst(call_inst)
+                or c.startswith(
+                    (
+                        "__mover_",
+                        "llvm.nvvm.bar.warp.sync",
+                        "llvm.amdgcn.wave.barrier",
+                        "llvm.nvvm.read.ptx.sreg.",
+                        "llvm.amdgcn.workitem.id.",
+                        "llvm.amdgcn.workgroup.id.",
+                        "llvm.lifetime.",
+                        "llvm.dbg.",
+                        "llvm.assume",
+                        "llvm.invariant.",
+                        "llvm.prefetch",
+                    )
+                )
+                or c.startswith(_PURE_LLVM_INTRINSIC_PREFIXES)
+            )
+
+        def _callee_may_touch_smem(start_callee: str) -> bool:
+            visited: set[str] = set()
+            work: list[str] = [start_callee]
+            while work:
+                cname = work.pop()
+                if cname in visited:
+                    continue
+                visited.add(cname)
+                cfn = self.module.functions.get(cname)
+                if cfn is None:
+                    if not cname.startswith("llvm.") and self.module.shared_globals:
+                        return True
+                    continue
+                if self._fn_uses_addrspace3(cfn)[0]:
+                    return True
+                for cblk in cfn.blocks:
+                    for cinst in cblk.instructions:
+                        if isinstance(cinst, CallInst) and not _is_safe_race_free_call(cinst):
+                            cc = cinst.callee
+                            if cc not in visited:
+                                work.append(cc)
+            return False
 
         for blk in fn.blocks:
             if blk.label not in reachable_labels:
@@ -6077,28 +6147,10 @@ class ModuleVerifier:
                     if callee.startswith(("llvm.memset", "llvm.memcpy", "llvm.memmove")):
                         if ".p3." in callee or callee.endswith(".p3") or has_smem_arg:
                             unsupported_op = f"call @{callee}"
-                    elif has_smem_arg:
-                        is_safe_call = (
-                            is_cta_barrier_inst(b_inst)
-                            or callee.startswith(
-                                (
-                                    "__mover_",
-                                    "llvm.nvvm.bar.warp.sync",
-                                    "llvm.amdgcn.wave.barrier",
-                                    "llvm.nvvm.read.ptx.sreg.",
-                                    "llvm.amdgcn.workitem.id.",
-                                    "llvm.amdgcn.workgroup.id.",
-                                    "llvm.lifetime.",
-                                    "llvm.dbg.",
-                                    "llvm.assume",
-                                    "llvm.invariant.",
-                                    "llvm.prefetch",
-                                )
-                            )
-                            or callee.startswith(_PURE_LLVM_INTRINSIC_PREFIXES)
-                        )
-                        if not is_safe_call:
-                            unsupported_op = f"call @{callee}"
+                    elif not _is_safe_race_free_call(b_inst) and (
+                        has_smem_arg or _callee_may_touch_smem(callee)
+                    ):
+                        unsupported_op = f"call @{callee}"
                 elif isinstance(b_inst, UnknownInst):
                     raw = b_inst.raw
                     if (
@@ -6816,7 +6868,7 @@ class ModuleVerifier:
 
     def _fn_uses_addrspace3(self, fn: VIRFunction) -> tuple[bool, list[str]]:
         """Detect whether `fn` uses `ptr addrspace(3)` and return referenced shared globals."""
-        uses_as3 = any(p.ty.kind == "ptr" and p.ty.raw == "ptr addrspace(3)" for p in fn.params)
+        uses_as3 = any("addrspace(3)" in p.ty.raw for p in fn.params)
         shared_set = self.module.shared_globals
         used_globals: list[str] = []
         seen_globals: set[str] = set()
@@ -6825,7 +6877,7 @@ class ModuleVerifier:
             nonlocal uses_as3
             if op is None:
                 return
-            is_as3 = force_as3 or op.ty.raw == "ptr addrspace(3)"
+            is_as3 = force_as3 or ("addrspace(3)" in op.ty.raw)
             if is_as3:
                 uses_as3 = True
             if op.var and op.var.startswith("@") and (is_as3 or op.var in shared_set):

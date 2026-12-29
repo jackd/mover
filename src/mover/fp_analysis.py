@@ -1393,7 +1393,7 @@ def analyze_function_fp(
                         if inst.src_ty.kind == "float" and inst.dst_ty.kind != "float":
                             st = _eval_operand(inst.val, val_env)
                             elem_ty = _fp_scalar_elem_type(inst.src_ty.raw)
-                            if st != TOP and elem_ty is not None:
+                            if elem_ty is not None:
                                 packed_fp_bits[dest] = (st, elem_ty, dst_bits)
                             else:
                                 packed_fp_bits.pop(dest, None)
