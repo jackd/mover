@@ -167,6 +167,162 @@ def _merge_sidecar_vir(vir_module: VIRModule, side_mod: VIRModule) -> None:
             vir_module.global_strings.setdefault(g_name, g_val)
 
 
+IR_CACHE_SCHEMA_VERSION = 1
+_IR_CACHE_MAX_INCLUDE_FILES = 200
+_LOCAL_IMPORT_RE = re.compile(
+    r"^\s*(?:from\s+(\.+[A-Za-z0-9_.]*|[A-Za-z_][A-Za-z0-9_.]*)\s+import|import\s+([A-Za-z_][A-Za-z0-9_.]*))"
+)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _collect_dir_mojo_hashes(directory: Path, *, max_files: int) -> list[tuple[str, str]] | None:
+    """Return sorted `(rel_path, sha256)` for `.mojo`/`.🔥` files in `directory`, or None."""
+    if not directory.is_dir():
+        return []
+    entries: list[tuple[str, str]] = []
+    try:
+        for path in sorted(directory.rglob("*")):
+            if not path.is_file() or path.suffix not in (".mojo", ".🔥"):
+                continue
+            entries.append((str(path.relative_to(directory)), _sha256_file(path)))
+            if len(entries) > max_files:
+                return None
+    except OSError:
+        return None
+    return entries
+
+
+def _compute_ir_cache_key(
+    src_abs: Path,
+    *,
+    mojo: Path,
+    inc_dirs: list[Path],
+    target_accelerator: str | None,
+) -> str | None:
+    """Compute a fail-closed content hash for `emit_verify_llvm`, or None to bypass cache."""
+    try:
+        src_bytes = src_abs.read_bytes()
+        src_text = src_bytes.decode("utf-8")
+        mojo_resolved = mojo.resolve()
+        mojo_stat = mojo_resolved.stat()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+    h = hashlib.sha256()
+    h.update(f"ir_cache_v{IR_CACHE_SCHEMA_VERSION}\0".encode())
+    h.update(f"src_path={src_abs}\0".encode())
+    h.update(f"src_sha={hashlib.sha256(src_bytes).hexdigest()}\0".encode())
+    h.update(f"mojo={mojo_resolved}:{mojo_stat.st_size}:{mojo_stat.st_mtime_ns}\0".encode())
+    h.update(f"accel={target_accelerator or 'host'}\0".encode())
+
+    # Hash bundled mojo/mover/ and all explicit include_dirs.
+    for inc in inc_dirs:
+        inc_resolved = inc.resolve()
+        h.update(f"inc={inc_resolved}\0".encode())
+        dir_hashes = _collect_dir_mojo_hashes(inc_resolved, max_files=_IR_CACHE_MAX_INCLUDE_FILES)
+        if dir_hashes is None:
+            return None
+        for rel_p, file_sha in dir_hashes:
+            h.update(f"{rel_p}={file_sha}\0".encode())
+
+    # Inspect imports in `src_abs`: fail closed on relative imports; hash sibling local modules.
+    seen_local: set[str] = set()
+    for line in src_text.splitlines():
+        m = _LOCAL_IMPORT_RE.match(line)
+        if m is None:
+            continue
+        mod_spec = m.group(1) or m.group(2) or ""
+        if mod_spec.startswith("."):
+            return None
+        top_mod = mod_spec.split(".", 1)[0]
+        if not top_mod or top_mod in seen_local:
+            continue
+        seen_local.add(top_mod)
+        sibling_file = src_abs.parent / f"{top_mod}.mojo"
+        sibling_dir = src_abs.parent / top_mod
+        if sibling_file.is_file():
+            try:
+                h.update(f"local_file={sibling_file}:{_sha256_file(sibling_file)}\0".encode())
+            except OSError:
+                return None
+        elif sibling_dir.is_dir():
+            sub_hashes = _collect_dir_mojo_hashes(sibling_dir, max_files=50)
+            if sub_hashes is None:
+                return None
+            for rel_p, file_sha in sub_hashes:
+                h.update(f"local_dir={top_mod}/{rel_p}:{file_sha}\0".encode())
+
+    return h.hexdigest()
+
+
+def _is_safe_filename(name: object) -> bool:
+    return (
+        isinstance(name, str)
+        and bool(name)
+        and "/" not in name
+        and "\\" not in name
+        and name not in (".", "..")
+    )
+
+
+def _load_cached_ir(entry_dir: Path, expected_key: str) -> Path | None:
+    """Validate and return cached host `.ll` path from `entry_dir`, or None on miss/corruption."""
+    import json
+
+    manifest_path = entry_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("schema_version") != IR_CACHE_SCHEMA_VERSION or data.get("key") != expected_key:
+        return None
+    host_ll_name = data.get("host_ll")
+    host_sha = data.get("host_sha256")
+    sidecars = data.get("sidecars")
+    if (
+        not _is_safe_filename(host_ll_name)
+        or not isinstance(host_sha, str)
+        or not isinstance(sidecars, list)
+    ):
+        return None
+    assert isinstance(host_ll_name, str)
+    host_path = entry_dir / host_ll_name
+    try:
+        if not host_path.is_file() or _sha256_file(host_path) != host_sha:
+            return None
+        expected_sidecar_names: set[str] = set()
+        for item in sidecars:
+            if not isinstance(item, dict):
+                return None
+            sc_name = item.get("name")
+            sc_sha = item.get("sha256")
+            if not _is_safe_filename(sc_name) or not isinstance(sc_sha, str):
+                return None
+            assert isinstance(sc_name, str)
+            sc_path = entry_dir / sc_name
+            if not sc_path.is_file() or _sha256_file(sc_path) != sc_sha:
+                return None
+            expected_sidecar_names.add(sc_name)
+        # Ensure no unexpected stale sidecar `.ll` files exist in `entry_dir`.
+        actual_sidecar_names = {p.name for p in _sidecar_ll_paths(host_path)}
+        if actual_sidecar_names != expected_sidecar_names:
+            return None
+    except OSError:
+        return None
+    return host_path
+
+
 def emit_verify_llvm(
     source: Path,
     *,
@@ -174,14 +330,101 @@ def emit_verify_llvm(
     include_dirs: list[Path] | None = None,
     mojo_bin: Path | None = None,
     target_accelerator: str | None = None,
+    use_cache: bool = True,
 ) -> Path:
     """Compile `source` with `-D MOVER_MODE=verify --emit llvm -g1` into a cache `.ll` file."""
+    import json
+    import os
+
     src_abs = source.resolve()
     if not src_abs.exists():
         raise FileNotFoundError(f"Mojo source file not found: {src_abs}")
 
     out_dir = cache_dir if cache_dir is not None else Path.cwd() / ".mover-cache"
     out_dir.mkdir(parents=True, exist_ok=True)
+    mojo = find_mojo_binary(mojo_bin)
+    inc_dirs = [default_mojo_include_dir(), *(include_dirs or [])]
+
+    def _run_mojo_emit(target_ll: Path) -> None:
+        cmd = [
+            str(mojo),
+            "build",
+            "--emit",
+            "llvm",
+            "-g1",
+            "-D",
+            "MOVER_MODE=verify",
+        ]
+        if target_accelerator:
+            cmd.extend(["--target-accelerator", target_accelerator])
+        for inc in inc_dirs:
+            cmd.extend(["-I", str(inc)])
+        cmd.extend([str(src_abs), "-o", str(target_ll)])
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            msg = proc.stderr.strip() or proc.stdout.strip() or "mojo build failed"
+            raise MojoCompileError(f"mojo --emit llvm failed (exit {proc.returncode}):\n{msg}")
+
+    ir_key = (
+        _compute_ir_cache_key(
+            src_abs,
+            mojo=mojo,
+            inc_dirs=inc_dirs,
+            target_accelerator=target_accelerator,
+        )
+        if use_cache
+        else None
+    )
+
+    if ir_key is not None:
+        ir_root = out_dir / "ir_cache" / f"v{IR_CACHE_SCHEMA_VERSION}" / ir_key[:2]
+        entry_dir = ir_root / ir_key
+        cached_ll = _load_cached_ir(entry_dir, ir_key)
+        if cached_ll is not None:
+            return cached_ll
+
+        ir_root.mkdir(parents=True, exist_ok=True)
+        tmp_dir = Path(tempfile.mkdtemp(prefix=f".{ir_key[:8]}_", dir=str(ir_root)))
+        try:
+            tmp_ll = tmp_dir / f"{src_abs.stem}.verify.ll"
+            _run_mojo_emit(tmp_ll)
+            sidecars = _sidecar_ll_paths(tmp_ll)
+            manifest = {
+                "schema_version": IR_CACHE_SCHEMA_VERSION,
+                "key": ir_key,
+                "host_ll": tmp_ll.name,
+                "host_sha256": _sha256_file(tmp_ll),
+                "sidecars": [{"name": sc.name, "sha256": _sha256_file(sc)} for sc in sidecars],
+            }
+            (tmp_dir / "manifest.json").write_text(
+                json.dumps(manifest, sort_keys=True, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            try:
+                os.rename(tmp_dir, entry_dir)
+                return entry_dir / tmp_ll.name
+            except OSError:
+                # Another worker may have populated `entry_dir` concurrently, or it is corrupt.
+                cached_ll = _load_cached_ir(entry_dir, ir_key)
+                if cached_ll is not None:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    return cached_ll
+                # Corrupt pre-existing directory: move aside and retry atomic publish once.
+                stale_dir = Path(tempfile.mkdtemp(prefix=".stale_", dir=str(ir_root)))
+                stale_dir.rmdir()
+                try:
+                    os.rename(entry_dir, stale_dir)
+                    shutil.rmtree(stale_dir, ignore_errors=True)
+                    os.rename(tmp_dir, entry_dir)
+                    return entry_dir / tmp_ll.name
+                except OSError:
+                    # Fall back to returning the valid compiled IR inside `tmp_dir`.
+                    return tmp_ll
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+
     digest = hashlib.sha256(str(src_abs).encode()).hexdigest()[:12]
     accel = _accel_slug(target_accelerator)
     ll_path = out_dir / f"{src_abs.stem}_{digest}_{accel}.verify.ll"
@@ -190,28 +433,7 @@ def emit_verify_llvm(
     for old_sidecar in _sidecar_ll_paths(ll_path):
         old_sidecar.unlink(missing_ok=True)
 
-    mojo = find_mojo_binary(mojo_bin)
-    inc_dirs = [default_mojo_include_dir(), *(include_dirs or [])]
-
-    cmd = [
-        str(mojo),
-        "build",
-        "--emit",
-        "llvm",
-        "-g1",
-        "-D",
-        "MOVER_MODE=verify",
-    ]
-    if target_accelerator:
-        cmd.extend(["--target-accelerator", target_accelerator])
-    for inc in inc_dirs:
-        cmd.extend(["-I", str(inc)])
-    cmd.extend([str(src_abs), "-o", str(ll_path)])
-
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        msg = proc.stderr.strip() or proc.stdout.strip() or "mojo build failed"
-        raise MojoCompileError(f"mojo --emit llvm failed (exit {proc.returncode}):\n{msg}")
+    _run_mojo_emit(ll_path)
     return ll_path
 
 
@@ -221,6 +443,8 @@ def _prepare_source(
     desugar_comments: bool,
     cache_dir: Path | None,
 ) -> tuple[Path, DesugarResult | None]:
+    import os
+
     src_abs = source.resolve()
     if not src_abs.exists():
         raise FileNotFoundError(f"Mojo source file not found: {src_abs}")
@@ -235,7 +459,17 @@ def _prepare_source(
         src_abs.read_text(encoding="utf-8"),
         source_name=str(src_abs),
     )
-    desugared_path.write_text(res.source, encoding="utf-8")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{src_abs.stem}_", suffix=".desugared.tmp", dir=str(out_dir)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(res.source)
+        os.replace(tmp_path, desugared_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return desugared_path, res
 
 
@@ -454,6 +688,7 @@ def verify_file(
         include_dirs=include_dirs,
         mojo_bin=mojo_bin,
         target_accelerator=target_accelerator,
+        use_cache=use_cache,
     )
     target_src_str = str(compile_src.resolve())
     ir_text = ll_path.read_text(encoding="utf-8")
@@ -596,6 +831,7 @@ def lower_verified(
         include_dirs=include_dirs,
         mojo_bin=mojo_bin,
         target_accelerator=target_accelerator,
+        use_cache=use_cache,
     )
     target_src_str = str(compile_src.resolve())
     sidecars = _sidecar_ll_paths(ll_path)

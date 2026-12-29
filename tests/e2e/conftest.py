@@ -92,17 +92,30 @@ def pytest_terminal_summary(
     if not stats_path:
         return
     stats = terminalreporter.stats
+    passed = len(stats.get("passed", []))
+    failed = len(stats.get("failed", []))
+    error = len(stats.get("error", []))
+    skipped = len(stats.get("skipped", []))
+    xfailed = len(stats.get("xfailed", []))
+    xpassed = len(stats.get("xpassed", []))
     session = terminalreporter._session
-    collected = len(session.items) if session is not None else 0
+    collected = len(session.items) if (session is not None and session.items) else 0
+    if collected == 0:
+        num_collected = getattr(terminalreporter, "_numcollected", 0)
+        collected = (
+            int(num_collected)
+            if num_collected
+            else (passed + failed + error + skipped + xfailed + xpassed)
+        )
     payload = {
         "exitstatus": int(exitstatus),
         "collected": collected,
-        "passed": len(stats.get("passed", [])),
-        "failed": len(stats.get("failed", [])),
-        "error": len(stats.get("error", [])),
-        "skipped": len(stats.get("skipped", [])),
-        "xfailed": len(stats.get("xfailed", [])),
-        "xpassed": len(stats.get("xpassed", [])),
+        "passed": passed,
+        "failed": failed,
+        "error": error,
+        "skipped": skipped,
+        "xfailed": xfailed,
+        "xpassed": xpassed,
     }
     Path(stats_path).write_text(json.dumps(payload), encoding="utf-8")
 

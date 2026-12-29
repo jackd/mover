@@ -71,6 +71,13 @@ def _has_keyword_filter(passthrough: Sequence[str]) -> bool:
     return any(arg == "-k" or arg.startswith("-k") for arg in passthrough)
 
 
+def _default_workers() -> str:
+    # `mojo build` is internally multi-threaded; running cpu_count // 2 workers
+    # avoids thread oversubscription on 4-core VMs while still saturating cores.
+    cpus = os.cpu_count() or 1
+    return str(max(1, min(cpus // 2, 4)))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Unified opaque-box E2E test runner for mover (Tiers 1-4)."
@@ -85,6 +92,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--collect-only",
         action="store_true",
         help="Collect tests and validate minimum tier thresholds without running compilers.",
+    )
+    parser.add_argument(
+        "-n",
+        "--workers",
+        default=None,
+        help=(
+            "Number of pytest-xdist parallel workers (e.g. '2', 'auto', or '0'/'1' for serial). "
+            "Defaults to max(1, min(cpu_count // 2, 4)) when running tests; "
+            "disabled for --collect-only."
+        ),
     )
     args, passthrough = parser.parse_known_args(argv)
 
@@ -113,6 +130,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         ]
         if args.collect_only:
             cmd.append("--collect-only")
+        else:
+            workers = args.workers if args.workers is not None else _default_workers()
+            if workers not in ("0", "1"):
+                cmd.extend(["-n", workers, "--dist", "worksteal"])
         cmd.extend(passthrough)
 
         proc = subprocess.run(cmd, cwd=str(REPO_ROOT), env=env, check=False)
