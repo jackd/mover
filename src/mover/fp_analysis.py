@@ -197,13 +197,19 @@ def fp_contract_role(kind: str) -> Literal["requires", "prove", "axiom", "ensure
 
 @dataclass(frozen=True)
 class FPRequiresSummary:
-    """Summary of one floating-point precondition on a function parameter."""
+    """Summary of one floating-point precondition on a function parameter.
+
+    `param_idx == -1` represents a fail-closed unsummarizable floating-point
+    precondition (e.g., on a derived SSA expression or post-mutation pointer).
+    """
 
     param_idx: int
     required_state: FPState
     label: str
     is_ptr_elems: bool = False
     loc: SourceLoc | None = None
+    field_path: tuple[int, ...] = ()
+    required_ptr_ty: str | None = None
 
 
 @dataclass(frozen=True)
@@ -365,10 +371,16 @@ def _build_def_map(fn: VIRFunction) -> dict[str, Instruction]:
     return defs
 
 
-def _trace_ptr_root(ssa: str, def_map: dict[str, Instruction], *, max_depth: int = 16) -> str:
+def _trace_ptr_root(
+    ssa: str,
+    def_map: dict[str, Instruction],
+    *,
+    max_depth: int = 16,
+    initial_path: tuple[int, ...] = (),
+) -> str:
     """Trace a pointer SSA value back through GEP / casts / aggregate extractvalue to its root."""
     cur = normalize_local_ssa_name(ssa)
-    path: tuple[int, ...] = ()
+    path: tuple[int, ...] = initial_path
     seen: set[tuple[str, tuple[int, ...]]] = set()
     for _ in range(max_depth):
         state = (cur, path)
@@ -637,8 +649,48 @@ def is_pure_fp_condition(
     return False
 
 
+def _is_local_alloca_root(root: str, def_map: dict[str, Instruction]) -> bool:
+    def_inst = def_map.get(root)
+    return isinstance(def_inst, UnknownInst) and _strip_lhs(def_inst.raw).startswith("alloca ")
+
+
+def _inst_may_mutate_caller_memory(inst: Instruction, def_map: dict[str, Instruction]) -> bool:
+    """Return True if `inst` may mutate non-alloca (caller-visible) memory."""
+    if isinstance(inst, (ContractInst, PtrContractInst, FPContractInst)):
+        return False
+    if isinstance(inst, CallInst):
+        if inst.callee.startswith(("__mover_", "llvm.lifetime.", *_PURE_LLVM_INTRINSIC_PREFIXES)):
+            return False
+        if (
+            inst.callee.startswith(("llvm.memcpy.", "llvm.memmove.", "llvm.memset."))
+            and inst.args
+            and inst.args[0].ty.kind == "ptr"
+            and inst.args[0].var
+        ):
+            dst_root = _trace_ptr_root(inst.args[0].var, def_map)
+            return not _is_local_alloca_root(dst_root, def_map)
+        return True
+    if isinstance(inst, UnknownInst):
+        rhs = _strip_lhs(inst.raw)
+        if "call " in rhs or "invoke " in rhs or rhs.startswith(("atomicrmw ", "cmpxchg ")):
+            return True
+        if "store " in rhs or rhs.startswith("store "):
+            m_st = _ANY_STORE_PTR_RE.search(rhs)
+            if m_st is None:
+                return True
+            dst_root = _trace_ptr_root(m_st.group(1), def_map)
+            return not _is_local_alloca_root(dst_root, def_map)
+    return False
+
+
 def extract_fn_fp_requires(fn: VIRFunction) -> list[FPRequiresSummary]:
-    """Extract parameter-level floating-point preconditions for interprocedural call checking."""
+    """Extract parameter-level floating-point preconditions for interprocedural call checking.
+
+    Fail-closed invariant: every reachable `FPContractInst` with `role == "requires"`
+    produces at least one `FPRequiresSummary`. Any precondition whose target cannot be
+    mapped soundly to an unmutated entry parameter (or aggregate parameter field path)
+    emits `param_idx = -1` so call sites fail closed rather than silently dropping it.
+    """
     if not fn.blocks:
         return []
     def_map = _build_def_map(fn)
@@ -647,28 +699,62 @@ def extract_fn_fp_requires(fn: VIRFunction) -> list[FPRequiresSummary]:
     rpo, _preds = _compute_rpo(fn)
     bmap = fn.block_map()
     out: list[FPRequiresSummary] = []
+    saw_caller_mem_mutation = False
 
     for lbl in rpo:
         blk = bmap[lbl]
         for inst in blk.instructions:
             if isinstance(inst, FPContractInst) and fp_contract_role(inst.kind) == "requires":
                 req = fp_contract_req_kind(inst.kind)
-                if inst.val.var is None:
+                req_state = fp_state_for_req(req)
+                if inst.val.var is None or (inst.is_ptr_elems and saw_caller_mem_mutation):
+                    out.append(
+                        FPRequiresSummary(
+                            param_idx=-1,
+                            required_state=req_state,
+                            label=inst.kind,
+                            is_ptr_elems=inst.is_ptr_elems,
+                            loc=inst.loc,
+                            required_ptr_ty=inst.ptr_elem_ty,
+                        )
+                    )
                     continue
                 target_ssa = (
                     _trace_ptr_root(inst.val.var, def_map)
                     if inst.is_ptr_elems
                     else normalize_local_ssa_name(inst.val.var)
                 )
-                p_idx = param_to_idx.get(target_ssa)
+                fpath: tuple[int, ...] = ()
+                base_ssa = target_ssa
+                if inst.is_ptr_elems and "#" in target_ssa:
+                    base_part, raw_path = target_ssa.split("#", 1)
+                    try:
+                        fpath = tuple(int(part) for part in raw_path.split("."))
+                        base_ssa = base_part
+                    except ValueError:
+                        base_ssa = ""
+                p_idx = param_to_idx.get(base_ssa)
                 if p_idx is not None:
                     out.append(
                         FPRequiresSummary(
                             param_idx=p_idx,
-                            required_state=fp_state_for_req(req),
+                            required_state=req_state,
                             label=inst.kind,
                             is_ptr_elems=inst.is_ptr_elems,
                             loc=inst.loc,
+                            field_path=fpath,
+                            required_ptr_ty=inst.ptr_elem_ty,
+                        )
+                    )
+                else:
+                    out.append(
+                        FPRequiresSummary(
+                            param_idx=-1,
+                            required_state=req_state,
+                            label=inst.kind,
+                            is_ptr_elems=inst.is_ptr_elems,
+                            loc=inst.loc,
+                            required_ptr_ty=inst.ptr_elem_ty,
                         )
                     )
             elif (
@@ -688,6 +774,8 @@ def extract_fn_fp_requires(fn: VIRFunction) -> list[FPRequiresSummary]:
                                 loc=inst.loc,
                             )
                         )
+            elif _inst_may_mutate_caller_memory(inst, def_map):
+                saw_caller_mem_mutation = True
     return out
 
 
@@ -1265,8 +1353,18 @@ def analyze_function_fp(
                     if inst.is_ptr_elems:
                         if inst.val.var:
                             root = _trace_ptr_root(inst.val.var, def_map)
-                            cur = ptr_env.get(root, TOP)
-                            ptr_env[root] = meet_fp_state(cur, req_state)
+                            if inst.ptr_elem_ty is not None:
+                                prev_ty = ptr_ty.get(root)
+                                if prev_ty is not None and prev_ty != inst.ptr_elem_ty:
+                                    _invalidate_ptr_root(root)
+                                else:
+                                    cur = ptr_env.get(root, TOP)
+                                    ptr_env[root] = meet_fp_state(cur, req_state)
+                                    ptr_ty[root] = inst.ptr_elem_ty
+                                    _pin_packed_loads_ty(root, inst.ptr_elem_ty)
+                            else:
+                                cur = ptr_env.get(root, TOP)
+                                ptr_env[root] = meet_fp_state(cur, req_state)
                     elif inst.val.var:
                         var = normalize_local_ssa_name(inst.val.var)
                         cur = val_env.get(var, TOP)
@@ -1275,7 +1373,18 @@ def analyze_function_fp(
                     nonlocal has_val_ensures, saw_any_ensures
                     if inst.is_ptr_elems:
                         ptr_root = _trace_ptr_root(inst.val.var, def_map) if inst.val.var else None
-                        actual = ptr_env.get(ptr_root, TOP) if ptr_root is not None else TOP
+                        if ptr_root is not None:
+                            cur_ty = ptr_ty.get(ptr_root)
+                            if (
+                                inst.ptr_elem_ty is not None
+                                and cur_ty is not None
+                                and cur_ty != inst.ptr_elem_ty
+                            ):
+                                actual = TOP
+                            else:
+                                actual = ptr_env.get(ptr_root, TOP)
+                        else:
+                            actual = TOP
                     else:
                         ptr_root = None
                         actual = _eval_operand(inst.val, val_env)
@@ -1498,21 +1607,41 @@ def analyze_function_fp(
                         continue
                     loc = norm_loc(inst.loc) if norm_loc else inst.loc
                     for req_sum in callee_fp_requires[target_callee]:
-                        if req_sum.param_idx >= len(call_args):
+                        if req_sum.param_idx < 0:
                             arg: Operand | None = None
+                            arg_str = "<non-parameter expression>"
+                            actual = TOP
+                            ok = False
+                            fp_reqs_ok = False
+                        elif req_sum.param_idx >= len(call_args):
+                            arg = None
                             arg_str = f"param#{req_sum.param_idx}"
                             actual = TOP
                             ok = False
                             fp_reqs_ok = False
                         else:
                             arg = call_args[req_sum.param_idx]
-                            arg_str = str(arg)
+                            arg_str = (
+                                f"{arg}#{'/'.join(str(i) for i in req_sum.field_path)}"
+                                if req_sum.field_path
+                                else str(arg)
+                            )
                             if req_sum.is_ptr_elems:
-                                actual = (
-                                    ptr_env.get(_trace_ptr_root(arg.var, def_map), TOP)
-                                    if arg.var
-                                    else TOP
-                                )
+                                if arg.var:
+                                    caller_root = _trace_ptr_root(
+                                        arg.var, def_map, initial_path=req_sum.field_path
+                                    )
+                                    caller_ty = ptr_ty.get(caller_root)
+                                    if (
+                                        req_sum.required_ptr_ty is not None
+                                        and caller_ty is not None
+                                        and caller_ty != req_sum.required_ptr_ty
+                                    ):
+                                        actual = TOP
+                                    else:
+                                        actual = ptr_env.get(caller_root, TOP)
+                                else:
+                                    actual = TOP
                             else:
                                 actual = _eval_operand(arg, val_env)
                             ok = fp_state_satisfies(actual, req_sum.required_state)
@@ -1521,7 +1650,12 @@ def analyze_function_fp(
                         if emit_outputs:
                             c_loc = norm_loc(req_sum.loc) if norm_loc else req_sum.loc
                             c_snip = read_source_line(c_loc) if c_loc is not None else None
-                            if arg is None:
+                            if req_sum.param_idx < 0:
+                                detail = (
+                                    f"call to {target_callee}: {req_sum.label} on non-parameter "
+                                    "expression cannot be verified at call site"
+                                )
+                            elif arg is None:
                                 detail = (
                                     f"call to {target_callee}: {req_sum.label}({arg_str})"
                                     f" failed (missing argument at index {req_sum.param_idx})"
@@ -1634,19 +1768,33 @@ def analyze_function_fp(
                         )
                     if inst.dest is not None and ens_sum.return_ptr_state != TOP:
                         dest = normalize_local_ssa_name(inst.dest)
-                        ptr_env[dest] = meet_fp_state(
-                            ptr_env.get(dest, TOP), ens_sum.return_ptr_state
-                        )
-                        if ens_sum.return_ptr_ty is not None:
-                            ptr_ty[dest] = ens_sum.return_ptr_ty
+                        prev_ret_ty = ptr_ty.get(dest)
+                        if (
+                            ens_sum.return_ptr_ty is not None
+                            and prev_ret_ty is not None
+                            and prev_ret_ty != ens_sum.return_ptr_ty
+                        ):
+                            _invalidate_ptr_root(dest)
+                        else:
+                            ptr_env[dest] = meet_fp_state(
+                                ptr_env.get(dest, TOP), ens_sum.return_ptr_state
+                            )
+                            if ens_sum.return_ptr_ty is not None:
+                                ptr_ty[dest] = ens_sum.return_ptr_ty
+                                _pin_packed_loads_ty(dest, ens_sum.return_ptr_ty)
                     for p_idx, p_state, p_ty in ens_sum.param_ptr_ensures:
                         if p_idx < len(inst.args):
                             arg_var = inst.args[p_idx].var
                             if arg_var:
                                 root = _trace_ptr_root(arg_var, def_map)
-                                ptr_env[root] = meet_fp_state(ptr_env.get(root, TOP), p_state)
-                                if p_ty is not None:
-                                    ptr_ty[root] = p_ty
+                                prev_ty = ptr_ty.get(root)
+                                if p_ty is not None and prev_ty is not None and prev_ty != p_ty:
+                                    _invalidate_ptr_root(root)
+                                else:
+                                    ptr_env[root] = meet_fp_state(ptr_env.get(root, TOP), p_state)
+                                    if p_ty is not None:
+                                        ptr_ty[root] = p_ty
+                                        _pin_packed_loads_ty(root, p_ty)
                 continue
 
             if isinstance(inst, UnknownInst):
@@ -1934,8 +2082,11 @@ def analyze_function_fp(
                             continue
                         loc = norm_loc(inst.loc) if norm_loc else inst.loc
                         for req_sum in callee_fp_requires[target_callee]:
-                            if req_sum.param_idx >= len(call_args):
+                            if req_sum.param_idx < 0:
                                 arg_u: Operand | None = None
+                                arg_u_str = "<non-parameter expression>"
+                            elif req_sum.param_idx >= len(call_args):
+                                arg_u = None
                                 arg_u_str = f"param#{req_sum.param_idx}"
                             else:
                                 arg_u = call_args[req_sum.param_idx]

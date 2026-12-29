@@ -2907,3 +2907,169 @@ entry:
     prvs = [o for o in rep.obligations if o.kind == "prove"]
     assert len(prvs) == 1
     assert prvs[0].status == "FAILED"
+
+
+def test_t5_fp_interproc_nonparam_requires_fails_closed(tmp_path: Path) -> None:
+    """Soundness: `@no_inline` callee with `requires_positive(x + 0.0)` must NOT drop
+    the precondition at call sites or allow `caller(NaN)` to verify as `PROVEN`.
+    """
+    src = tmp_path / "fp_nonparam_req.mojo"
+    src.write_text(
+        """from mover import ensures_positive, prove_positive, requires_positive
+
+@no_inline
+def callee(x: Float32) -> Float32:
+    var y = x + Float32(0.0)
+    requires_positive(y)
+    ensures_positive(y)
+    return y
+
+def caller(z: Float32) -> Float32:
+    var r = callee(z)
+    prove_positive(r)
+    return r
+
+def main():
+    var nan_val = Float32(0.0) / Float32(0.0)
+    print(caller(nan_val))
+""",
+        encoding="utf-8",
+    )
+    rep = verify_file(src, cache_dir=tmp_path / "cache", use_cache=False)
+    assert not rep.ok, rep.format_text()
+    failed_kinds = {o.kind for o in rep.obligations if o.status == "FAILED"}
+    assert "call_requires" in failed_kinds
+    assert "prove" in failed_kinds
+
+
+def test_t5_fp_interproc_struct_field_and_post_mutation_requires() -> None:
+    """Soundness: struct field >= 1 pointer FP requires checks caller field root, while
+    post-mutation pointer `requires_positive(p)` fails closed at call sites and uncalled
+    non-param FP `requires` surfaces in `entrypoint_preconditions`.
+    """
+    ir = """\
+source_filename = "t5_fp_struct_and_mut.mojo"
+
+%Pair = type { i64, ptr }
+
+declare void @__mover_requires_isfinite_ptr__float32_1(ptr)
+declare void @__mover_requires_positive_ptr__float32_1(ptr)
+declare void @__mover_ensures_isfinite__float32_1(float)
+declare void @__mover_ensures_positive_ptr__float32_1(ptr)
+declare void @__mover_prove_isfinite__float32_1(float)
+declare void @__mover_prove_positive_ptr__float32_1(ptr)
+
+define float @load_pair(%Pair %s) {
+entry:
+  %p = extractvalue %Pair %s, 1
+  call void @__mover_requires_isfinite_ptr__float32_1(ptr %p)
+  %v = load float, ptr %p, align 4
+  call void @__mover_ensures_isfinite__float32_1(float %v)
+  ret float %v
+}
+
+define float @good_pair_caller(ptr %good) {
+entry:
+  call void @__mover_requires_isfinite_ptr__float32_1(ptr %good)
+  %s0 = insertvalue %Pair undef, i64 1, 0
+  %s1 = insertvalue %Pair %s0, ptr %good, 1
+  %r = call float @load_pair(%Pair %s1)
+  call void @__mover_prove_isfinite__float32_1(float %r)
+  ret float %r
+}
+
+define float @bad_pair_caller(ptr %unverified) {
+entry:
+  %s0 = insertvalue %Pair undef, i64 1, 0
+  %s1 = insertvalue %Pair %s0, ptr %unverified, 1
+  %r = call float @load_pair(%Pair %s1)
+  call void @__mover_prove_isfinite__float32_1(float %r)
+  ret float %r
+}
+
+define void @post_mut_callee(ptr %p, float %unk) {
+entry:
+  store float %unk, ptr %p, align 4
+  call void @__mover_requires_positive_ptr__float32_1(ptr %p)
+  call void @__mover_ensures_positive_ptr__float32_1(ptr %p)
+  ret void
+}
+
+define void @post_mut_caller(ptr %pos_p, float %unk) {
+entry:
+  call void @__mover_requires_positive_ptr__float32_1(ptr %pos_p)
+  call void @post_mut_callee(ptr %pos_p, float %unk)
+  call void @__mover_prove_positive_ptr__float32_1(ptr %pos_p)
+  ret void
+}
+
+define float @uncalled_derived_req(float %x) {
+entry:
+  %y = fadd float %x, 0.0
+  call void @__mover_requires_positive_ptr__float32_1(ptr null)
+  ret float %y
+}
+"""
+    rep = verify_module(parse_llvm_ir(ir))
+    good_obs = [o for o in rep.obligations if o.function == "good_pair_caller"]
+    assert good_obs and all(o.status == "PROVEN" for o in good_obs), good_obs
+
+    bad_obs = [o for o in rep.obligations if o.function == "bad_pair_caller"]
+    assert any(o.kind == "call_requires" and o.status == "FAILED" for o in bad_obs), bad_obs
+    assert any(o.kind == "prove" and o.status == "FAILED" for o in bad_obs), bad_obs
+
+    mut_obs = [o for o in rep.obligations if o.function == "post_mut_caller"]
+    assert any(o.kind == "call_requires" and o.status == "FAILED" for o in mut_obs), mut_obs
+    assert any(o.kind == "prove" and o.status == "FAILED" for o in mut_obs), mut_obs
+
+    ep_fns = {ep.function for ep in rep.entrypoint_preconditions}
+    assert "uncalled_derived_req" in ep_fns
+
+
+def test_t5_fp_pointer_dtype_pinning_blocks_f32_to_f16_bitcast_and_int_ptr(
+    tmp_path: Path,
+) -> None:
+    """Soundness: `requires_positive` on a `Float32` pointer pins `ptr_ty = 'float'`
+    immediately so a first load as packed `i32` + `bitcast -> <2 x half>` (or `half`)
+    cannot reinterpret `Float32` bits (`0x047FFF01 > 0`) as positive `Float16` (`0xFF01 = NaN`),
+    and Mojo rejects `requires_isfinite` on `Int32` scalars/pointers at compile time.
+    """
+    ir = """\
+source_filename = "t5_fp_ptr_f32_to_f16_pun.mojo"
+
+declare void @__mover_requires_positive_ptr__float32_1(ptr)
+declare void @__mover_prove_positive__float16_1(half)
+
+define half @pun_f32_ptr_as_f16(ptr %p) {
+entry:
+  call void @__mover_requires_positive_ptr__float32_1(ptr %p)
+  %bits = load i32, ptr %p, align 4
+  %hvec = bitcast i32 %bits to <2 x half>
+  %h0 = extractelement <2 x half> %hvec, i32 0
+  call void @__mover_prove_positive__float16_1(half %h0)
+  ret half %h0
+}
+"""
+    rep = verify_module(parse_llvm_ir(ir))
+    assert not rep.ok, rep.format_text()
+    assert len(rep.obligations) == 1
+    assert rep.obligations[0].status == "FAILED"
+
+    bad_mojo = tmp_path / "bad_int_fp.mojo"
+    bad_mojo.write_text(
+        """from std.memory import Pointer
+from mover import requires_isfinite
+
+def bad(p: Pointer[Int32, MutAnyOrigin]):
+    requires_isfinite(p)
+
+def main():
+    var x = Int32(7)
+    bad(Pointer(to=x))
+""",
+        encoding="utf-8",
+    )
+    from mover.pipeline import MojoCompileError
+
+    with pytest.raises(MojoCompileError, match="floating-point"):
+        verify_file(bad_mojo, cache_dir=tmp_path / "c_int", use_cache=False)

@@ -264,6 +264,7 @@ class FPContractInst:
     reason: str = ""
     loc: SourceLoc | None = None
     ir_line: int = 0
+    ptr_elem_ty: str | None = None
 
 
 @dataclass(frozen=True)

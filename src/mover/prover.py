@@ -9240,7 +9240,7 @@ class ModuleVerifier:
                     *(f for f, _ in fn_sum.requires_formulas),
                     *fn_sum.entry_axiom_formulas,
                 ]
-                if assumps and isinstance(sym, z3.BitVecRef):
+                if assumps and isinstance(sym, z3.BitVecRef) and self._is_sat(assumps):
                     bits = sym.size()
                     zero = z3.BitVecVal(0, bits)
                     if is_unsigned:

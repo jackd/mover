@@ -169,9 +169,44 @@ def _merge_sidecar_vir(vir_module: VIRModule, side_mod: VIRModule) -> None:
 
 IR_CACHE_SCHEMA_VERSION = 1
 _IR_CACHE_MAX_INCLUDE_FILES = 200
-_LOCAL_IMPORT_RE = re.compile(
-    r"^\s*(?:from\s+(\.+[A-Za-z0-9_.]*|[A-Za-z_][A-Za-z0-9_.]*)\s+import|import\s+([A-Za-z_][A-Za-z0-9_.]*))"
-)
+_FROM_IMPORT_RE = re.compile(r"^\s*from\s+(\.+[A-Za-z0-9_.]*|[A-Za-z_][A-Za-z0-9_.]*)\s+import\b")
+_PLAIN_IMPORT_RE = re.compile(r"^\s*import\s+(.+)$")
+
+
+def _extract_local_import_top_mods(
+    src_text: str, *, allow_single_dot_pkg: bool = False
+) -> list[str] | None:
+    """Return ordered top-level imported module names, or None to fail closed (relative import)."""
+    mods: list[str] = []
+    for raw_line in src_text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        m_from = _FROM_IMPORT_RE.match(line)
+        if m_from is not None:
+            mod_spec = m_from.group(1)
+            if mod_spec.startswith("."):
+                if allow_single_dot_pkg and not mod_spec.startswith(".."):
+                    continue
+                return None
+            top_mod = mod_spec.split(".", 1)[0]
+            if top_mod:
+                mods.append(top_mod)
+            continue
+        m_imp = _PLAIN_IMPORT_RE.match(line)
+        if m_imp is not None:
+            clause = m_imp.group(1)
+            for part in clause.split(","):
+                tokens = part.strip().split()
+                if not tokens:
+                    continue
+                mod_spec = tokens[0]
+                if mod_spec.startswith("."):
+                    return None
+                top_mod = mod_spec.split(".", 1)[0]
+                if top_mod and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", top_mod):
+                    mods.append(top_mod)
+    return mods
 
 
 def _sha256_file(path: Path) -> str:
@@ -205,8 +240,12 @@ def _compute_ir_cache_key(
     mojo: Path,
     inc_dirs: list[Path],
     target_accelerator: str | None,
+    import_root_dir: Path | None = None,
 ) -> str | None:
     """Compute a fail-closed content hash for `emit_verify_llvm`, or None to bypass cache."""
+    import os
+    from collections import deque
+
     try:
         src_bytes = src_abs.read_bytes()
         src_text = src_bytes.decode("utf-8")
@@ -216,11 +255,15 @@ def _compute_ir_cache_key(
         return None
 
     h = hashlib.sha256()
-    h.update(f"ir_cache_v{IR_CACHE_SCHEMA_VERSION}\0".encode())
+    h.update(f"ir_cache_v{IR_CACHE_SCHEMA_VERSION}:rev2\0".encode())
     h.update(f"src_path={src_abs}\0".encode())
     h.update(f"src_sha={hashlib.sha256(src_bytes).hexdigest()}\0".encode())
     h.update(f"mojo={mojo_resolved}:{mojo_stat.st_size}:{mojo_stat.st_mtime_ns}\0".encode())
     h.update(f"accel={target_accelerator or 'host'}\0".encode())
+
+    for env_k, env_v in sorted(os.environ.items()):
+        if env_k.startswith(("MOJO_", "MODULAR_")):
+            h.update(f"env:{env_k}={env_v}\0".encode())
 
     # Hash bundled mojo/mover/ and all explicit include_dirs.
     for inc in inc_dirs:
@@ -232,32 +275,62 @@ def _compute_ir_cache_key(
         for rel_p, file_sha in dir_hashes:
             h.update(f"{rel_p}={file_sha}\0".encode())
 
-    # Inspect imports in `src_abs`: fail closed on relative imports; hash sibling local modules.
+    # Transitive BFS over local modules reachable from `base_dir`: fail closed on relative imports.
+    base_dir = (import_root_dir or src_abs.parent).resolve()
     seen_local: set[str] = set()
-    for line in src_text.splitlines():
-        m = _LOCAL_IMPORT_RE.match(line)
-        if m is None:
-            continue
-        mod_spec = m.group(1) or m.group(2) or ""
-        if mod_spec.startswith("."):
+    scanned_files_count = 1
+    worklist: deque[tuple[str, bool]] = deque([(src_text, False)])
+
+    while worklist:
+        cur_text, in_pkg_dir = worklist.popleft()
+        top_mods = _extract_local_import_top_mods(cur_text, allow_single_dot_pkg=in_pkg_dir)
+        if top_mods is None:
             return None
-        top_mod = mod_spec.split(".", 1)[0]
-        if not top_mod or top_mod in seen_local:
-            continue
-        seen_local.add(top_mod)
-        sibling_file = src_abs.parent / f"{top_mod}.mojo"
-        sibling_dir = src_abs.parent / top_mod
-        if sibling_file.is_file():
-            try:
-                h.update(f"local_file={sibling_file}:{_sha256_file(sibling_file)}\0".encode())
-            except OSError:
-                return None
-        elif sibling_dir.is_dir():
-            sub_hashes = _collect_dir_mojo_hashes(sibling_dir, max_files=50)
-            if sub_hashes is None:
-                return None
-            for rel_p, file_sha in sub_hashes:
-                h.update(f"local_dir={top_mod}/{rel_p}:{file_sha}\0".encode())
+        for top_mod in top_mods:
+            if top_mod in seen_local:
+                continue
+            seen_local.add(top_mod)
+            matched_file = False
+            for ext in (".mojo", ".🔥"):
+                sibling_file = base_dir / f"{top_mod}{ext}"
+                if sibling_file.is_file():
+                    matched_file = True
+                    scanned_files_count += 1
+                    if scanned_files_count > _IR_CACHE_MAX_INCLUDE_FILES:
+                        return None
+                    try:
+                        sib_bytes = sibling_file.read_bytes()
+                        sib_sha = hashlib.sha256(sib_bytes).hexdigest()
+                        sib_text = sib_bytes.decode("utf-8")
+                    except (OSError, UnicodeDecodeError):
+                        return None
+                    h.update(f"local_file={sibling_file}:{sib_sha}\0".encode())
+                    worklist.append((sib_text, False))
+            if matched_file:
+                continue
+            sibling_dir = base_dir / top_mod
+            if sibling_dir.is_dir():
+                sub_hashes = _collect_dir_mojo_hashes(sibling_dir, max_files=50)
+                if sub_hashes is None:
+                    return None
+                for rel_p, file_sha in sub_hashes:
+                    scanned_files_count += 1
+                    if scanned_files_count > _IR_CACHE_MAX_INCLUDE_FILES:
+                        return None
+                    h.update(f"local_dir={top_mod}/{rel_p}:{file_sha}\0".encode())
+                    try:
+                        pkg_text = (sibling_dir / rel_p).read_text(encoding="utf-8")
+                    except (OSError, UnicodeDecodeError):
+                        return None
+                    worklist.append((pkg_text, True))
+                continue
+            for pkg_ext in (".mojoc", ".mojopkg"):
+                sibling_pkg = base_dir / f"{top_mod}{pkg_ext}"
+                if sibling_pkg.is_file():
+                    try:
+                        h.update(f"local_pkg={sibling_pkg}:{_sha256_file(sibling_pkg)}\0".encode())
+                    except OSError:
+                        return None
 
     return h.hexdigest()
 

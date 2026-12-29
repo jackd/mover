@@ -179,3 +179,35 @@ def test_ir_cache_gpu_sidecar_hit_and_corrupt_sidecar_recovery(
     sidecars3 = _sidecar_ll_paths(ll3)
     assert len(sidecars3) == len(sidecars1)
     assert "; corrupted sidecar" not in sidecars3[0].read_text(encoding="utf-8")
+
+
+def test_ir_cache_transitive_local_import_invalidation(tmp_path: Path) -> None:
+    """Soundness: mutating depth-2+ local import `c.mojo` (`a -> b -> c`) must invalidate
+    `a.mojo`'s cached verification IR so broken transitive `@always_inline` helpers are caught.
+    """
+    cache_dir = tmp_path / "cache"
+    mod_c = tmp_path / "mod_c.mojo"
+    mod_b = tmp_path / "mod_b.mojo"
+    mod_a = tmp_path / "mod_a.mojo"
+
+    mod_c.write_text("@always_inline\ndef leaf_val() -> Int:\n    return 16\n", encoding="utf-8")
+    mod_b.write_text(
+        "from mod_c import leaf_val\n"
+        "@always_inline\ndef mid_val() -> Int:\n    return leaf_val()\n",
+        encoding="utf-8",
+    )
+    mod_a.write_text(
+        "from mover import prove\nfrom mod_b import mid_val\n"
+        "def main():\n    prove(mid_val() == 16)\n",
+        encoding="utf-8",
+    )
+
+    rep1 = verify_file(mod_a, cache_dir=cache_dir, use_cache=True)
+    assert rep1.ok, rep1.format_text()
+
+    # Mutate transitive dependency `mod_c.mojo` without touching `mod_a.mojo` or `mod_b.mojo`.
+    mod_c.write_text("@always_inline\ndef leaf_val() -> Int:\n    return 0\n", encoding="utf-8")
+
+    rep2 = verify_file(mod_a, cache_dir=cache_dir, use_cache=True)
+    assert not rep2.ok, "Expected stale IR cache invalidation when transitive import mod_c changed"
+    assert rep2.failed_count == 1

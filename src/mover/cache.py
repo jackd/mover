@@ -408,6 +408,7 @@ def _ser_inst(
             inst.kind,
             _ser_operand(inst.val),
             inst.is_ptr_elems,
+            inst.ptr_elem_ty,
             inst.reason,
             loc_s,
             _rel_ir(inst.ir_line, base_ir),
@@ -621,6 +622,7 @@ def compute_fn_cache_key(
     """Compute SHA-256 cache key for a single function verification."""
     payload = {
         "schema_version": CACHE_SCHEMA_VERSION,
+        "key_revision": 2,
         "mover_version": _mover_version(),
         "z3_version": z3.get_version_string(),
         "options": {

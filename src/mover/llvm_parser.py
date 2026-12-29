@@ -4075,9 +4075,19 @@ def _parse_instruction(
                         "__mover_ensures_nonneg": ("ensures_nonneg", False),
                         "__mover_ensures_nonneg_ptr": ("ensures_nonneg", True),
                     }
-                    # Strip optional PTX-safe `__<dtype>_<width>` mangling suffix emitted by
-                    # `mojo/mover/contracts.mojo` to avoid LLVM signature conflicts when a
-                    # single module uses float contracts on multiple SIMD types.
+                    fp_elem_ty: str | None = None
+                    if "::" not in callee:
+                        m_fp_sfx = _FP_SIMD_SUFFIX_RE.search(callee)
+                        if m_fp_sfx is not None:
+                            raw_sfx = m_fp_sfx.group(0)
+                            # `raw_sfx` has form `__<dtype>_<width>`
+                            dt_name = raw_sfx[2:].rsplit("_", 1)[0]
+                            fp_elem_ty = {
+                                "float16": "half",
+                                "bfloat16": "bfloat",
+                                "float32": "float",
+                                "float64": "double",
+                            }.get(dt_name, f"dtype:{dt_name}")
                     fp_callee = _FP_SIMD_SUFFIX_RE.sub("", callee) if "::" not in callee else callee
                     fp_direct_callee = _FP_ADDRSPACE_SUFFIX_RE.sub("", fp_callee)
                     if fp_direct_callee in fp_direct_map:
@@ -4089,6 +4099,7 @@ def _parse_instruction(
                                 is_ptr_elems=is_ptr,
                                 loc=loc,
                                 ir_line=ir_line,
+                                ptr_elem_ty=fp_elem_ty if is_ptr else None,
                             ),
                             None,
                         )
@@ -4118,6 +4129,7 @@ def _parse_instruction(
                                     reason=fp_reason,
                                     loc=loc,
                                     ir_line=ir_line,
+                                    ptr_elem_ty=fp_elem_ty if fp_is_ptr else None,
                                 ),
                                 None,
                             )

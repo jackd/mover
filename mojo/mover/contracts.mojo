@@ -721,6 +721,9 @@ def _fp_simd_suffix[dtype: DType, width: Int]() -> String:
 @always_inline
 def requires_isfinite(x: SIMD):
     """Precondition: floating-point value/vector `x` is finite (not NaN, not +/-Inf)."""
+    comptime assert (
+        x.dtype.is_floating_point()
+    ), "mover.requires_isfinite requires a floating-point SIMD/Scalar value"
     comptime if _MOVER_MODE == "verify":
         comptime sym = "__mover_requires_isfinite" + _fp_simd_suffix[x.dtype, x.length]()
         external_call[sym, NoneType](x)
@@ -730,27 +733,37 @@ def requires_isfinite(x: SIMD):
 
 @always_inline
 def requires_isfinite[
-    T: AnyType,
+    dtype: DType,
     origin: Origin,
     address_space: AddressSpace = AddressSpace.generic,
-](p: Pointer[T, origin, address_space=address_space]):
+](p: Pointer[Scalar[dtype], origin, address_space=address_space]):
     """Precondition: floating-point elements loaded through `p` are finite."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.requires_isfinite requires a pointer to a floating-point Scalar type"
     comptime if _MOVER_MODE == "verify":
-        comptime sym = _addrspace_sym[
-            "__mover_requires_isfinite_ptr", address_space
-        ]()
+        comptime sym = (
+            _addrspace_sym["__mover_requires_isfinite_ptr", address_space]()
+            + _fp_simd_suffix[dtype, 1]()
+        )
         external_call[sym, NoneType](p)
 
 
 @always_inline
-def requires_isfinite[T: AnyType, origin: Origin](s: Span[T, origin]):
+def requires_isfinite[dtype: DType, origin: Origin](s: Span[Scalar[dtype], origin]):
     """Precondition: floating-point elements in Span `s` are finite."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.requires_isfinite requires a Span of a floating-point Scalar type"
     requires_isfinite(s.unsafe_ptr())
 
 
 @always_inline
 def prove_isfinite(x: SIMD):
     """Obligation: prove floating-point value/vector `x` is finite."""
+    comptime assert (
+        x.dtype.is_floating_point()
+    ), "mover.prove_isfinite requires a floating-point SIMD/Scalar value"
     comptime if _MOVER_MODE == "verify":
         comptime sym = "__mover_prove_isfinite" + _fp_simd_suffix[x.dtype, x.length]()
         external_call[sym, NoneType](x)
@@ -760,27 +773,37 @@ def prove_isfinite(x: SIMD):
 
 @always_inline
 def prove_isfinite[
-    T: AnyType,
+    dtype: DType,
     origin: Origin,
     address_space: AddressSpace = AddressSpace.generic,
-](p: Pointer[T, origin, address_space=address_space]):
+](p: Pointer[Scalar[dtype], origin, address_space=address_space]):
     """Obligation: prove floating-point elements loaded through `p` are finite."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.prove_isfinite requires a pointer to a floating-point Scalar type"
     comptime if _MOVER_MODE == "verify":
-        comptime sym = _addrspace_sym[
-            "__mover_prove_isfinite_ptr", address_space
-        ]()
+        comptime sym = (
+            _addrspace_sym["__mover_prove_isfinite_ptr", address_space]()
+            + _fp_simd_suffix[dtype, 1]()
+        )
         external_call[sym, NoneType](p)
 
 
 @always_inline
-def prove_isfinite[T: AnyType, origin: Origin](s: Span[T, origin]):
+def prove_isfinite[dtype: DType, origin: Origin](s: Span[Scalar[dtype], origin]):
     """Obligation: prove floating-point elements in Span `s` are finite."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.prove_isfinite requires a Span of a floating-point Scalar type"
     prove_isfinite(s.unsafe_ptr())
 
 
 @always_inline
 def ensures_isfinite(x: SIMD):
     """Postcondition: floating-point value/vector `x` is finite (not NaN, not +/-Inf)."""
+    comptime assert (
+        x.dtype.is_floating_point()
+    ), "mover.ensures_isfinite requires a floating-point SIMD/Scalar value"
     comptime if _MOVER_MODE == "verify":
         comptime sym = "__mover_ensures_isfinite" + _fp_simd_suffix[x.dtype, x.length]()
         external_call[sym, NoneType](x)
@@ -790,27 +813,37 @@ def ensures_isfinite(x: SIMD):
 
 @always_inline
 def ensures_isfinite[
-    T: AnyType,
+    dtype: DType,
     origin: Origin,
     address_space: AddressSpace = AddressSpace.generic,
-](p: Pointer[T, origin, address_space=address_space]):
+](p: Pointer[Scalar[dtype], origin, address_space=address_space]):
     """Postcondition: floating-point elements loaded through `p` are finite."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.ensures_isfinite requires a pointer to a floating-point Scalar type"
     comptime if _MOVER_MODE == "verify":
-        comptime sym = _addrspace_sym[
-            "__mover_ensures_isfinite_ptr", address_space
-        ]()
+        comptime sym = (
+            _addrspace_sym["__mover_ensures_isfinite_ptr", address_space]()
+            + _fp_simd_suffix[dtype, 1]()
+        )
         external_call[sym, NoneType](p)
 
 
 @always_inline
-def ensures_isfinite[T: AnyType, origin: Origin](s: Span[T, origin]):
+def ensures_isfinite[dtype: DType, origin: Origin](s: Span[Scalar[dtype], origin]):
     """Postcondition: floating-point elements in Span `s` are finite."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.ensures_isfinite requires a Span of a floating-point Scalar type"
     ensures_isfinite(s.unsafe_ptr())
 
 
 @always_inline
 def axiom_isfinite[reason: StringLiteral](x: SIMD):
     """Audited trust-boundary axiom: floating-point value/vector `x` is finite."""
+    comptime assert (
+        x.dtype.is_floating_point()
+    ), "mover.axiom_isfinite requires a floating-point SIMD/Scalar value"
     comptime if _MOVER_MODE == "verify":
         comptime sym = (
             _ptx_safe_axiom_symbol("__mover_axiom_isfinite_hex_", String(reason))
@@ -824,30 +857,42 @@ def axiom_isfinite[reason: StringLiteral](x: SIMD):
 @always_inline
 def axiom_isfinite[
     reason: StringLiteral,
-    T: AnyType,
+    dtype: DType,
     origin: Origin,
     address_space: AddressSpace = AddressSpace.generic,
-](p: Pointer[T, origin, address_space=address_space]):
+](p: Pointer[Scalar[dtype], origin, address_space=address_space]):
     """Audited trust-boundary axiom: floating-point elements loaded through `p` are finite."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.axiom_isfinite requires a pointer to a floating-point Scalar type"
     comptime if _MOVER_MODE == "verify":
         comptime base = _addrspace_sym[
             "__mover_axiom_isfinite_ptr", address_space
         ]()
-        comptime sym = _ptx_safe_axiom_symbol(base + "_hex_", String(reason))
+        comptime sym = (
+            _ptx_safe_axiom_symbol(base + "_hex_", String(reason))
+            + _fp_simd_suffix[dtype, 1]()
+        )
         external_call[sym, NoneType](p)
 
 
 @always_inline
 def axiom_isfinite[
-    reason: StringLiteral, T: AnyType, origin: Origin
-](s: Span[T, origin]):
+    reason: StringLiteral, dtype: DType, origin: Origin
+](s: Span[Scalar[dtype], origin]):
     """Audited trust-boundary axiom: floating-point elements in Span `s` are finite."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.axiom_isfinite requires a Span of a floating-point Scalar type"
     axiom_isfinite[reason](s.unsafe_ptr())
 
 
 @always_inline
 def requires_positive(x: SIMD):
     """Precondition: floating-point value/vector `x` is finite and strictly > 0.0."""
+    comptime assert (
+        x.dtype.is_floating_point()
+    ), "mover.requires_positive requires a floating-point SIMD/Scalar value"
     comptime if _MOVER_MODE == "verify":
         comptime sym = "__mover_requires_positive" + _fp_simd_suffix[x.dtype, x.length]()
         external_call[sym, NoneType](x)
@@ -859,27 +904,37 @@ def requires_positive(x: SIMD):
 
 @always_inline
 def requires_positive[
-    T: AnyType,
+    dtype: DType,
     origin: Origin,
     address_space: AddressSpace = AddressSpace.generic,
-](p: Pointer[T, origin, address_space=address_space]):
+](p: Pointer[Scalar[dtype], origin, address_space=address_space]):
     """Precondition: floating-point elements loaded through `p` are finite and > 0.0."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.requires_positive requires a pointer to a floating-point Scalar type"
     comptime if _MOVER_MODE == "verify":
-        comptime sym = _addrspace_sym[
-            "__mover_requires_positive_ptr", address_space
-        ]()
+        comptime sym = (
+            _addrspace_sym["__mover_requires_positive_ptr", address_space]()
+            + _fp_simd_suffix[dtype, 1]()
+        )
         external_call[sym, NoneType](p)
 
 
 @always_inline
-def requires_positive[T: AnyType, origin: Origin](s: Span[T, origin]):
+def requires_positive[dtype: DType, origin: Origin](s: Span[Scalar[dtype], origin]):
     """Precondition: floating-point elements in Span `s` are finite and > 0.0."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.requires_positive requires a Span of a floating-point Scalar type"
     requires_positive(s.unsafe_ptr())
 
 
 @always_inline
 def prove_positive(x: SIMD):
     """Obligation: prove floating-point value/vector `x` is finite and strictly > 0.0."""
+    comptime assert (
+        x.dtype.is_floating_point()
+    ), "mover.prove_positive requires a floating-point SIMD/Scalar value"
     comptime if _MOVER_MODE == "verify":
         comptime sym = "__mover_prove_positive" + _fp_simd_suffix[x.dtype, x.length]()
         external_call[sym, NoneType](x)
@@ -891,27 +946,37 @@ def prove_positive(x: SIMD):
 
 @always_inline
 def prove_positive[
-    T: AnyType,
+    dtype: DType,
     origin: Origin,
     address_space: AddressSpace = AddressSpace.generic,
-](p: Pointer[T, origin, address_space=address_space]):
+](p: Pointer[Scalar[dtype], origin, address_space=address_space]):
     """Obligation: prove floating-point elements loaded through `p` are finite and > 0.0."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.prove_positive requires a pointer to a floating-point Scalar type"
     comptime if _MOVER_MODE == "verify":
-        comptime sym = _addrspace_sym[
-            "__mover_prove_positive_ptr", address_space
-        ]()
+        comptime sym = (
+            _addrspace_sym["__mover_prove_positive_ptr", address_space]()
+            + _fp_simd_suffix[dtype, 1]()
+        )
         external_call[sym, NoneType](p)
 
 
 @always_inline
-def prove_positive[T: AnyType, origin: Origin](s: Span[T, origin]):
+def prove_positive[dtype: DType, origin: Origin](s: Span[Scalar[dtype], origin]):
     """Obligation: prove floating-point elements in Span `s` are finite and > 0.0."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.prove_positive requires a Span of a floating-point Scalar type"
     prove_positive(s.unsafe_ptr())
 
 
 @always_inline
 def ensures_positive(x: SIMD):
     """Postcondition: floating-point value/vector `x` is finite and strictly > 0.0."""
+    comptime assert (
+        x.dtype.is_floating_point()
+    ), "mover.ensures_positive requires a floating-point SIMD/Scalar value"
     comptime if _MOVER_MODE == "verify":
         comptime sym = "__mover_ensures_positive" + _fp_simd_suffix[x.dtype, x.length]()
         external_call[sym, NoneType](x)
@@ -923,27 +988,37 @@ def ensures_positive(x: SIMD):
 
 @always_inline
 def ensures_positive[
-    T: AnyType,
+    dtype: DType,
     origin: Origin,
     address_space: AddressSpace = AddressSpace.generic,
-](p: Pointer[T, origin, address_space=address_space]):
+](p: Pointer[Scalar[dtype], origin, address_space=address_space]):
     """Postcondition: floating-point elements loaded through `p` are finite and > 0.0."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.ensures_positive requires a pointer to a floating-point Scalar type"
     comptime if _MOVER_MODE == "verify":
-        comptime sym = _addrspace_sym[
-            "__mover_ensures_positive_ptr", address_space
-        ]()
+        comptime sym = (
+            _addrspace_sym["__mover_ensures_positive_ptr", address_space]()
+            + _fp_simd_suffix[dtype, 1]()
+        )
         external_call[sym, NoneType](p)
 
 
 @always_inline
-def ensures_positive[T: AnyType, origin: Origin](s: Span[T, origin]):
+def ensures_positive[dtype: DType, origin: Origin](s: Span[Scalar[dtype], origin]):
     """Postcondition: floating-point elements in Span `s` are finite and > 0.0."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.ensures_positive requires a Span of a floating-point Scalar type"
     ensures_positive(s.unsafe_ptr())
 
 
 @always_inline
 def axiom_positive[reason: StringLiteral](x: SIMD):
     """Audited trust-boundary axiom: floating-point value/vector `x` is finite and > 0.0."""
+    comptime assert (
+        x.dtype.is_floating_point()
+    ), "mover.axiom_positive requires a floating-point SIMD/Scalar value"
     comptime if _MOVER_MODE == "verify":
         comptime sym = (
             _ptx_safe_axiom_symbol("__mover_axiom_positive_hex_", String(reason))
@@ -959,30 +1034,42 @@ def axiom_positive[reason: StringLiteral](x: SIMD):
 @always_inline
 def axiom_positive[
     reason: StringLiteral,
-    T: AnyType,
+    dtype: DType,
     origin: Origin,
     address_space: AddressSpace = AddressSpace.generic,
-](p: Pointer[T, origin, address_space=address_space]):
+](p: Pointer[Scalar[dtype], origin, address_space=address_space]):
     """Audited trust-boundary axiom: floating-point elements through `p` are finite and > 0.0."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.axiom_positive requires a pointer to a floating-point Scalar type"
     comptime if _MOVER_MODE == "verify":
         comptime base = _addrspace_sym[
             "__mover_axiom_positive_ptr", address_space
         ]()
-        comptime sym = _ptx_safe_axiom_symbol(base + "_hex_", String(reason))
+        comptime sym = (
+            _ptx_safe_axiom_symbol(base + "_hex_", String(reason))
+            + _fp_simd_suffix[dtype, 1]()
+        )
         external_call[sym, NoneType](p)
 
 
 @always_inline
 def axiom_positive[
-    reason: StringLiteral, T: AnyType, origin: Origin
-](s: Span[T, origin]):
+    reason: StringLiteral, dtype: DType, origin: Origin
+](s: Span[Scalar[dtype], origin]):
     """Audited trust-boundary axiom: floating-point elements in Span `s` are finite and > 0.0."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.axiom_positive requires a Span of a floating-point Scalar type"
     axiom_positive[reason](s.unsafe_ptr())
 
 
 @always_inline
 def requires_nonneg(x: SIMD):
     """Precondition: floating-point value/vector `x` is finite and >= 0.0."""
+    comptime assert (
+        x.dtype.is_floating_point()
+    ), "mover.requires_nonneg requires a floating-point SIMD/Scalar value"
     comptime if _MOVER_MODE == "verify":
         comptime sym = "__mover_requires_nonneg" + _fp_simd_suffix[x.dtype, x.length]()
         external_call[sym, NoneType](x)
@@ -994,27 +1081,37 @@ def requires_nonneg(x: SIMD):
 
 @always_inline
 def requires_nonneg[
-    T: AnyType,
+    dtype: DType,
     origin: Origin,
     address_space: AddressSpace = AddressSpace.generic,
-](p: Pointer[T, origin, address_space=address_space]):
+](p: Pointer[Scalar[dtype], origin, address_space=address_space]):
     """Precondition: floating-point elements loaded through `p` are finite and >= 0.0."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.requires_nonneg requires a pointer to a floating-point Scalar type"
     comptime if _MOVER_MODE == "verify":
-        comptime sym = _addrspace_sym[
-            "__mover_requires_nonneg_ptr", address_space
-        ]()
+        comptime sym = (
+            _addrspace_sym["__mover_requires_nonneg_ptr", address_space]()
+            + _fp_simd_suffix[dtype, 1]()
+        )
         external_call[sym, NoneType](p)
 
 
 @always_inline
-def requires_nonneg[T: AnyType, origin: Origin](s: Span[T, origin]):
+def requires_nonneg[dtype: DType, origin: Origin](s: Span[Scalar[dtype], origin]):
     """Precondition: floating-point elements in Span `s` are finite and >= 0.0."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.requires_nonneg requires a Span of a floating-point Scalar type"
     requires_nonneg(s.unsafe_ptr())
 
 
 @always_inline
 def prove_nonneg(x: SIMD):
     """Obligation: prove floating-point value/vector `x` is finite and >= 0.0."""
+    comptime assert (
+        x.dtype.is_floating_point()
+    ), "mover.prove_nonneg requires a floating-point SIMD/Scalar value"
     comptime if _MOVER_MODE == "verify":
         comptime sym = "__mover_prove_nonneg" + _fp_simd_suffix[x.dtype, x.length]()
         external_call[sym, NoneType](x)
@@ -1026,27 +1123,37 @@ def prove_nonneg(x: SIMD):
 
 @always_inline
 def prove_nonneg[
-    T: AnyType,
+    dtype: DType,
     origin: Origin,
     address_space: AddressSpace = AddressSpace.generic,
-](p: Pointer[T, origin, address_space=address_space]):
+](p: Pointer[Scalar[dtype], origin, address_space=address_space]):
     """Obligation: prove floating-point elements loaded through `p` are finite and >= 0.0."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.prove_nonneg requires a pointer to a floating-point Scalar type"
     comptime if _MOVER_MODE == "verify":
-        comptime sym = _addrspace_sym[
-            "__mover_prove_nonneg_ptr", address_space
-        ]()
+        comptime sym = (
+            _addrspace_sym["__mover_prove_nonneg_ptr", address_space]()
+            + _fp_simd_suffix[dtype, 1]()
+        )
         external_call[sym, NoneType](p)
 
 
 @always_inline
-def prove_nonneg[T: AnyType, origin: Origin](s: Span[T, origin]):
+def prove_nonneg[dtype: DType, origin: Origin](s: Span[Scalar[dtype], origin]):
     """Obligation: prove floating-point elements in Span `s` are finite and >= 0.0."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.prove_nonneg requires a Span of a floating-point Scalar type"
     prove_nonneg(s.unsafe_ptr())
 
 
 @always_inline
 def ensures_nonneg(x: SIMD):
     """Postcondition: floating-point value/vector `x` is finite and >= 0.0."""
+    comptime assert (
+        x.dtype.is_floating_point()
+    ), "mover.ensures_nonneg requires a floating-point SIMD/Scalar value"
     comptime if _MOVER_MODE == "verify":
         comptime sym = "__mover_ensures_nonneg" + _fp_simd_suffix[x.dtype, x.length]()
         external_call[sym, NoneType](x)
@@ -1058,27 +1165,37 @@ def ensures_nonneg(x: SIMD):
 
 @always_inline
 def ensures_nonneg[
-    T: AnyType,
+    dtype: DType,
     origin: Origin,
     address_space: AddressSpace = AddressSpace.generic,
-](p: Pointer[T, origin, address_space=address_space]):
+](p: Pointer[Scalar[dtype], origin, address_space=address_space]):
     """Postcondition: floating-point elements loaded through `p` are finite and >= 0.0."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.ensures_nonneg requires a pointer to a floating-point Scalar type"
     comptime if _MOVER_MODE == "verify":
-        comptime sym = _addrspace_sym[
-            "__mover_ensures_nonneg_ptr", address_space
-        ]()
+        comptime sym = (
+            _addrspace_sym["__mover_ensures_nonneg_ptr", address_space]()
+            + _fp_simd_suffix[dtype, 1]()
+        )
         external_call[sym, NoneType](p)
 
 
 @always_inline
-def ensures_nonneg[T: AnyType, origin: Origin](s: Span[T, origin]):
+def ensures_nonneg[dtype: DType, origin: Origin](s: Span[Scalar[dtype], origin]):
     """Postcondition: floating-point elements in Span `s` are finite and >= 0.0."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.ensures_nonneg requires a Span of a floating-point Scalar type"
     ensures_nonneg(s.unsafe_ptr())
 
 
 @always_inline
 def axiom_nonneg[reason: StringLiteral](x: SIMD):
     """Audited trust-boundary axiom: floating-point value/vector `x` is finite and >= 0.0."""
+    comptime assert (
+        x.dtype.is_floating_point()
+    ), "mover.axiom_nonneg requires a floating-point SIMD/Scalar value"
     comptime if _MOVER_MODE == "verify":
         comptime sym = (
             _ptx_safe_axiom_symbol("__mover_axiom_nonneg_hex_", String(reason))
@@ -1094,24 +1211,33 @@ def axiom_nonneg[reason: StringLiteral](x: SIMD):
 @always_inline
 def axiom_nonneg[
     reason: StringLiteral,
-    T: AnyType,
+    dtype: DType,
     origin: Origin,
     address_space: AddressSpace = AddressSpace.generic,
-](p: Pointer[T, origin, address_space=address_space]):
+](p: Pointer[Scalar[dtype], origin, address_space=address_space]):
     """Audited trust-boundary axiom: floating-point elements through `p` are finite and >= 0.0."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.axiom_nonneg requires a pointer to a floating-point Scalar type"
     comptime if _MOVER_MODE == "verify":
         comptime base = _addrspace_sym[
             "__mover_axiom_nonneg_ptr", address_space
         ]()
-        comptime sym = _ptx_safe_axiom_symbol(base + "_hex_", String(reason))
+        comptime sym = (
+            _ptx_safe_axiom_symbol(base + "_hex_", String(reason))
+            + _fp_simd_suffix[dtype, 1]()
+        )
         external_call[sym, NoneType](p)
 
 
 @always_inline
 def axiom_nonneg[
-    reason: StringLiteral, T: AnyType, origin: Origin
-](s: Span[T, origin]):
+    reason: StringLiteral, dtype: DType, origin: Origin
+](s: Span[Scalar[dtype], origin]):
     """Audited trust-boundary axiom: floating-point elements in Span `s` are finite and >= 0.0."""
+    comptime assert (
+        dtype.is_floating_point()
+    ), "mover.axiom_nonneg requires a Span of a floating-point Scalar type"
     axiom_nonneg[reason](s.unsafe_ptr())
 
 
