@@ -47,6 +47,8 @@ from mover.pipeline import (
     _prepare_source,
     _remap_report_locs,
     _sidecar_ll_paths,
+    _suppress_resolved_lowering_warnings,
+    _with_orig_source_include,
     default_mojo_include_dir,
     emit_verify_llvm,
     find_mojo_binary,
@@ -467,12 +469,14 @@ def tune_file(
         compile_src, desugar_res = _prepare_source(
             src_abs, desugar_comments=desugar_comments, cache_dir=work_dir
         )
+        eff_inc_dirs = _with_orig_source_include(src_abs, compile_src, include_dirs)
         ll_path = emit_verify_llvm(
             compile_src,
             cache_dir=work_dir,
-            include_dirs=include_dirs,
+            include_dirs=eff_inc_dirs,
             mojo_bin=mojo_bin,
             target_accelerator=target_accelerator,
+            import_root_dir=src_abs.parent,
         )
         target_src_str = str(compile_src.resolve())
         sidecars = _sidecar_ll_paths(ll_path)
@@ -502,6 +506,9 @@ def tune_file(
         else:
             _append_unparsed_comment_warnings(report, src_abs)
 
+        if "native_assume" not in selected_variants:
+            _suppress_resolved_lowering_warnings(report)
+
         if not report.passes_policy(forbid_axioms=forbid_axioms, deny_warnings=deny_warnings):
             return TuneReport(
                 ok=False,
@@ -528,7 +535,7 @@ def tune_file(
                     compile_src,
                     opt_level=opt_level,
                     target_accelerator=target_accelerator,
-                    include_dirs=include_dirs,
+                    include_dirs=eff_inc_dirs,
                     mojo_bin=mojo_bin,
                     work_dir=var_dir,
                 )

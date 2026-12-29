@@ -1321,11 +1321,55 @@ def _consume_return_expr(
         extra_lines.append((seg, cur_idx + 1))
 
 
+def _ensures_uses_result(expr: str) -> bool:
+    return _bind_ensures_result(expr) != expr
+
+
+def _sig_has_top_level_return_arrow(sig_text: str) -> bool:
+    """Return True if `sig_text` (up to signature closing `:`) has a top-level `->` return type."""
+    depth = 0
+    i = 0
+    n = len(sig_text)
+    while i < n:
+        ch = sig_text[i]
+        if ch in ('"', "'"):
+            q = ch
+            i += 1
+            while i < n:
+                if sig_text[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if sig_text[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "#":
+            while i < n and sig_text[i] != "\n":
+                i += 1
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif depth == 0 and sig_text.startswith("->", i):
+            return True
+        i += 1
+    return False
+
+
 @dataclass
 class _FnScope:
     indent: int
     ensures: list[tuple[str, int]]
+    body_indent: str = "    "
+    has_return_type: bool = False
     return_count: int = 0
+    ended_with_top_return: bool = False
+
+    @property
+    def uses_result(self) -> bool:
+        return any(_ensures_uses_result(c) for c, _ in self.ensures)
 
 
 def _compute_import_insertion_index(raw_lines: list[str], line_in_doc: list[bool]) -> int:
@@ -1377,6 +1421,17 @@ def desugar_mojo_source(
         out_lines.append(code)
         line_map[len(out_lines)] = orig_line
 
+    def insert_emitted_lines_at(pos: int, entries: list[tuple[str, int]]) -> None:
+        if not entries:
+            return
+        shift = len(entries)
+        old_len = len(out_lines)
+        for idx_ln in range(old_len, pos, -1):
+            line_map[idx_ln + shift] = line_map[idx_ln]
+        for off, (code_s, orig_l) in enumerate(entries):
+            out_lines.insert(pos + off, code_s)
+            line_map[pos + 1 + off] = orig_l
+
     # Precompute multiline docstring membership and post-close tail for every line.
     line_in_doc: list[bool] = []
     line_post_doc_tail: list[str | None] = []
@@ -1398,13 +1453,33 @@ def desugar_mojo_source(
     def pop_fn_scopes_to(cur_indent: int) -> None:
         while fn_scopes and cur_indent <= fn_scopes[-1].indent:
             finished = fn_scopes.pop()
-            if finished.ensures and finished.return_count == 0:
-                ens_line = finished.ensures[0][1]
-                raise _err(
-                    source_name,
-                    ens_line,
-                    "'@ensures' contract attached to function without a value-returning 'return'",
-                )
+            if not finished.ensures:
+                continue
+            if finished.has_return_type or finished.uses_result:
+                if finished.return_count == 0:
+                    ens_line = finished.ensures[0][1]
+                    raise _err(
+                        source_name,
+                        ens_line,
+                        "'@ensures' contract attached to function without a "
+                        "value-returning 'return'",
+                    )
+            elif not finished.ended_with_top_return:
+                ins_pos = len(out_lines)
+                while ins_pos > 0:
+                    prev_out = out_lines[ins_pos - 1]
+                    prev_s = prev_out.strip()
+                    if not prev_s or (
+                        prev_s.startswith("#") and _indent_width(prev_out) <= finished.indent
+                    ):
+                        ins_pos -= 1
+                        continue
+                    break
+                fallthrough_entries = [
+                    (f"{finished.body_indent}{ens_call}", ens_ln)
+                    for ens_call, ens_ln in finished.ensures
+                ]
+                insert_emitted_lines_at(ins_pos, fallthrough_entries)
 
     def emit_instrumented_return(
         r_indent: str,
@@ -1413,14 +1488,17 @@ def desugar_mojo_source(
         ret_lineno: int,
         scope: _FnScope,
     ) -> None:
+        last_expr_code = _strip_inline_comment(extra_lines[-1][0]) if extra_lines else first_rhs
+        ret_suffix = "^" if last_expr_code.rstrip().endswith("^") else ""
         emit(f"{r_indent}var __mover_result = {first_rhs}", ret_lineno)
         for extra_raw, extra_ln in extra_lines:
             emit(extra_raw, extra_ln)
         for ens_call, ens_line in scope.ensures:
             bound = _bind_ensures_result(ens_call)
             emit(f"{r_indent}{bound}", ens_line)
-        emit(f"{r_indent}return __mover_result", ret_lineno)
+        emit(f"{r_indent}return __mover_result{ret_suffix}", ret_lineno)
         scope.return_count += 1
+        scope.ended_with_top_return = _indent_width(r_indent) == _indent_width(scope.body_indent)
 
     def process_ensures_body_line(
         cur_line: str,
@@ -1441,15 +1519,23 @@ def desugar_mojo_source(
         if m_ret is not None:
             r_indent = m_ret.group(1)
             ret_kw_end = len(r_indent) + len("return")
-            if line_idx is not None:
-                first_rhs, extra_lines, end_idx = _consume_return_expr(
-                    raw_lines, line_idx, ret_kw_end, source_name
+            src_lines = raw_lines if line_idx is not None else [cur_line]
+            s_idx = line_idx if line_idx is not None else 0
+            tail_code = _strip_inline_comment(src_lines[s_idx][ret_kw_end:]).strip()
+            if not tail_code and not scope.uses_result and not scope.has_return_type:
+                for ens_call, ens_line in scope.ensures:
+                    emit(f"{r_indent}{ens_call}", ens_line)
+                emit(cur_line, orig_ln)
+                scope.return_count += 1
+                scope.ended_with_top_return = _indent_width(r_indent) == _indent_width(
+                    scope.body_indent
                 )
-                emit_instrumented_return(r_indent, first_rhs, extra_lines, orig_ln, scope)
-                return end_idx + 1
-            first_rhs, extra_lines, _ = _consume_return_expr([cur_line], 0, ret_kw_end, source_name)
+                return (line_idx + 1) if line_idx is not None else 1
+            first_rhs, extra_lines, end_idx = _consume_return_expr(
+                src_lines, s_idx, ret_kw_end, source_name
+            )
             emit_instrumented_return(r_indent, first_rhs, extra_lines, orig_ln, scope)
-            return 1
+            return (end_idx + 1) if line_idx is not None else 1
 
         if _INLINE_BRANCH_RE.match(code) is not None:
             _, colon_idx, _ = _scan_line_delims_and_top_colon(cur_line, 0)
@@ -1460,21 +1546,24 @@ def desugar_mojo_source(
                 if m_inl_ret is not None:
                     stmt_ws = _leading_ws(cur_line)
                     inner_indent = _child_indent(stmt_ws)
-                    emit(cur_line[: colon_idx + 1], orig_ln)
                     ret_kw_col = colon_idx + 1 + len(m_inl_ret.group(1)) + len("return")
-                    if line_idx is not None:
-                        first_rhs, extra_lines, end_idx = _consume_return_expr(
-                            raw_lines, line_idx, ret_kw_col, source_name
-                        )
-                        emit_instrumented_return(
-                            inner_indent, first_rhs, extra_lines, orig_ln, scope
-                        )
-                        return end_idx + 1
-                    first_rhs, extra_lines, _ = _consume_return_expr(
-                        [cur_line], 0, ret_kw_col, source_name
+                    src_lines = raw_lines if line_idx is not None else [cur_line]
+                    s_idx = line_idx if line_idx is not None else 0
+                    tail_code = _strip_inline_comment(src_lines[s_idx][ret_kw_col:]).strip()
+                    if not tail_code and not scope.uses_result and not scope.has_return_type:
+                        emit(cur_line[: colon_idx + 1], orig_ln)
+                        for ens_call, ens_line in scope.ensures:
+                            emit(f"{inner_indent}{ens_call}", ens_line)
+                        emit(f"{inner_indent}return", orig_ln)
+                        scope.return_count += 1
+                        scope.ended_with_top_return = False
+                        return (line_idx + 1) if line_idx is not None else 1
+                    emit(cur_line[: colon_idx + 1], orig_ln)
+                    first_rhs, extra_lines, end_idx = _consume_return_expr(
+                        src_lines, s_idx, ret_kw_col, source_name
                     )
                     emit_instrumented_return(inner_indent, first_rhs, extra_lines, orig_ln, scope)
-                    return 1
+                    return (end_idx + 1) if line_idx is not None else 1
 
         if _contains_unquoted_keyword(cur_line, "return"):
             raise _err(
@@ -1482,6 +1571,9 @@ def desugar_mojo_source(
                 orig_ln,
                 "inline/compound 'return' statement is not supported in function with '@ensures'",
             )
+
+        if code.strip() and _indent_width(cur_line) == _indent_width(scope.body_indent):
+            scope.ended_with_top_return = False
 
         if line_idx is None:
             emit(cur_line, orig_ln)
@@ -1667,6 +1759,7 @@ def desugar_mojo_source(
             inline_body: tuple[str, int] | None = None
             closed_sig = False
             def_lineno = orig_lineno
+            sig_chunks: list[str] = []
 
             while i < n:
                 cur_hdr = raw_lines[i]
@@ -1680,6 +1773,7 @@ def desugar_mojo_source(
                         if colon_idx is not None:
                             closed_sig = True
                             tail_offset = len(cur_hdr) - len(hdr_post_tail) + colon_idx
+                            sig_chunks.append(hdr_post_tail[:colon_idx])
                             after_colon_raw = cur_hdr[tail_offset + 1 :]
                             after_colon_code = _strip_inline_comment(after_colon_raw).strip()
                             if after_colon_code and has_contracts:
@@ -1691,6 +1785,7 @@ def desugar_mojo_source(
                                     inline_body = ("", cur_ln)
                             i += 1
                             break
+                        sig_chunks.append(hdr_post_tail)
                     emit(cur_hdr, cur_ln)
                     i += 1
                     continue
@@ -1703,6 +1798,7 @@ def desugar_mojo_source(
                 hdr_depth, colon_idx, hdr_bs = _scan_line_delims_and_top_colon(cur_hdr, hdr_depth)
                 if colon_idx is not None:
                     closed_sig = True
+                    sig_chunks.append(cur_hdr[:colon_idx])
                     after_colon_raw = cur_hdr[colon_idx + 1 :]
                     after_colon_code = _strip_inline_comment(after_colon_raw).strip()
                     if after_colon_code and has_contracts:
@@ -1714,6 +1810,7 @@ def desugar_mojo_source(
                             inline_body = ("", cur_ln)
                     i += 1
                     break
+                sig_chunks.append(cur_hdr)
                 emit(cur_hdr, cur_ln)
                 i += 1
 
@@ -1730,6 +1827,7 @@ def desugar_mojo_source(
 
             stmt_delim_depth = hdr_depth if inline_body is not None else 0
             prev_backslash = hdr_bs if inline_body is not None else False
+            has_ret_arrow = _sig_has_top_level_return_arrow("\n".join(sig_chunks))
 
             if has_contracts:
                 body_indent = _child_indent(fn_ws)
@@ -1748,7 +1846,12 @@ def desugar_mojo_source(
                     emit(f"{body_indent}{call_str}", dir_line)
                 pending_pre = []
 
-                scope = _FnScope(indent=fn_indent, ensures=pending_ensures)
+                scope = _FnScope(
+                    indent=fn_indent,
+                    ensures=pending_ensures,
+                    body_indent=body_indent,
+                    has_return_type=has_ret_arrow,
+                )
                 pending_ensures = []
                 if inline_body is not None:
                     synth_line = f"{body_indent}{inline_body[0]}"
@@ -1759,16 +1862,26 @@ def desugar_mojo_source(
                     else:
                         emit(synth_line, inline_body[1])
                     if scope.ensures and scope.return_count == 0:
-                        raise _err(
-                            source_name,
-                            scope.ensures[0][1],
-                            "'@ensures' contract attached to function without a "
-                            "value-returning 'return'",
-                        )
+                        if scope.has_return_type or scope.uses_result:
+                            raise _err(
+                                source_name,
+                                scope.ensures[0][1],
+                                "'@ensures' contract attached to function without a "
+                                "value-returning 'return'",
+                            )
+                        for ens_call, ens_ln in scope.ensures:
+                            emit(f"{body_indent}{ens_call}", ens_ln)
                 else:
                     fn_scopes.append(scope)
             elif inline_body is None:
-                fn_scopes.append(_FnScope(indent=fn_indent, ensures=[]))
+                fn_scopes.append(
+                    _FnScope(
+                        indent=fn_indent,
+                        ensures=[],
+                        body_indent=_child_indent(fn_ws),
+                        has_return_type=has_ret_arrow,
+                    )
+                )
             continue
 
         if _DECORATOR_RE.match(line):

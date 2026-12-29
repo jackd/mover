@@ -175,3 +175,33 @@ def test_synth_swizzle_rejects_non_pow2_banks(bad_banks: int) -> None:
             width=4,
             num_banks=bad_banks,
         )
+
+
+@pytest.mark.parametrize("bad_width", [0, -2, 3, 6])
+def test_synth_swizzle_rejects_non_pow2_width(bad_width: int) -> None:
+    with pytest.raises(ValueError, match="power of two"):
+        synthesize_swizzle(
+            rows=32,
+            cols=64,
+            dtype="float32",
+            width=bad_width,
+        )
+
+    proc = _run_cli(
+        "synth-swizzle",
+        "--rows",
+        "32",
+        "--cols",
+        "64",
+        "--dtype",
+        "float32",
+        "--width",
+        str(bad_width),
+        "--json",
+    )
+    assert proc.returncode == 2
+    assert "Traceback" not in proc.stderr
+    err = json.loads(proc.stdout)
+    assert err["ok"] is False
+    assert err["error"]["type"] == "ValueError"
+    assert "power of two" in err["error"]["message"]

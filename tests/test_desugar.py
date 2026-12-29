@@ -333,7 +333,7 @@ def main():
 
 def test_ensures_rejects_void_functions_and_bare_returns() -> None:
     void_src = """# @requires(x > 0)
-# @ensures(x > 999999)
+# @ensures(result > 999999)
 @no_inline
 def void_fn(x: Int):
     var y = x + 1
@@ -342,8 +342,17 @@ def void_fn(x: Int):
     with pytest.raises(ValueError, match=r"void\.mojo:2:.*@ensures"):
         desugar_mojo_source(void_src, source_name="void.mojo")
 
-    # Nested helper returning a value must NOT satisfy outer void function's `# @ensures`.
-    void_with_nested = """# @ensures(x > 999999)
+    # Value-returning `-> Int` signature missing a value `return` still fails closed.
+    missing_ret_src = """# @ensures(x > 0)
+def bad_val_fn(x: Int) -> Int:
+    var y = x + 1
+    _ = y
+"""
+    with pytest.raises(ValueError, match=r"missing_ret\.mojo:1:.*@ensures"):
+        desugar_mojo_source(missing_ret_src, source_name="missing_ret.mojo")
+
+    # Nested helper returning a value must NOT satisfy outer void `# @ensures(result...)`.
+    void_with_nested = """# @ensures(result > 999999)
 def void_outer(x: Int):
     def inner() -> Int:
         return 1
@@ -352,7 +361,7 @@ def void_outer(x: Int):
     with pytest.raises(ValueError, match=r"nested_void\.mojo:1:.*@ensures"):
         desugar_mojo_source(void_with_nested, source_name="nested_void.mojo")
 
-    bare_ret_comment_src = """# @ensures(x > 0)
+    bare_ret_comment_src = """# @ensures(result > 0)
 def early_void(x: Int):
     if x < 0:
         return  # early exit
@@ -360,12 +369,91 @@ def early_void(x: Int):
     with pytest.raises(ValueError, match=r"bare\.mojo:4:.*bare 'return'"):
         desugar_mojo_source(bare_ret_comment_src, source_name="bare.mojo")
 
-    inline_bare_ret_src = """# @ensures(x > 0)
+    inline_bare_ret_src = """# @ensures(result > 0)
 def inline_void(x: Int):
     if x < 0: return  # early exit
 """
     with pytest.raises(ValueError, match=r"inl_bare\.mojo:3:.*bare 'return'"):
         desugar_mojo_source(inline_bare_ret_src, source_name="inl_bare.mojo")
+
+
+def test_desugar_void_out_param_ensures_move_only_return_and_sibling_import(
+    tmp_path: Path,
+) -> None:
+    """Void `result`-free `@ensures*` instruments bare returns & fallthrough, `return xs^`
+    preserves transfer sigils, and `--comments` resolves sibling local `.mojo` imports.
+    """
+    # 1) Void function fallthrough + early bare `return` + nested `def inner() -> Int`
+    #    must check `result`-free `# @ensures(...)` on every exit path (non-vacuous FAILED).
+    bad_void_src = """# @requires(x >= 0)
+# @ensures(x > 999999)
+@no_inline
+def early_void(x: Int):
+    def inner() -> Int:
+        return 1
+    _ = inner()
+    if x == 0:
+        return  # early exit must NOT bypass @ensures!
+    var y = x + 1
+    _ = y
+
+def main():
+    early_void(0)
+"""
+    bad_void_file = tmp_path / "bad_void_ensures.mojo"
+    bad_void_file.write_text(bad_void_src, encoding="utf-8")
+    rep_bad_void = verify_file(
+        bad_void_file, desugar_comments=True, cache_dir=tmp_path / "cache_bad_void"
+    )
+    assert not rep_bad_void.ok
+    assert rep_bad_void.failed_count >= 1
+
+    # 2) Combined positive module:
+    #    - sibling local `.mojo` import under `--comments` (no manual `-I` flag),
+    #    - void out-buffer `# @ensures_isfinite(out_p)` across early bare `return` + fallthrough,
+    #    - strictly move-only `OwnedVal(Movable)` return `return box^` with `# @ensures(...)`.
+    helper_file = tmp_path / "sibling_helper.mojo"
+    helper_file.write_text(
+        "@always_inline\ndef finite_const() -> Float32:\n    return Float32(2.5)\n",
+        encoding="utf-8",
+    )
+    good_src = """from std.memory import Pointer
+from sibling_helper import finite_const
+
+@fieldwise_init
+struct OwnedVal(Movable):
+    var v: Int
+
+# @requires_isfinite(out_p)
+# @ensures_isfinite(out_p)
+@no_inline
+def write_out[origin: MutOrigin](out_p: Pointer[Float32, origin], flag: Int):
+    if flag == 0:
+        out_p[] = Float32(1.0)
+        return
+    out_p[] = finite_const()
+
+# @requires(x > 0)
+# @ensures(result.v > 0)
+@no_inline
+def make_owned_val(x: Int) -> OwnedVal:
+    var box = OwnedVal(x)
+    return box^
+
+def main():
+    var v = Float32(0.5)
+    var p = Pointer(to=v)
+    # @axiom_isfinite["stack scalar init"](p)
+    write_out(p, 1)
+    # @prove_isfinite(p)
+    var owned = make_owned_val(4)
+    # @prove(owned.v > 0)
+"""
+    good_file = tmp_path / "good_void_and_move.mojo"
+    good_file.write_text(good_src, encoding="utf-8")
+    rep_good = verify_file(good_file, desugar_comments=True, cache_dir=tmp_path / "cache_good_void")
+    assert rep_good.ok, rep_good.format_text()
+    assert rep_good.proven_count >= 4
 
 
 def test_ensures_enforces_inline_if_return_and_multiline_commented_returns(

@@ -17,6 +17,7 @@ from mover.ir_lower import (
 from mover.pipeline import (
     MojoCompileError,
     _prepare_source,
+    _with_orig_source_include,
     default_mojo_include_dir,
     find_mojo_binary,
     lower_verified,
@@ -446,7 +447,8 @@ def diff_verified(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     mojo = find_mojo_binary(mojo_bin)
-    inc_dirs = [default_mojo_include_dir(), *(include_dirs or [])]
+    eff_inc_dirs = _with_orig_source_include(source, compile_src, include_dirs)
+    inc_dirs = [default_mojo_include_dir(), *eff_inc_dirs]
 
     base_asm, base_ptx_files = _emit_asm(
         compile_src,

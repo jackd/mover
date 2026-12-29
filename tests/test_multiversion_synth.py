@@ -384,3 +384,133 @@ def test_multiversion_proves_and_upgrades_aligned_vec4_kernel(tmp_path: Path) ->
     )
     assert v_rep.axioms == []
     assert v_rep.warnings == []
+
+
+def test_synthesize_handles_multiline_imports_idx_coords_and_substring_fn_names() -> None:
+    """Multiline `from ... import (...)`, `Coord(Idx(...))`, and `rope` vs `rope_ragged`."""
+    src = (
+        "from std.memory import (\n"
+        "    Pointer,\n"
+        ")\n"
+        "from layout import (\n"
+        "    Coord,\n"
+        "    Idx,\n"
+        "    TileTensor,\n"
+        "    row_major,\n"
+        ")\n"
+        "from max.gpu import block_idx, thread_idx\n\n"
+        "def rope(\n"
+        "    out_ptr: Pointer[Float32, MutAnyOrigin],\n"
+        "    rows_arg: Int64,\n"
+        "    cols_arg: Int64,\n"
+        "):\n"
+        "    var tid = Int(thread_idx.x)\n"
+        "    var row = Int(block_idx.x)\n"
+        "    var rows = Int(rows_arg)\n"
+        "    var cols = Int(cols_arg)\n"
+        "    var tt = TileTensor(out_ptr, row_major(Coord(Idx(rows), Idx(cols))))\n"
+        "    var c = tid * 4\n"
+        "    if row < rows and c + 4 <= cols:\n"
+        "        tt.store[width=4, alignment=1]("
+        "Coord(Idx(row), Idx(c)), SIMD[DType.float32, 4](1.0))\n"
+    )
+    leaked_sug = ContractSuggestion(
+        category="div_rem",
+        function="rope_ragged",
+        loc=None,
+        fn_loc=None,
+        ir_line=1,
+        snippet=None,
+        contract_comment="# @requires(cols_arg % 32 == 0)",
+        contract_mojo="requires(cols_arg % 32 == 0)",
+        reason="belongs to rope_ragged, must NOT leak into rope",
+        expected_unlock="shift",
+        trust_note="test",
+    )
+    exact_ns_sug = ContractSuggestion(
+        category="div_rem",
+        function="nn::rope[DType.float32]",
+        loc=None,
+        fn_loc=None,
+        ir_line=2,
+        snippet=None,
+        contract_comment="# @requires(cols_arg % 4 == 0)",
+        contract_mojo="requires(cols_arg % 4 == 0)",
+        reason="exact ::rope match",
+        expected_unlock="shift",
+        trust_note="test",
+    )
+
+    probe_src, infos = synthesize_multiversion_source(
+        src,
+        [leaked_sug, exact_ns_sug],
+        upgrade_alignment=True,
+        emit_access_alignment_proofs=True,
+    )
+    assert len(infos) == 1
+    info = infos[0]
+    # 1) `from mover import ...` inserted cleanly outside multiline `from ... import (...)` blocks.
+    mover_imp_idx = next(
+        i for i, ln in enumerate(probe_src.splitlines()) if ln.startswith("from mover import ")
+    )
+    close_layout_idx = next(i for i, ln in enumerate(probe_src.splitlines()) if "row_major," in ln)
+    assert mover_imp_idx > close_layout_idx
+    # 2) `rope_ragged` suggestion did NOT leak into `rope`, while `nn::rope[...]` matched.
+    assert "cols % 32 == 0" not in info.guard
+    assert "cols % 4 == 0" in info.guard
+    # 3) `Coord(Idx(rows), Idx(cols))` unwrapped to pure `Int` offset expression without `Idx(`.
+    assert info.alignment_upgrades == 1
+    assert "prove_aligned[16](out_ptr + ((row) * (cols) + (c)))" in probe_src
+
+
+def test_multiversion_file_resolves_sibling_local_imports(tmp_path: Path) -> None:
+    """`multiversion_file` succeeds when input `.mojo` imports a sibling local helper module."""
+    helper = tmp_path / "mv_local_helper.mojo"
+    helper.write_text(
+        "@always_inline\ndef mul_two(v: SIMD[DType.float32, 4]) -> SIMD[DType.float32, 4]:\n"
+        "    return v * Float32(2.0)\n",
+        encoding="utf-8",
+    )
+    kern = tmp_path / "mv_with_sibling.mojo"
+    kern.write_text(
+        "from std.memory import Pointer\n"
+        "from max.gpu import block_idx, thread_idx\n"
+        "from max.gpu.host import DeviceContext\n"
+        "from mv_local_helper import mul_two\n\n"
+        "def strided_sibling_vec4(\n"
+        "    out_ptr: Pointer[Float32, MutAnyOrigin],\n"
+        "    in_ptr: Pointer[Float32, MutAnyOrigin],\n"
+        "    cols_arg: Int64,\n"
+        "):\n"
+        "    var tid = Int(thread_idx.x)\n"
+        "    var row = Int(block_idx.x)\n"
+        "    var cols = Int(cols_arg)\n"
+        "    var num_vecs = cols // 4\n"
+        "    if tid < num_vecs:\n"
+        "        var c = tid * 4\n"
+        "        var off = row * cols + c\n"
+        "        var v = in_ptr.unsafe_load[width=4, alignment=1](off)\n"
+        "        out_ptr.unsafe_store[width=4, alignment=1](off, mul_two(v))\n\n"
+        "def main() raises:\n"
+        "    with DeviceContext() as ctx:\n"
+        "        var d_out = ctx.enqueue_create_buffer[DType.float32](128)\n"
+        "        var d_in = ctx.enqueue_create_buffer[DType.float32](128)\n"
+        "        ctx.enqueue_function[strided_sibling_vec4](\n"
+        "            d_out.unsafe_ptr(),\n"
+        "            d_in.unsafe_ptr(),\n"
+        "            Int64(32),\n"
+        "            grid_dim=4,\n"
+        "            block_dim=8,\n"
+        "        )\n"
+        "        ctx.synchronize()\n",
+        encoding="utf-8",
+    )
+    report = multiversion_file(
+        kern,
+        target_accelerator="sm_80",
+        dry_run=True,
+        cache_dir=tmp_path / "cache",
+    )
+    assert report.ok is True, report.failure_reason
+    assert len(report.functions) == 1
+    assert report.functions[0].alignment_upgrades == 2

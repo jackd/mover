@@ -806,3 +806,89 @@ entry:
     ptx = compile_llvm_ir_to_asm(ir, opt_level=3, target_accelerator="sm_75", mcpu=None)
     assert "mov.b32 \t%SPL" in ptx or ".local .align" in ptx
     assert not re.search(r"\.local\..*\[%rd", ptx), f"unexpected 64-bit .local ptr:\n{ptx}"
+
+
+def test_compile_llvm_ir_to_asm_dispatches_amdgcn_for_gfx_targets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`compile_llvm_ir_to_asm` uses `-march=amdgcn` (no `-nvptx-short-ptr`) for `gfx*` targets."""
+    import mover.ir_lower as ir_lower_mod
+
+    captured_cmds: list[list[str]] = []
+
+    def fake_find_tool(name: str) -> Path:
+        return Path(f"/usr/bin/{name}-22")
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="\t.amdgcn_target\n", stderr="")
+
+    monkeypatch.setattr(ir_lower_mod, "find_llvm_tool", fake_find_tool)
+    monkeypatch.setattr(ir_lower_mod.subprocess, "run", fake_run)
+
+    sample_ir = (
+        'target datalayout = "e-p3:32:32-p5:32:32-i64:64"\n'
+        "define amdgpu_kernel void @k() { ret void }\n"
+    )
+    asm_gfx = compile_llvm_ir_to_asm(sample_ir, opt_level=3, target_accelerator="gfx942", mcpu=None)
+    assert ".amdgcn_target" in asm_gfx
+    assert len(captured_cmds) == 1
+    assert "-march=amdgcn" in captured_cmds[0]
+    assert "-mcpu=gfx942" in captured_cmds[0]
+    assert "-march=nvptx64" not in captured_cmds[0]
+    assert "-nvptx-short-ptr" not in captured_cmds[0]
+
+    compile_llvm_ir_to_asm(sample_ir, opt_level=3, target_accelerator="sm_80", mcpu=None)
+    assert "-march=nvptx64" in captured_cmds[1]
+    assert "-mcpu=sm_80" in captured_cmds[1]
+    assert "-nvptx-short-ptr" in captured_cmds[1]
+
+
+def test_lower_verified_suppresses_pure_fn_assume_under_deny_warnings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`lower_verified(..., deny_warnings=True)` suppresses resolved `PURE_FN_ASSUME` warnings
+    for pure functions stripped by `ir_lower.py`, while still blocking `UNPARSED_COMMENT_CONTRACTS`.
+    """
+    import mover.pipeline as pipeline_mod
+
+    if not HAS_LLVM20:
+        monkeypatch.setattr(pipeline_mod, "verify_llvm_ir_syntax", lambda _ir: None)
+        monkeypatch.setattr(
+            pipeline_mod,
+            "optimize_llvm_ir",
+            lambda ir_text, **_kw: ir_text,
+        )
+
+    out_ll = tmp_path / "pure_helper_strict.ll"
+    rep = lower_verified(
+        FIXTURES / "phase2_pure_helper.mojo",
+        out_ll,
+        emit="llvm",
+        deny_warnings=True,
+        cache_dir=tmp_path / "cache",
+    )
+    assert rep.verification.ok
+    assert not any(w.code == "PURE_FN_ASSUME" for w in rep.verification.warnings)
+    assert rep.verification.passes_policy(forbid_axioms=True, deny_warnings=True)
+    assert rep.stats.pure_fn_assumes_stripped >= 2
+    assert out_ll.exists()
+
+    # Unresolved warning (`UNPARSED_COMMENT_CONTRACTS` without `--comments`) MUST still fail closed!
+    comment_src = tmp_path / "unparsed_comment.mojo"
+    comment_src.write_text(
+        "# @requires(x > 0)\ndef f(x: Int) -> Int:\n    return x\n\ndef main():\n    _ = f(1)\n",
+        encoding="utf-8",
+    )
+    bad_ll = tmp_path / "should_not_emit.ll"
+    rep_unparsed = lower_verified(
+        comment_src,
+        bad_ll,
+        emit="llvm",
+        desugar_comments=False,
+        deny_warnings=True,
+        cache_dir=tmp_path / "cache2",
+    )
+    assert any(w.code == "UNPARSED_COMMENT_CONTRACTS" for w in rep_unparsed.verification.warnings)
+    assert not rep_unparsed.verification.passes_policy(forbid_axioms=False, deny_warnings=True)
+    assert not bad_ll.exists()

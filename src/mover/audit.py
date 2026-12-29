@@ -28,6 +28,7 @@ from mover.pipeline import (
     _prepare_source,
     _remap_vir_module_locs,
     _sidecar_ll_paths,
+    _with_orig_source_include,
     emit_verify_llvm,
 )
 from mover.prover import verify_module
@@ -365,12 +366,14 @@ def audit_file(
             compile_src, desugar_res = _prepare_source(
                 src_abs, desugar_comments=desugar_comments, cache_dir=tmp_dir
             )
+            eff_inc_dirs = _with_orig_source_include(src_abs, compile_src, include_dirs)
             ll_path = emit_verify_llvm(
                 compile_src,
                 cache_dir=tmp_dir,
-                include_dirs=include_dirs,
+                include_dirs=eff_inc_dirs,
                 mojo_bin=mojo_bin,
                 target_accelerator=target_accelerator,
+                import_root_dir=src_abs.parent,
             )
             target_src_str = str(compile_src.resolve())
             ir_text = ll_path.read_text(encoding="utf-8")

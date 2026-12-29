@@ -396,6 +396,21 @@ def _load_cached_ir(entry_dir: Path, expected_key: str) -> Path | None:
     return host_path
 
 
+def _with_orig_source_include(
+    orig_source: Path,
+    compile_src: Path,
+    include_dirs: list[Path] | None,
+) -> list[Path]:
+    """Ensure `orig_source`'s parent directory is on `-I` when compiling a shadow desugared file."""
+    orig_parent = orig_source.resolve().parent
+    base_list = list(include_dirs or [])
+    if compile_src.resolve().parent != orig_parent and all(
+        p.resolve() != orig_parent for p in base_list
+    ):
+        return [orig_parent, *base_list]
+    return base_list
+
+
 def emit_verify_llvm(
     source: Path,
     *,
@@ -404,6 +419,7 @@ def emit_verify_llvm(
     mojo_bin: Path | None = None,
     target_accelerator: str | None = None,
     use_cache: bool = True,
+    import_root_dir: Path | None = None,
 ) -> Path:
     """Compile `source` with `-D MOVER_MODE=verify --emit llvm -g1` into a cache `.ll` file."""
     import json
@@ -445,6 +461,7 @@ def emit_verify_llvm(
             mojo=mojo,
             inc_dirs=inc_dirs,
             target_accelerator=target_accelerator,
+            import_root_dir=import_root_dir,
         )
         if use_cache
         else None
@@ -755,13 +772,15 @@ def verify_file(
     compile_src, desugar_res = _prepare_source(
         source, desugar_comments=desugar_comments, cache_dir=cache_dir
     )
+    eff_inc_dirs = _with_orig_source_include(source, compile_src, include_dirs)
     ll_path = emit_verify_llvm(
         compile_src,
         cache_dir=cache_dir,
-        include_dirs=include_dirs,
+        include_dirs=eff_inc_dirs,
         mojo_bin=mojo_bin,
         target_accelerator=target_accelerator,
         use_cache=use_cache,
+        import_root_dir=source.resolve().parent,
     )
     target_src_str = str(compile_src.resolve())
     ir_text = ll_path.read_text(encoding="utf-8")
@@ -819,7 +838,8 @@ def build_verified(
 
     src_abs = compile_src.resolve()
     mojo = find_mojo_binary(mojo_bin)
-    inc_dirs = [default_mojo_include_dir(), *(include_dirs or [])]
+    eff_inc_dirs = _with_orig_source_include(source, compile_src, include_dirs)
+    inc_dirs = [default_mojo_include_dir(), *eff_inc_dirs]
     _ = desugar_res
 
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -852,6 +872,31 @@ class LowerReport:
     verification: VerificationReport
     stats: LoweringStats
     output_paths: list[Path]
+
+
+def _suppress_resolved_lowering_warnings(report: VerificationReport) -> None:
+    """Suppress `DIVERGENT_ASSUME` and `PURE_FN_ASSUME` warnings resolved by `ir_lower.py`."""
+    if not report.ok or report.proven_facts is None:
+        return
+    suppressed_div_fns = {
+        ("main" if ff.display_name == "__mojo_main_prototype" else ff.display_name)
+        for ff in report.proven_facts.functions.values()
+        if ff.divergent_ir_lines
+    }
+    suppressed_pure_fns = {
+        ("main" if ff.display_name == "__mojo_main_prototype" else ff.display_name)
+        for ff in report.proven_facts.functions.values()
+        if ff.is_pure_value_fn
+    }
+    if suppressed_div_fns or suppressed_pure_fns:
+        report.warnings = [
+            w
+            for w in report.warnings
+            if not (
+                (w.code == "DIVERGENT_ASSUME" and w.function in suppressed_div_fns)
+                or (w.code == "PURE_FN_ASSUME" and w.function in suppressed_pure_fns)
+            )
+        ]
 
 
 def lower_verified(
@@ -898,13 +943,15 @@ def lower_verified(
     compile_src, desugar_res = _prepare_source(
         source, desugar_comments=desugar_comments, cache_dir=cache_dir
     )
+    eff_inc_dirs = _with_orig_source_include(source, compile_src, include_dirs)
     ll_path = emit_verify_llvm(
         compile_src,
         cache_dir=cache_dir,
-        include_dirs=include_dirs,
+        include_dirs=eff_inc_dirs,
         mojo_bin=mojo_bin,
         target_accelerator=target_accelerator,
         use_cache=use_cache,
+        import_root_dir=source.resolve().parent,
     )
     target_src_str = str(compile_src.resolve())
     sidecars = _sidecar_ll_paths(ll_path)
@@ -928,21 +975,7 @@ def lower_verified(
     else:
         _append_unparsed_comment_warnings(report, source)
 
-    # Phase 2A lowering suppresses divergent `@llvm.assume` calls in `ir_lower.py`,
-    # so `DIVERGENT_ASSUME` warnings for those functions are resolved and should not
-    # trigger `--deny-warnings` (non-divergent warnings like `UNPARSED_COMMENT_CONTRACTS` stay).
-    if report.ok and report.proven_facts is not None:
-        suppressed_div_fns = {
-            ("main" if ff.display_name == "__mojo_main_prototype" else ff.display_name)
-            for ff in report.proven_facts.functions.values()
-            if ff.divergent_ir_lines or ff.is_pure_value_fn
-        }
-        if suppressed_div_fns:
-            report.warnings = [
-                w
-                for w in report.warnings
-                if not (w.code == "DIVERGENT_ASSUME" and w.function in suppressed_div_fns)
-            ]
+    _suppress_resolved_lowering_warnings(report)
 
     agg_stats = LoweringStats()
     if not report.passes_policy(forbid_axioms=forbid_axioms, deny_warnings=deny_warnings):
@@ -998,11 +1031,14 @@ def lower_verified(
             output.write_text(rendered, encoding="utf-8")
             written.append(output)
         else:
-            ext = ".ptx" if emit_mode == "asm" else ".ll"
+            asm_ext = ".s" if target_accelerator.startswith("gfx") else ".ptx"
+            ext = asm_ext if emit_mode == "asm" else ".ll"
             prefix = f"{ll_path.stem}_"
             combined_parts: list[str] = []
             for sidecar in sidecars:
-                slug = sidecar.stem.removeprefix(prefix).removesuffix(".nvptx")
+                slug = (
+                    sidecar.stem.removeprefix(prefix).removesuffix(".nvptx").removesuffix(".amdgpu")
+                )
                 rendered = _process_text(
                     sidecar.read_text(encoding="utf-8"), accel=target_accelerator
                 )
@@ -1147,12 +1183,14 @@ def suggest_file(
         compile_src, desugar_res = _prepare_source(
             src_abs, desugar_comments=desugar_comments, cache_dir=work_dir
         )
+        eff_inc_dirs = _with_orig_source_include(src_abs, compile_src, include_dirs)
         ll_path = emit_verify_llvm(
             compile_src,
             cache_dir=work_dir,
-            include_dirs=include_dirs,
+            include_dirs=eff_inc_dirs,
             mojo_bin=mojo_bin,
             target_accelerator=target_accelerator,
+            import_root_dir=src_abs.parent,
         )
         target_src_str = str(compile_src.resolve())
         ir_text = ll_path.read_text(encoding="utf-8")

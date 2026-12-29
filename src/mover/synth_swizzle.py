@@ -281,8 +281,10 @@ def _z3_verify_candidate(
         return False
 
     group_size = min(warp_size, max(1, (num_banks * 4) // access_bytes))
+    group_is_pow2 = _is_pow2(group_size)
     group_shift = (group_size - 1).bit_length() if group_size > 1 else 0
     warp_bv = z3.BitVecVal(warp_size, bv_bits)
+    group_bv = z3.BitVecVal(group_size, bv_bits)
     group_shift_bv = z3.BitVecVal(group_shift, bv_bits)
 
     # 3. Row-access bank-conflict freedom
@@ -294,13 +296,18 @@ def _z3_verify_candidate(
         c_t2 = base_c + t2 * width_bv
         a1 = _idx_bv(r, c_t1, stride, b_bits, m_shift, r_shift, bv_bits) * elem_bv
         a2 = _idx_bv(r, c_t2, stride, b_bits, m_shift, r_shift, bv_bits) * elem_bv
+        same_row_grp = (
+            z3.LShR(t1, group_shift_bv) == z3.LShR(t2, group_shift_bv)
+            if group_is_pow2
+            else z3.UDiv(t1, group_bv) == z3.UDiv(t2, group_bv)
+        )
         s_row = _new_solver()
         s_row.add(
             z3.ULT(r, rows_bv),
             z3.ULT(base_c, cols_bv),
             z3.ULT(t1, t2),
             z3.ULT(t2, warp_bv),
-            z3.LShR(t1, group_shift_bv) == z3.LShR(t2, group_shift_bv),
+            same_row_grp,
             z3.UGE(c_t1, base_c),
             z3.UGE(c_t2, base_c),
             z3.ULE(c_t1 + width_bv, cols_bv),
@@ -321,20 +328,28 @@ def _z3_verify_candidate(
         r_t2 = base_r + t2
         a1 = _idx_bv(r_t1, c, stride, b_bits, m_shift, r_shift, bv_bits) * elem_bv
         a2 = _idx_bv(r_t2, c, stride, b_bits, m_shift, r_shift, bv_bits) * elem_bv
+        same_col_grp = (
+            z3.LShR(t1, group_shift_bv) == z3.LShR(t2, group_shift_bv)
+            if group_is_pow2
+            else z3.UDiv(t1, group_bv) == z3.UDiv(t2, group_bv)
+        )
         s_col = _new_solver()
         s_col.add(
             z3.ULT(c, cols_bv),
             z3.ULT(base_r, rows_bv),
             z3.ULT(t1, t2),
             z3.ULT(t2, warp_bv),
-            z3.LShR(t1, group_shift_bv) == z3.LShR(t2, group_shift_bv),
+            same_col_grp,
             z3.UGE(r_t1, base_r),
             z3.UGE(r_t2, base_r),
             z3.ULT(r_t1, rows_bv),
             z3.ULT(r_t2, rows_bv),
         )
         if group_size > 1:
-            s_col.add((base_r & z3.BitVecVal(group_size - 1, bv_bits)) == zero_bv)
+            if group_is_pow2:
+                s_col.add((base_r & z3.BitVecVal(group_size - 1, bv_bits)) == zero_bv)
+            else:
+                s_col.add(z3.URem(base_r, group_bv) == zero_bv)
         if width > 1:
             s_col.add(z3.URem(c, width_bv) == zero_bv)
         s_col.add(_bank_collision_expr(a1, a2, access_bytes, num_banks, bv_bits))
@@ -377,8 +392,8 @@ def synthesize_swizzle(
         raise ValueError(f"--rows must be positive, got {rows}")
     if cols <= 0:
         raise ValueError(f"--cols must be positive, got {cols}")
-    if width <= 0:
-        raise ValueError(f"--width must be positive, got {width}")
+    if not _is_pow2(width):
+        raise ValueError(f"--width must be a positive power of two, got {width}")
     if not _is_pow2(num_banks):
         raise ValueError(f"--num-banks must be a positive power of two, got {num_banks}")
     if not _is_pow2(warp_size):

@@ -436,15 +436,23 @@ def _insert_mover_import(lines: list[str], symbols: list[str]) -> list[str]:
                     break
                 insert_at += 1
 
-    # Advance past top-level import lines.
+    # Advance past top-level import lines (including multi-line `from ... import (...)`).
     last_import = insert_at
     k = insert_at
+    paren_depth = 0
     while k < n:
+        code_ln = lines[k].split("#", 1)[0]
+        if paren_depth > 0:
+            paren_depth = max(0, paren_depth + code_ln.count("(") - code_ln.count(")"))
+            last_import = k + 1
+            k += 1
+            continue
         st = lines[k].strip()
         if not st or st.startswith("#"):
             k += 1
             continue
         if st.startswith(("from ", "import ")):
+            paren_depth = max(0, code_ln.count("(") - code_ln.count(")"))
             last_import = k + 1
             k += 1
             continue
@@ -496,6 +504,20 @@ def _split_top_level_csv(text: str) -> list[str]:
     return parts
 
 
+def _unwrap_idx_dim(dim_expr: str) -> str:
+    """Unwrap `Idx(x)` / `Idx[N]()` in `Coord(...)` into an `Int`-typed expression."""
+    s = dim_expr.strip()
+    if s.startswith("Idx(") and s.endswith(")"):
+        bal = _extract_balanced(s, 3, "(", ")")
+        if bal is not None and bal[1] == len(s) - 1 and bal[0].strip():
+            return bal[0].strip()
+    if s.startswith("Idx[") and s.endswith("]()"):
+        bal = _extract_balanced(s, 3, "[", "]")
+        if bal is not None and bal[1] == len(s) - 3 and bal[0].strip():
+            return bal[0].strip()
+    return s
+
+
 def _parse_tile_tensor_binding(line: str) -> tuple[str, str, list[str]] | None:
     """Parse `var tt = TileTensor(ptr, row_major(Coord(d0, d1, ...)))`."""
     m = _TILE_TENSOR_RE.match(line)
@@ -508,7 +530,7 @@ def _parse_tile_tensor_binding(line: str) -> tuple[str, str, list[str]] | None:
     if extracted is None:
         return None
     dims_raw, _ = extracted
-    dims = _split_top_level_csv(dims_raw)
+    dims = [_unwrap_idx_dim(d) for d in _split_top_level_csv(dims_raw)]
     if not dims:
         return None
     return tt_name, ptr_name, dims
@@ -518,10 +540,11 @@ def _row_major_offset_expr(coords: list[str], dims: list[str]) -> str | None:
     """Build a row-major linear element offset expression for `coords` with `dims`."""
     if len(coords) != len(dims) or not coords:
         return None
-    if len(coords) == 1:
-        return f"({coords[0]})"
-    expr = f"({coords[0]})"
-    for c_expr, d_expr in zip(coords[1:], dims[1:], strict=True):
+    norm_coords = [_unwrap_idx_dim(c) for c in coords]
+    if len(norm_coords) == 1:
+        return f"({norm_coords[0]})"
+    expr = f"({norm_coords[0]})"
+    for c_expr, d_expr in zip(norm_coords[1:], dims[1:], strict=True):
         expr = f"({expr} * ({d_expr}) + ({c_expr}))"
     return expr
 
@@ -590,11 +613,19 @@ def _extract_upgradable_access_addr(
         if guarded_ptrs.get(ptr_name, 0) < 16:
             return None
         coord_text = offset_arg.strip()
-        if coord_text.startswith("(") and coord_text.endswith(")"):
+        if coord_text.startswith("Coord(") and coord_text.endswith(")"):
+            inner_coord = _extract_balanced(coord_text, 5, "(", ")")
+            if inner_coord is None or inner_coord[1] != len(coord_text) - 1:
+                return None
+            coords = _split_top_level_csv(inner_coord[0])
+        elif coord_text.startswith("(") and coord_text.endswith(")"):
             inner_tuple = _extract_balanced(coord_text, 0, "(", ")")
             if inner_tuple is None:
                 return None
-            coords = _split_top_level_csv(inner_tuple[0])
+            if inner_tuple[1] == len(coord_text) - 1:
+                coords = _split_top_level_csv(inner_tuple[0])
+            else:
+                coords = [coord_text]
         else:
             coords = [coord_text]
         lin_off = _row_major_offset_expr(coords, dims)
@@ -679,10 +710,11 @@ def synthesize_multiversion_source(
                 bdim_var = m_bdim.group(1)
         in_scope_idents = set(fn.all_params) | set(param_to_local.values()) | prelude_locals
 
-        # Match suggestions belonging to this function (exact or suffix match).
+        # Match suggestions belonging to this function (exact short name or `::name` boundary).
         fn_sugs: list[ContractSuggestion] = []
         for s_fn, s_list in sug_by_fn.items():
-            if s_fn == fn.name or s_fn.endswith(f"::{fn.name}") or fn.name in s_fn:
+            s_base = s_fn.split("[", 1)[0].split("(", 1)[0].strip()
+            if s_base == fn.name or s_base.endswith(f"::{fn.name}"):
                 fn_sugs.extend(s_list)
 
         guard_clauses: list[str] = []
@@ -923,6 +955,11 @@ def multiversion_file(
     best_infos: list[FunctionMultiVersionInfo] = []
     best_report: VerificationReport | None = None
 
+    probe_inc_dirs = [src_abs.parent]
+    for inc in include_dirs or []:
+        if inc.resolve() != src_abs.parent:
+            probe_inc_dirs.append(inc)
+
     with tempfile.TemporaryDirectory(prefix="mover_mv_") as tmp_dir:
         tmp_root = Path(tmp_dir)
         for idx, do_align_upgrade in enumerate(attempts):
@@ -960,7 +997,7 @@ def multiversion_file(
                     probe_report = verify_file(
                         probe_path,
                         cache_dir=cache_dir,
-                        include_dirs=include_dirs,
+                        include_dirs=probe_inc_dirs,
                         mojo_bin=mojo_bin,
                         timeout_ms=timeout_ms,
                         desugar_comments=False,
@@ -978,7 +1015,7 @@ def multiversion_file(
             v_report = verify_file(
                 cand_path,
                 cache_dir=cache_dir,
-                include_dirs=include_dirs,
+                include_dirs=probe_inc_dirs,
                 mojo_bin=mojo_bin,
                 timeout_ms=timeout_ms,
                 desugar_comments=False,

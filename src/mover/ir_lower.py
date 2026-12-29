@@ -1275,9 +1275,12 @@ def compile_llvm_ir_to_asm(
     llc_bin = find_llvm_tool("llc")
     cmd = [str(llc_bin), f"-O{opt_level}"]
     if target_accelerator:
-        cmd.extend(["-march=nvptx64", f"-mcpu={target_accelerator}"])
-        if _uses_nvptx_short_ptr(ir_text):
-            cmd.append("-nvptx-short-ptr")
+        if target_accelerator.startswith("gfx"):
+            cmd.extend(["-march=amdgcn", f"-mcpu={target_accelerator}"])
+        else:
+            cmd.extend(["-march=nvptx64", f"-mcpu={target_accelerator}"])
+            if _uses_nvptx_short_ptr(ir_text):
+                cmd.append("-nvptx-short-ptr")
     elif mcpu is not None:
         cmd.append(f"-mcpu={mcpu}")
     proc = subprocess.run(

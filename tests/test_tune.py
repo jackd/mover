@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,7 @@ from mover.tune import (
 REPO_ROOT = Path(__file__).resolve().parent.parent
 F37_FIXTURE = REPO_ROOT / "tests" / "e2e" / "fixtures" / "phase6_7" / "t1_f37_gpu_tune_kernel.mojo"
 F34_RACE_TRAP = REPO_ROOT / "tests" / "e2e" / "fixtures" / "phase6_7" / "t2_f34_race_traps.mojo"
+HAS_LLVM22 = shutil.which("opt-22") is not None and shutil.which("llc-22") is not None
 
 
 def test_validate_tune_variants_and_ptxas_parsing() -> None:
@@ -131,6 +133,7 @@ def test_pareto_ranking_offline_ptx_fallback_without_ptxas() -> None:
     assert ranked[1].pareto_optimal is False
 
 
+@pytest.mark.skipif(not HAS_LLVM22, reason="requires opt-22 and llc-22")
 def test_tune_file_single_verify_and_all_default_variants(tmp_path: Path) -> None:
     """`tune_file` runs Z3 verification exactly once and evaluates all 5 variants on `sm_80`."""
     src = tmp_path / "sound_tune_kernel.mojo"
@@ -192,6 +195,84 @@ def test_tune_file_single_verify_and_all_default_variants(tmp_path: Path) -> Non
     names = {v.name for v in report.variants}
     assert names == set(DEFAULT_TUNE_VARIANTS)
     assert all(v.ptx_insns > 0 for v in report.variants)
+
+
+def test_tune_file_lower_only_suppresses_divergent_assume_and_resolves_sibling_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`tune_file` with lower-only variants suppresses resolved `DIVERGENT_ASSUME` under
+    `deny_warnings=True` and resolves sibling local `.mojo` imports under `--comments`.
+    """
+    import mover.tune as tune_mod
+
+    if not HAS_LLVM22:
+        monkeypatch.setattr(tune_mod, "verify_llvm_ir_syntax", lambda _ir: None)
+        monkeypatch.setattr(tune_mod, "optimize_llvm_ir", lambda ir_text, **_kw: ir_text)
+        monkeypatch.setattr(
+            tune_mod,
+            "compile_llvm_ir_to_asm",
+            lambda _ir, **_kw: (
+                ".visible .entry kern() {\n"
+                "\tld.global.v4.f32 {%f1,%f2,%f3,%f4}, [%rd1];\n"
+                "\tret;\n}\n"
+            ),
+        )
+
+    (tmp_path / "tune_sib.mojo").write_text(
+        "@always_inline\ndef bias_val() -> Float32:\n    return Float32(0.25)\n",
+        encoding="utf-8",
+    )
+    src = tmp_path / "tune_div_warn.mojo"
+    src.write_text(
+        "from std.memory import Pointer\n"
+        "from max.gpu import block_dim, block_idx, grid_dim, thread_idx\n"
+        "from max.gpu.host import DeviceContext\n"
+        "from tune_sib import bias_val\n\n"
+        "def div_warn_kernel(\n"
+        "    out_ptr: Pointer[Float32, MutAnyOrigin],\n"
+        "):\n"
+        "    var tid = Int(thread_idx.x)\n"
+        "    var bid = Int(block_idx.x)\n"
+        "    var bdim = Int(block_dim.x)\n"
+        "    var gdim = Int(grid_dim.x)\n"
+        "    # @gpu_launch_bounds(tid, bid, bdim, gdim)\n"
+        "    # @requires(bdim == 32)\n"
+        "    # @prove(tid < 32)\n"
+        "    out_ptr.unsafe_store(tid, bias_val())\n\n"
+        "def main() raises:\n"
+        "    with DeviceContext() as ctx:\n"
+        "        var d_out = ctx.enqueue_create_buffer[DType.float32](32)\n"
+        "        ctx.enqueue_function[div_warn_kernel](\n"
+        "            d_out.unsafe_ptr(),\n"
+        "            grid_dim=1,\n"
+        "            block_dim=32,\n"
+        "        )\n"
+        "        ctx.synchronize()\n",
+        encoding="utf-8",
+    )
+    rep_lower = tune_file(
+        src,
+        target_accelerator="sm_80",
+        variants="lower_auto",
+        desugar_comments=True,
+        deny_warnings=True,
+        cache_dir=tmp_path / "cache_lower",
+    )
+    assert rep_lower.ok is True, rep_lower.verification.format_text()
+    assert rep_lower.verify_passes == 1
+    assert not rep_lower.verification.warnings
+
+    # When `native_assume` IS included, `DIVERGENT_ASSUME` remains active under `deny_warnings`.
+    rep_native = tune_file(
+        src,
+        target_accelerator="sm_80",
+        variants="native_assume",
+        desugar_comments=True,
+        deny_warnings=True,
+        cache_dir=tmp_path / "cache_native",
+    )
+    assert rep_native.ok is False
+    assert any(w.code == "DIVERGENT_ASSUME" for w in rep_native.verification.warnings)
 
 
 def test_tune_fails_closed_on_failing_proof(
