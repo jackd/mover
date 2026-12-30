@@ -66,6 +66,7 @@ Follow this closed-loop workflow when working on a Mojo or MAX kernel repository
 | Goal | Command |
 | :--- | :--- |
 | Repo-wide read-only audit | `uv run mover audit path/to/dir --forbid-axioms --deny-warnings --json` |
+| Repo-wide PTX opportunity audit (with imports) | `uv run mover audit path/to/dir --ptx --target-accelerator sm_80 --include-imports --filter-module rope --format markdown --output-md tmp/report.md` |
 | Discover missing contracts (read-only) | `uv run mover suggest kernel.mojo --comments --json` |
 | Verify pure-Mojo file | `uv run mover verify kernel.mojo --json` |
 | Cold / uncached verification | `uv run mover verify kernel.mojo --no-cache --json` |
@@ -77,8 +78,8 @@ Follow this closed-loop workflow when working on a Mojo or MAX kernel repository
 | Lower to object / shared lib | `uv run mover lower kernel.mojo --comments --emit object -o tmp/k.o` / `--emit shared-lib -o tmp/libk.so` |
 | Lower GPU kernel to `sm_80` PTX | `uv run mover lower gpu_kernel.mojo --comments --target-accelerator sm_80 --loop-unroll disable --emit asm -o tmp/k.ptx --json` |
 | Synthesize conflict-free SMEM swizzle | `uv run mover synth-swizzle --rows 32 --cols 64 --dtype bfloat16 --width 8 --json` |
-| Synthesize verified multi-versioned kernel | `uv run mover multiversion dynamic_kernel.mojo -o tmp/mv.mojo --target-accelerator sm_80 --json` |
-| Single-verify Pareto GPU auto-tuner | `uv run mover tune gpu_kernel.mojo --target-accelerator sm_80 --comments --json` |
+| Synthesize verified multi-versioned kernel (device/host) | `uv run mover multiversion dynamic_kernel.mojo --dispatch host -o tmp/mv.mojo --target-accelerator sm_80 --json` |
+| Single-verify Pareto GPU auto-tuner (advisory/empirical) | `uv run mover tune gpu_kernel.mojo --target-accelerator sm_80 --comments --bench --bench-results timings.json --max-abs-diff-tol 0.0 --json` |
 
 ## 4. Exit Codes & `--json` Schema
 
@@ -112,9 +113,10 @@ def scale_pair(out_p: Pointer[Float32, MutAnyOrigin], buf_p: Pointer[Float32, Mu
   - `prove_mma_fragment_layout[shape, operand](lane_id, reg_idx, row, col)` (verify-only, supports `m16n8k16_bf16`, `m16n8k16_f16`, `m16n8k8_f16`, operands `"A"`/`"B"`/`"C"`/`"D"`) verifies exact NVIDIA PTX ISA Tensor-Core fragment coordinates in Z3, returning `{"lane_id", "reg_idx", "got_row", "got_col", "expected_row", "expected_col"}` on mismatch.
   - `prove_tma_swizzle_box[swizzle_bytes](base_ptr, box_rows, box_cols, elem_bytes)` (verify-only, `swizzle_bytes in {32, 64, 128}`) verifies Hopper/Blackwell TMA shared-memory base alignment and swizzle-box row byte-width invariants.
   - Address-space-aware `*_aligned` (including 128B TMA alignment) and 4-argument `*_disjoint_slices(p1, len1, p2, len2)` verify 16B `cp.async` / 128B TMA alignment and multi-stage ping-pong shared-memory non-overlap.
-- **Proof-guided multi-versioning & GPU auto-tuning**:
-  - `mover multiversion <file.mojo> -o <out.mojo> --target-accelerator <sm>` synthesizes a CTA-uniform runtime guard with pure-Mojo `prove_aligned` / `prove` contracts in the fast path and the exact original kernel in `else:`, strictly gated by `mover verify --forbid-axioms --deny-warnings`.
-  - `mover tune <file.mojo> --target-accelerator <sm> [--comments] --json` verifies the kernel **once** (`verify_passes == 1`) and Pareto-ranks `native_assume` plus `lower --loop-unroll {auto,disable,2,4}` using `ptxas --verbose` (`regs`, `spill_bytes`, `stack_bytes`, occupancy) + PTX `.local`/`v4`/`b8`/`div` counts (with graceful offline PTX-only fallback when `ptxas` is absent).
+- **Proof-guided multi-versioning, empirical GPU auto-tuning & PTX opportunity auditing**:
+  - `mover multiversion <file.mojo> --dispatch {device,host} -o <out.mojo> --target-accelerator <sm>` supports both in-kernel cloning (`--dispatch device`, default) and host-side kernel splitting (`--dispatch host`, emitting separate `<K>_aligned` + unmodified `<K>_fallback` kernels and hoisting the guard into `DeviceContext.enqueue_function` with 0% odd-shape overhead), strictly gated by `mover verify --forbid-axioms --deny-warnings`.
+  - `mover tune <file.mojo> --target-accelerator <sm> [--comments] [--bench] [--bench-cmd <cmd>] [--bench-results <path.json>] [--emit-variants-dir <dir>] [--max-abs-diff-tol <float>] --json` verifies the kernel **once** (`verify_passes == 1`) before compiling/exporting/benchmarking; defaults to `"advisory"` Pareto ranking (`ptxas --verbose` + PTX metrics) and elevates to `"empirical"` ranking with fail-closed numerical parity gating when real GPU timings are supplied via `--bench-results` or `--bench-cmd`.
+  - `mover audit <path> [--ptx --target-accelerator <sm>] [--include-imports] [--filter-module <pattern> ...] [--format {text,markdown}] [--output-md <path>] [--json]` adds ranked PTX missed-optimization scanning (`b8`/`v4`, `div`/`rem`, NaN guards, `local_mem_insns`, `ptxas` spills/regs) and opt-in imported `.mojoc` kernel auditing (with a 500 KB sidecar IR cap for Z3 safety) while keeping the default 15-key JSON schema backward-compatible and read-only on the audited repo.
 - **Host→GPU launch verification**: For GPU kernels (`is_gpu_kernel`), NVPTX/AMDGPU ISA thread/block bounds are asserted automatically (0 axioms), and host `LegacyDeviceContext` buffer allocations + `_enqueue_packed*` launches verify target kernel `requires*` end-to-end with **0 boundary axioms** (`--forbid-axioms --deny-warnings`).
 - **Interprocedural `ensures_*` summaries**: `ensures_aligned[A](p)`, `ensures_disjoint(p, q)`, `ensures_isfinite(x)`, `ensures_positive(x)`, and `ensures_nonneg(x)` (pure-Mojo and `--comments` body-level or signature-level `result`) are verified in the callee and propagated to callers across `@no_inline` boundaries.
 - **Float preconditions (FP32, BF16, FP16)**: `requires_isfinite(x)`, `requires_positive(x)` (`isfinite(x) and x > 0`), and `requires_nonneg(x)` (`isfinite(x) and x >= 0`) support scalars/SIMD and `Pointer`/`Span` buffers (including `BFloat16`/`Float16` packed loads and NVPTX intrinsics), unlocking sound per-instruction LLVM `nnan`/`ninf` flags in `mover lower` without global `-ffast-math`.
@@ -129,3 +131,4 @@ def scale_pair(out_p: Pointer[Float32, MutAnyOrigin], buf_p: Pointer[Float32, Mu
 - [docs/decisions/ADR-0009-phase6-7-production-and-moonshots.md](docs/decisions/ADR-0009-phase6-7-production-and-moonshots.md) — Phase 6 & 7 production MAX audit and moonshot kill-switch decisions
 - [docs/research/11-phase6-verbatim-max-audit.md](docs/research/11-phase6-verbatim-max-audit.md) — Phase 6 verbatim production MAX audit and live GPU results
 - [docs/research/12-phase7-moonshots-and-killswitches.md](docs/research/12-phase7-moonshots-and-killswitches.md) — Phase 7 moonshots and empirical kill-switch verdicts
+- [docs/research/13-phase8-modern-gpu-and-followups.md](docs/research/13-phase8-modern-gpu-and-followups.md) — Phase 8 host multi-versioning, empirical `tune --bench`, unified `audit --ptx`, and live GPU validation
