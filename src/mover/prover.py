@@ -8679,9 +8679,10 @@ class ModuleVerifier:
 
         axioms_start = len(self.report.axioms)
         self._fn_called_functions = set()
-        collect_body = self.collect_facts and fn.display_name not in (
-            "main",
-            "__mojo_main_prototype",
+        collect_body = (
+            self.collect_facts
+            and fn.display_name not in ("main", "__mojo_main_prototype")
+            and not _user_fn_display_name(fn.display_name).startswith("__mv_dispatch_")
         )
         self._fn_collect_body = collect_body
         self._fn_facts_truncated = False

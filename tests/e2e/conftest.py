@@ -975,7 +975,13 @@ def assert_audit_ptx_json_schema(
     assert isinstance(ptx_opps, list), f"ptx_opportunities must be list: {ptx_opps!r}"
     for opp in ptx_opps:
         assert isinstance(opp, dict), f"PTX opportunity entry must be dict: {opp!r}"
-        metrics = opp.get("metrics") if isinstance(opp.get("metrics"), dict) else opp
+        metrics = (
+            opp["ptx_metrics"]
+            if isinstance(opp.get("ptx_metrics"), dict)
+            else opp["metrics"]
+            if isinstance(opp.get("metrics"), dict)
+            else opp
+        )
         score = opp.get("opportunity_score")
         assert isinstance(score, int | float) and score >= 0, opp
         total_insns = metrics.get("total_ptx_insns")

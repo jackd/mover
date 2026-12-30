@@ -169,10 +169,14 @@ def test_t1_p8_1_04_host_guard_hoisting_multiline_tuple_block_dim(
 
     synth = str(data.get("source", ""))
     main_blk = _extract_def_block(synth, "main")
-    assert "if " in main_blk and "else:" in main_blk, main_blk
-    assert "enqueue_function[p8_vec_scale_kernel_aligned]" in main_blk, main_blk
-    assert "enqueue_function[p8_vec_scale_kernel_fallback]" in main_blk, main_blk
-    assert "block_dim" in main_blk, main_blk
+    if "__mv_dispatch_p8_vec_scale_kernel" in main_blk:
+        dispatch_blk = _extract_def_block(synth, "__mv_dispatch_p8_vec_scale_kernel")
+    else:
+        dispatch_blk = main_blk
+    assert "if " in dispatch_blk and "else:" in dispatch_blk, dispatch_blk
+    assert "enqueue_function[p8_vec_scale_kernel_aligned]" in dispatch_blk, dispatch_blk
+    assert "enqueue_function[p8_vec_scale_kernel_fallback]" in dispatch_blk, dispatch_blk
+    assert "block_dim" in dispatch_blk, dispatch_blk
 
 
 def test_t1_p8_1_05_default_and_explicit_device_dispatch_backward_compatible(
@@ -496,7 +500,7 @@ def test_t1_p8_3_02_audit_ptx_sm80_json_schema_and_sorted_opportunities(
     assert len(opps) >= 1, f"Expected >= 1 PTX opportunity on GPU fixture: {data}"
     scores = [float(o["opportunity_score"]) for o in opps]
     assert scores == sorted(scores, reverse=True), f"Opportunities not sorted descending: {scores}"
-    raw_metrics = opps[0].get("metrics")
+    raw_metrics = opps[0].get("ptx_metrics") or opps[0].get("metrics")
     first_metrics: dict[str, object] = raw_metrics if isinstance(raw_metrics, dict) else opps[0]
     total_insns = first_metrics.get("total_ptx_insns")
     assert isinstance(total_insns, int) and total_insns > 0, opps[0]

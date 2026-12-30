@@ -103,9 +103,9 @@ _PTX_ENTRY_SYMBOL_RE = re.compile(
 )
 _PTX_COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
 _PTXAS_REGS_RE = re.compile(r"Used\s+(\d+)\s+registers")
-_PTXAS_SPILL_STORES_RE = re.compile(r"(\d+)\s+bytes\s+spill\s+stores")
-_PTXAS_SPILL_LOADS_RE = re.compile(r"(\d+)\s+bytes\s+spill\s+loads")
-_PTXAS_STACK_RE = re.compile(r"(\d+)\s+bytes\s+stack\s+frame")
+_PTXAS_SPILL_STORES_RE = re.compile(r"(?<![-\d])(\d+)\s+bytes\s+spill\s+stores")
+_PTXAS_SPILL_LOADS_RE = re.compile(r"(?<![-\d])(\d+)\s+bytes\s+spill\s+loads")
+_PTXAS_STACK_RE = re.compile(r"(?<![-\d])(\d+)\s+bytes\s+stack\s+frame")
 
 
 @dataclass(frozen=True)
@@ -149,7 +149,9 @@ class TuneVariantMetrics:
     def to_dict(self) -> dict[str, Any]:
         lat = (
             round(self.latency_us, 4)
-            if self.latency_us is not None and math.isfinite(self.latency_us)
+            if self.latency_us is not None
+            and not isinstance(self.latency_us, bool)
+            and math.isfinite(self.latency_us)
             else None
         )
         diff = (
@@ -401,7 +403,8 @@ def _collect_ptx_metrics(
             div_insns += m.div_insns
             branch_insns += m.branch_insns
             call_insns += m.call_insns
-        for raw_ln in text.splitlines():
+        cleaned_text = _PTX_COMMENT_RE.sub(lambda m: "\n" if "\n" in m.group(0) else " ", text)
+        for raw_ln in cleaned_text.splitlines():
             if _PTX_LOCAL_MEM_RE.match(raw_ln):
                 local_mem_insns += 1
             m_reg = _PTX_REG_DECL_RE.match(raw_ln)
@@ -769,6 +772,7 @@ def rank_tune_variants(
         return (
             v.bench_ok is not False
             and v.latency_us is not None
+            and not isinstance(v.latency_us, bool)
             and math.isfinite(v.latency_us)
             and v.latency_us > 0.0
         )

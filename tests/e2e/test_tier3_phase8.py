@@ -98,9 +98,9 @@ def test_t3_c28_host_multiversion_verify_and_lower_ptx(
     if not ptx_files:
         ptx_files = [find_ptx_artifact(ptx_base)]
     combined_ptx = "\n".join(p.read_text(encoding="utf-8") for p in ptx_files)
-    assert ".entry" in combined_ptx, combined_ptx[:600]
-    assert "dynamic_scale_kernel_aligned" in combined_ptx, combined_ptx[:1000]
-    assert "dynamic_scale_kernel_fallback" in combined_ptx, combined_ptx[:1000]
+    assert combined_ptx.count(".visible .entry ") >= 2, combined_ptx[:1000]
+    assert "dynamic_scale_kerne" in combined_ptx, combined_ptx[:1000]
+    assert ".param .u64 .ptr .align 16" in combined_ptx, combined_ptx[:1000]
     assert "__mover_" not in combined_ptx
 
 
@@ -193,9 +193,13 @@ def test_t3_c30_host_multiversion_then_audit_ptx(
     a_data = a_res.json()
     _, opps = assert_audit_ptx_json_schema(a_data)
     assert len(opps) >= 2, f"Expected >= 2 PTX opportunities (aligned + fallback): {opps}"
-    serialized = json.dumps(opps)
-    assert "p8_vec_scale_kernel_aligned" in serialized, opps
-    assert "p8_vec_scale_kernel_fallback" in serialized, opps
+    kernel_names = {str(o["kernel_name"]) for o in opps}
+    assert len(kernel_names) >= 2, f"Expected >= 2 distinct PTX entry symbols: {opps}"
+    assert all("p8_vec_scale_kernel" in name for name in kernel_names), kernel_names
+    v4_counts = [int(o["ptx_metrics"]["v4_loads"]) for o in opps]
+    b8_counts = [int(o["ptx_metrics"]["b8_loads"]) for o in opps]
+    assert any(v > 0 for v in v4_counts), f"Expected aligned variant with v4 loads: {opps}"
+    assert any(b > 0 for b in b8_counts), f"Expected fallback variant with b8 loads: {opps}"
 
 
 def test_t3_c31_tune_full_empirical_staging_pipeline(

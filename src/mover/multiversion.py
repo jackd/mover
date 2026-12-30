@@ -485,15 +485,114 @@ def _expr_idents_in_scope(expr: str, in_scope: set[str]) -> bool:
     return set(_IDENT_RE.findall(expr)) <= (in_scope | _ALLOWED_GUARD_KEYWORDS)
 
 
+_FROM_MOVER_IMPORT_RE = re.compile(
+    r"^\s*from\s+mover(?:\.[A-Za-z_][A-Za-z0-9_]*)?\s+import\s+(.*)$"
+)
+
+
+def _mask_mojo_comments_and_strings(lines: list[str]) -> list[str]:
+    """Replace `#` comments and string literal contents with spaces, preserving line/col offsets."""
+    if not lines:
+        return []
+    text = "\n".join(lines)
+    n = len(text)
+    out: list[str] = []
+    idx = 0
+    quote: str | None = None
+    in_comment = False
+    while idx < n:
+        ch = text[idx]
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+                out.append("\n")
+            else:
+                out.append(" ")
+            idx += 1
+            continue
+        if quote is not None:
+            if ch == "\\" and idx + 1 < n:
+                out.append(" ")
+                nxt = text[idx + 1]
+                out.append("\n" if nxt == "\n" else " ")
+                idx += 2
+                continue
+            if text.startswith(quote, idx):
+                out.extend(" " * len(quote))
+                idx += len(quote)
+                quote = None
+                continue
+            out.append("\n" if ch == "\n" else " ")
+            idx += 1
+            continue
+        if ch == "#":
+            in_comment = True
+            out.append(" ")
+            idx += 1
+            continue
+        if ch in ("'", '"'):
+            if text.startswith(ch * 3, idx):
+                quote = ch * 3
+                out.extend("   ")
+                idx += 3
+            else:
+                quote = ch
+                out.append(" ")
+                idx += 1
+            continue
+        out.append(ch)
+        idx += 1
+    return "".join(out).split("\n")
+
+
+def _collect_imported_mover_symbols(lines: list[str]) -> set[str]:
+    """Collect symbols bound by real (non-comment, non-string) `from mover import` lines."""
+    masked = _mask_mojo_comments_and_strings(lines)
+    imported: set[str] = set()
+    n = len(masked)
+    idx = 0
+    while idx < n:
+        m = _FROM_MOVER_IMPORT_RE.match(masked[idx])
+        if not m:
+            idx += 1
+            continue
+        rhs = m.group(1).strip()
+        idx += 1
+        if "(" in rhs:
+            depth = rhs.count("(") - rhs.count(")")
+            chunks = [rhs]
+            while depth > 0 and idx < n:
+                ln = masked[idx]
+                depth += ln.count("(") - ln.count(")")
+                chunks.append(ln)
+                idx += 1
+            clause = " ".join(chunks).replace("(", " ").replace(")", " ")
+        else:
+            chunks = [rhs]
+            while chunks[-1].rstrip().endswith("\\") and idx < n:
+                chunks[-1] = chunks[-1].rstrip()[:-1]
+                chunks.append(masked[idx].strip())
+                idx += 1
+            clause = " ".join(chunks)
+        for item in clause.split(","):
+            part = item.strip()
+            if not part:
+                continue
+            bound = part.split(" as ", 1)[1].strip() if " as " in part else part
+            if bound and _IDENT_RE.fullmatch(bound):
+                imported.add(bound)
+    return imported
+
+
 def _insert_mover_import(lines: list[str], symbols: list[str]) -> list[str]:
     """Insert `from mover import ...` after the module docstring and existing imports."""
     if not symbols:
         return lines
     needed = sorted(set(symbols))
 
-    # Avoid duplicating symbols already imported from `mover`.
-    full = "\n".join(lines)
-    missing = [sym for sym in needed if not re.search(rf"\bfrom\s+mover\b[^\n]*\b{sym}\b", full)]
+    # Avoid duplicating symbols already imported by real `from mover import ...` statements.
+    already_imported = _collect_imported_mover_symbols(lines)
+    missing = [sym for sym in needed if sym not in already_imported]
     if not missing:
         return lines
     import_stmt = f"from mover import {', '.join(missing)}"
@@ -714,6 +813,7 @@ def _split_top_level_csv_code(text: str) -> list[str]:
 def _parse_enqueue_sites(lines: list[str]) -> list[_LaunchSite]:
     """Locate standalone `<ctx>.enqueue_function[<kernel>](...)` statements."""
     full_text = "\n".join(lines)
+    masked_lines = _mask_mojo_comments_and_strings(lines)
     line_offsets: list[int] = []
     off = 0
     for ln in lines:
@@ -723,24 +823,9 @@ def _parse_enqueue_sites(lines: list[str]) -> list[_LaunchSite]:
     sites: list[_LaunchSite] = []
     n = len(lines)
     i = 0
-    in_triple: str | None = None
     while i < n:
-        ln = lines[i]
-        # Track triple-quoted docstrings so docstring examples are never rewritten.
-        if in_triple is not None:
-            if in_triple in ln and ln.count(in_triple) % 2 == 1:
-                in_triple = None
-            i += 1
-            continue
-        stripped = ln.strip()
-        if stripped.startswith(('"""', "'''")):
-            q = stripped[:3]
-            if stripped.count(q) % 2 == 1:
-                in_triple = q
-            i += 1
-            continue
-
-        m = _ENQUEUE_FN_RE.match(ln)
+        mln = masked_lines[i]
+        m = _ENQUEUE_FN_RE.match(mln)
         if not m:
             i += 1
             continue
@@ -755,8 +840,8 @@ def _parse_enqueue_sites(lines: list[str]) -> list[_LaunchSite]:
         args_inner, close_idx = extracted
         end_line_idx = bisect_right(line_offsets, close_idx) - 1
         tail_col = close_idx - line_offsets[end_line_idx] + 1
-        trailing = lines[end_line_idx][tail_col:].strip()
-        if trailing and not trailing.startswith("#"):
+        trailing = masked_lines[end_line_idx][tail_col:].strip()
+        if trailing:
             i += 1
             continue
 
@@ -1211,6 +1296,7 @@ def _synthesize_host_dispatch(
 ) -> tuple[str, list[FunctionMultiVersionInfo]]:
     """Synthesize host-side kernel splitting (`<K>_aligned`/`<K>_fallback`/`__mv_dispatch_<K>`)."""
     sites = _parse_enqueue_sites(lines)
+    masked_lines = _mask_mojo_comments_and_strings(lines)
     sites_by_kernel: dict[str, list[_LaunchSite]] = {}
     for site in sites:
         sites_by_kernel.setdefault(site.kernel_name, []).append(site)
@@ -1288,6 +1374,19 @@ def _synthesize_host_dispatch(
             parsed_sites.append(
                 (site, gdim_parsed[0], gdim_parsed[1], bdim_parsed[0], bdim_parsed[1], extra_kws)
             )
+        if valid_kernel and parsed_sites:
+            # Fail closed if any unrewritten non-comment, non-string reference to `fn.name`
+            # remains outside the kernel definition and matched launch sites.
+            covered_lines: set[int] = set(range(fn.decorator_start, fn.body_end))
+            for site in kernel_sites:
+                covered_lines.update(range(site.start_line, site.end_line))
+            fn_name_re = re.compile(rf"\b{re.escape(fn.name)}\b")
+            for ln_idx, mln in enumerate(masked_lines):
+                if ln_idx in covered_lines:
+                    continue
+                if fn_name_re.search(mln):
+                    valid_kernel = False
+                    break
         if not valid_kernel or not parsed_sites:
             continue
 

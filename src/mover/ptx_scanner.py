@@ -34,11 +34,11 @@ __all__ = [
 # PTX & ptxas regexes
 # ---------------------------------------------------------------------------
 
-_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_PTX_COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
 _PREDICATE_PREFIX_RE = re.compile(r"^@!?%p\d+\s+")
 _LABEL_RE = re.compile(r"^[A-Za-z0-9_.$]+:\s*$")
 _MNEMONIC_START_RE = re.compile(r"^[a-z][a-z0-9_.]*\b")
-_PTX_ENTRY_RE = re.compile(r"\.entry\s+([A-Za-z0-9_.$]+)\s*\(")
+_PTX_ENTRY_RE = re.compile(r"^\s*(?:\.(?:visible|weak)\s+)?\.entry\s+([A-Za-z0-9_.$]+)\s*\(")
 
 _DIV_REM_RE = re.compile(r"^(div|rem)\.(s64|u64|s32|u32)\b")
 _B8_LOAD_RE = re.compile(
@@ -64,9 +64,9 @@ _LOCAL_MEM_RE = re.compile(r"^(?:ld|st)(?:\.[a-z0-9_]+)*\.local(?:\.[a-z0-9_]+)*
 _TARGET_ACCEL_RE = re.compile(r"^(?:sm_\d+[a-z]?|gfx[0-9a-z]+)$")
 _PTXAS_ENTRY_RE = re.compile(r"Compiling\s+entry\s+function\s+'([^']+)'")
 _PTXAS_REGS_RE = re.compile(r"Used\s+(\d+)\s+registers")
-_PTXAS_SPILL_STORES_RE = re.compile(r"(\d+)\s+bytes\s+spill\s+stores")
-_PTXAS_SPILL_LOADS_RE = re.compile(r"(\d+)\s+bytes\s+spill\s+loads")
-_PTXAS_STACK_RE = re.compile(r"(\d+)\s+bytes\s+stack\s+frame")
+_PTXAS_SPILL_STORES_RE = re.compile(r"(?<![-\d])(\d+)\s+bytes\s+spill\s+stores")
+_PTXAS_SPILL_LOADS_RE = re.compile(r"(?<![-\d])(\d+)\s+bytes\s+spill\s+loads")
+_PTXAS_STACK_RE = re.compile(r"(?<![-\d])(\d+)\s+bytes\s+stack\s+frame")
 
 
 # ---------------------------------------------------------------------------
@@ -189,12 +189,17 @@ class PTXKernelOpportunity:
 # ---------------------------------------------------------------------------
 
 
+def _strip_ptx_comments(ptx_text: str) -> str:
+    """Strip PTX `//` line comments and `/* ... */` block comments in one lexer pass."""
+    return _PTX_COMMENT_RE.sub(lambda m: "\n" if "\n" in m.group(0) else " ", ptx_text)
+
+
 def count_ptx_instructions(ptx_text: str) -> PTXMetrics:
     """Count missed-optimization and structural instruction patterns in PTX text."""
     metrics = PTXMetrics()
-    cleaned = _BLOCK_COMMENT_RE.sub("", ptx_text)
+    cleaned = _strip_ptx_comments(ptx_text)
     for raw_line in cleaned.splitlines():
-        line = raw_line.split("//", 1)[0].strip()
+        line = raw_line.strip()
         if not line or line.startswith(".") or line in ("{", "}", "(", ")", ");"):
             continue
         if _LABEL_RE.match(line):
@@ -259,9 +264,8 @@ def count_ptx_instructions(ptx_text: str) -> PTXMetrics:
 
 def extract_ptx_entry_name(ptx_text: str, fallback: str) -> str:
     """Return the first `.entry <name>` symbol in a PTX text (ignoring comments)."""
-    cleaned = _BLOCK_COMMENT_RE.sub("", ptx_text)
-    for raw_line in cleaned.splitlines():
-        line = raw_line.split("//", 1)[0]
+    cleaned = _strip_ptx_comments(ptx_text)
+    for line in cleaned.splitlines():
         match = _PTX_ENTRY_RE.search(line)
         if match:
             return match.group(1)
@@ -275,12 +279,11 @@ def split_ptx_entries(ptx_text: str, fallback_name: str) -> list[tuple[str, str]
     the detected (or fallback) entry name. When multiple `.entry` functions are
     present in a single PTX file, splits by brace depth while ignoring comments.
     """
-    cleaned = _BLOCK_COMMENT_RE.sub("", ptx_text)
+    cleaned = _strip_ptx_comments(ptx_text)
     lines = cleaned.splitlines()
 
     entry_hits: list[tuple[int, str]] = []
-    for idx, raw_line in enumerate(lines):
-        code_part = raw_line.split("//", 1)[0]
+    for idx, code_part in enumerate(lines):
         match = _PTX_ENTRY_RE.search(code_part)
         if match:
             entry_hits.append((idx, match.group(1)))
@@ -293,7 +296,7 @@ def split_ptx_entries(ptx_text: str, fallback_name: str) -> list[tuple[str, str]
     i = 0
     n = len(lines)
     while i < n:
-        code_part = lines[i].split("//", 1)[0]
+        code_part = lines[i]
         match = _PTX_ENTRY_RE.search(code_part)
         if not match:
             i += 1
@@ -308,7 +311,7 @@ def split_ptx_entries(ptx_text: str, fallback_name: str) -> list[tuple[str, str]
         while i < n:
             if seen_open and brace_depth <= 0:
                 break
-            cur_code = lines[i].split("//", 1)[0]
+            cur_code = lines[i]
             # If this was a forward declaration without a body and we encounter
             # another `.entry`, break without consuming the next entry line.
             if not seen_open and _PTX_ENTRY_RE.search(cur_code):

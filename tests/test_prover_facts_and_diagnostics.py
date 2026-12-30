@@ -3205,7 +3205,7 @@ def check_receivers(limit: Int, bound: Int):
     sw_by_disp = {f.display_name: f for f in rep_sw.proven_facts.functions.values()}
     assert len(sw_by_disp["swiglu_pair"].disjoint_slice_scopes) == 1
 
-    ll_files = sorted(sw_cache.glob("*.ll"))
+    ll_files = sorted(sw_cache.rglob("*.ll"))
     assert ll_files, "expected cached LLVM IR for valid_slice_disjoint.mojo"
     sw_mod = parse_llvm_ir(
         ll_files[0].read_text(encoding="utf-8"),

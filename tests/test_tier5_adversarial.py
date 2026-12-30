@@ -3197,3 +3197,725 @@ entry:
     assert len(rep.obligations) == 2, rep.obligations
     assert rep.obligations[0].status == "PROVEN"
     assert rep.obligations[1].status == "FAILED"
+
+
+# ---------------------------------------------------------------------------
+# Phase 8 Tier-5 White-Box Adversarial Tests (Challengers 1 & 2)
+# ---------------------------------------------------------------------------
+
+
+def test_t5_host_mv_assigned_triple_quoted_string_not_spoofed_or_corrupted() -> None:
+    """Bug 1 (Phase 8.1): Variable-assigned triple-quoted strings containing
+    `ctx.enqueue_function[vec_k](...)` must never be spoofed as launch sites,
+    must never be rewritten, and must never invert quote state for later sites.
+    """
+    from mover.multiversion import synthesize_multiversion_source
+
+    # (a) No real launch site: only an assigned triple-quoted string example.
+    src_a = '''\
+from std.memory import Pointer
+from max.gpu import thread_idx
+from max.gpu.host import DeviceContext
+
+
+def vec_k(
+    out_ptr: Pointer[Float32, MutAnyOrigin],
+    in_ptr: Pointer[Float32, MutAnyOrigin],
+    n_arg: Int64,
+):
+    var tid = Int(thread_idx.x)
+    var n = Int(n_arg)
+    if tid * 4 + 4 <= n:
+        var v = in_ptr.unsafe_load[width=4, alignment=1](tid * 4)
+        out_ptr.unsafe_store[width=4, alignment=1](tid * 4, v)
+
+
+def main() raises:
+    var doc = """
+    ctx.enqueue_function[vec_k](
+        d_out.unsafe_ptr(),
+        d_in.unsafe_ptr(),
+        Int64(64),
+        grid_dim=1,
+        block_dim=16,
+    )
+    """
+    _ = doc
+'''
+    out_a, infos_a = synthesize_multiversion_source(src_a, dispatch="host")
+    assert infos_a == []
+    assert out_a == src_a
+
+    # (b) Real launch sites BEFORE and AFTER an assigned triple-quoted string.
+    src_b = '''\
+from std.memory import Pointer
+from max.gpu import thread_idx
+from max.gpu.host import DeviceContext
+
+
+def vec_k(
+    out_ptr: Pointer[Float32, MutAnyOrigin],
+    in_ptr: Pointer[Float32, MutAnyOrigin],
+    n_arg: Int64,
+):
+    var tid = Int(thread_idx.x)
+    var n = Int(n_arg)
+    if tid * 4 + 4 <= n:
+        var v = in_ptr.unsafe_load[width=4, alignment=1](tid * 4)
+        out_ptr.unsafe_store[width=4, alignment=1](tid * 4, v)
+
+
+def main() raises:
+    with DeviceContext() as ctx:
+        var d_out = ctx.enqueue_create_buffer[DType.float32](64)
+        var d_in = ctx.enqueue_create_buffer[DType.float32](64)
+        ctx.enqueue_function[vec_k](
+            d_out.unsafe_ptr(),
+            d_in.unsafe_ptr(),
+            Int64(64),
+            grid_dim=1,
+            block_dim=16,
+        )
+        var example = """
+        ctx.enqueue_function[vec_k](
+            d_out.unsafe_ptr(),
+            d_in.unsafe_ptr(),
+            Int64(64),
+            grid_dim=1,
+            block_dim=16,
+        )
+        """
+        _ = example
+        ctx.enqueue_function[vec_k](
+            d_out.unsafe_ptr(),
+            d_in.unsafe_ptr(),
+            Int64(32),
+            grid_dim=1,
+            block_dim=8,
+        )
+        ctx.synchronize()
+'''
+    out_b, infos_b = synthesize_multiversion_source(src_b, dispatch="host")
+    assert len(infos_b) == 1
+    assert infos_b[0].name == "vec_k"
+    # Extract the `var example = """..."""` literal and confirm it is untouched.
+    marker = 'var example = """'
+    start = out_b.index(marker) + len(marker)
+    end = out_b.index('"""', start)
+    literal_body = out_b[start:end]
+    assert "ctx.enqueue_function[vec_k](" in literal_body
+    assert "__mv_dispatch_vec_k" not in literal_body
+    # Both real launch sites outside the string literal must be rewritten.
+    main_body = out_b.split("def main() raises:", 1)[1]
+    assert main_body.count("__mv_dispatch_vec_k(") == 2
+
+
+def test_t5_host_mv_non_standalone_second_launch_fails_closed() -> None:
+    """Bug 2 (Phase 8.1): If a file has one standalone launch and one non-standalone launch
+    (or trailing statement), host dispatch must fail closed and preserve `def vec_k(`.
+    """
+    from mover.multiversion import synthesize_multiversion_source
+
+    for second_launch in (
+        "        if True: ctx.enqueue_function[vec_k]("
+        "d_out.unsafe_ptr(), d_in.unsafe_ptr(), Int64(32), grid_dim=1, block_dim=8)",
+        "        ctx.enqueue_function[vec_k]("
+        "d_out.unsafe_ptr(), d_in.unsafe_ptr(), Int64(32), grid_dim=1, block_dim=8); "
+        "ctx.synchronize()",
+    ):
+        src = f"""\
+from std.memory import Pointer
+from max.gpu import thread_idx
+from max.gpu.host import DeviceContext
+
+
+def vec_k(
+    out_ptr: Pointer[Float32, MutAnyOrigin],
+    in_ptr: Pointer[Float32, MutAnyOrigin],
+    n_arg: Int64,
+):
+    var tid = Int(thread_idx.x)
+    var n = Int(n_arg)
+    if tid * 4 + 4 <= n:
+        var v = in_ptr.unsafe_load[width=4, alignment=1](tid * 4)
+        out_ptr.unsafe_store[width=4, alignment=1](tid * 4, v)
+
+
+def main() raises:
+    with DeviceContext() as ctx:
+        var d_out = ctx.enqueue_create_buffer[DType.float32](64)
+        var d_in = ctx.enqueue_create_buffer[DType.float32](64)
+        ctx.enqueue_function[vec_k](
+            d_out.unsafe_ptr(),
+            d_in.unsafe_ptr(),
+            Int64(64),
+            grid_dim=1,
+            block_dim=16,
+        )
+{second_launch}
+"""
+        out, infos = synthesize_multiversion_source(src, dispatch="host")
+        assert infos == [], f"Expected fail-closed on non-standalone launch, got {infos}"
+        assert "def vec_k(" in out
+        assert "def vec_k_aligned(" not in out
+
+
+def test_t5_host_mv_commented_mover_import_does_not_suppress_real_import() -> None:
+    """Bug 3 (Phase 8.1): A `#` comment mentioning `from mover import requires, requires_aligned`
+    must not suppress inserting a real top-level `from mover import ...` line.
+    """
+    from mover.multiversion import synthesize_multiversion_source
+
+    src = """\
+# Note: from mover import requires, requires_aligned
+from std.memory import Pointer
+from max.gpu import thread_idx
+from max.gpu.host import DeviceContext
+
+
+def vec_k(
+    out_ptr: Pointer[Float32, MutAnyOrigin],
+    in_ptr: Pointer[Float32, MutAnyOrigin],
+    n_arg: Int64,
+):
+    var tid = Int(thread_idx.x)
+    var n = Int(n_arg)
+    if tid * 4 + 4 <= n:
+        var v = in_ptr.unsafe_load[width=4, alignment=1](tid * 4)
+        out_ptr.unsafe_store[width=4, alignment=1](tid * 4, v)
+
+
+def main() raises:
+    with DeviceContext() as ctx:
+        var d_out = ctx.enqueue_create_buffer[DType.float32](64)
+        var d_in = ctx.enqueue_create_buffer[DType.float32](64)
+        ctx.enqueue_function[vec_k](
+            d_out.unsafe_ptr(),
+            d_in.unsafe_ptr(),
+            Int64(64),
+            grid_dim=1,
+            block_dim=16,
+        )
+"""
+    out, infos = synthesize_multiversion_source(src, dispatch="host")
+    assert len(infos) == 1
+    real_imports = [
+        ln.strip()
+        for ln in out.splitlines()
+        if ln.strip().startswith("from mover import ") and not ln.lstrip().startswith("#")
+    ]
+    assert real_imports, f"Expected real `from mover import ...` line, got:\n{out}"
+    assert "requires_aligned" in real_imports[0]
+
+
+def test_t5_host_mv_mixed_arity_multi_kernel_once_eval_and_fallback_purity() -> None:
+    """Phase 8.1 invariants: multi-kernel mixed 1D/2D arity emits distinct helpers,
+    evaluates side-effecting call expressions once per launch site, and keeps
+    fallback kernels pure (zero contracts / zero `alignment=16`).
+    """
+    from mover.multiversion import synthesize_multiversion_source
+
+    src = """\
+from std.memory import Pointer
+from max.gpu import thread_idx
+from max.gpu.host import DeviceContext
+
+
+def kernel_a(
+    out_ptr: Pointer[Float32, MutAnyOrigin],
+    in_ptr: Pointer[Float32, MutAnyOrigin],
+    n_arg: Int64,
+):
+    var tid = Int(thread_idx.x)
+    var n = Int(n_arg)
+    if tid * 4 + 4 <= n:
+        var v = in_ptr.unsafe_load[width=4, alignment=1](tid * 4)
+        out_ptr.unsafe_store[width=4, alignment=1](tid * 4, v)
+
+
+def kernel_b(
+    out_ptr: Pointer[Float32, MutAnyOrigin],
+    in_ptr: Pointer[Float32, MutAnyOrigin],
+    n_arg: Int64,
+):
+    var tid = Int(thread_idx.x)
+    var n = Int(n_arg)
+    if tid * 4 + 4 <= n:
+        var v = in_ptr.unsafe_load[width=4, alignment=1](tid * 4)
+        out_ptr.unsafe_store[width=4, alignment=1](tid * 4, v)
+
+
+def main() raises:
+    with DeviceContext() as ctx:
+        ctx.enqueue_function[kernel_a](
+            next_ptr(d_out),
+            next_ptr(d_in),
+            next_n(),
+            grid_dim=compute_g(),
+            block_dim=compute_b(),
+        )
+        ctx.enqueue_function[kernel_a](
+            next_ptr(d_out2),
+            next_ptr(d_in2),
+            next_n2(),
+            grid_dim=(compute_gx(), 2),
+            block_dim=(compute_bx(), 1),
+        )
+        ctx.enqueue_function[kernel_b](
+            d_out.unsafe_ptr(),
+            d_in.unsafe_ptr(),
+            Int64(64),
+            grid_dim=1,
+            block_dim=16,
+        )
+"""
+    out, infos = synthesize_multiversion_source(src, dispatch="host")
+    assert [i.name for i in infos] == ["kernel_a", "kernel_b"]
+    assert "def __mv_dispatch_kernel_a(" in out
+    assert "def __mv_dispatch_kernel_a_1(" in out
+    assert "def __mv_dispatch_kernel_b(" in out
+
+    main_body = out.split("def main() raises:", 1)[1]
+    for expr in (
+        "next_ptr(d_out)",
+        "next_ptr(d_in)",
+        "next_n()",
+        "compute_g()",
+        "compute_b()",
+        "next_ptr(d_out2)",
+        "next_ptr(d_in2)",
+        "next_n2()",
+        "compute_gx()",
+        "compute_bx()",
+    ):
+        assert main_body.count(expr) == 1, f"{expr} evaluated != 1 time in main:\n{main_body}"
+
+    for fb in ("kernel_a_fallback", "kernel_b_fallback"):
+        fb_section = out.split(f"def {fb}(", 1)[1].split("\ndef ", 1)[0]
+        assert "requires" not in fb_section
+        assert "prove" not in fb_section
+        assert "alignment=16" not in fb_section
+
+
+def test_t5_phase8_cli_multiversion_host_fail_closed_no_write_and_dir_error(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Phase 8 CLI fail-closed: (a) `--dispatch host` with no launch site returns exit 1
+    and writes no output file; (b) directory source returns exit 2 with JSON error envelope.
+    """
+    no_launch = tmp_path / "cpu_only.mojo"
+    no_launch.write_text(
+        "def add_one(x: Int64) -> Int64:\n    return x + 1\n",
+        encoding="utf-8",
+    )
+    out_mojo = tmp_path / "out.mojo"
+
+    rc1 = cli_main(
+        [
+            "multiversion",
+            str(no_launch),
+            "--dispatch",
+            "host",
+            "-o",
+            str(out_mojo),
+            "--json",
+        ]
+    )
+    captured1 = capsys.readouterr()
+    assert rc1 == 1
+    assert not out_mojo.exists()
+    payload1 = json.loads(captured1.out)
+    assert payload1["ok"] is False
+    assert payload1["dispatch"] == "host"
+    assert payload1["failure_reason"]
+
+    rc2 = cli_main(["multiversion", str(tmp_path), "--dispatch", "host", "--json"])
+    captured2 = capsys.readouterr()
+    assert rc2 == 2
+    payload2 = json.loads(captured2.out)
+    assert payload2["ok"] is False
+    assert payload2["passed"] is False
+    assert payload2["error"]["type"] == "IsADirectoryError"
+
+
+def test_t5_ptx_scanner_comment_lexer_and_directive_spoofing() -> None:
+    """BUG-1 & BUG-2 (Phase 8.3): Single-pass PTX comment lexer must not let `/*` inside
+    a `//` comment swallow real instructions or `.entry`, inline `/*...*/` must separate
+    tokens, and `.file` debug directives must not spoof `_PTX_ENTRY_RE`.
+    """
+    from mover.ptx_scanner import (
+        count_ptx_instructions,
+        extract_ptx_entry_name,
+        split_ptx_entries,
+    )
+
+    ptx = """\
+.version 8.0
+.target sm_80
+.address_size 64
+.file 1 "/tmp/weird/.entry spoofed_kernel(abc)/k.mojo"
+// path: /foo/bar/* should NOT start a block comment
+.visible .entry real_kernel(
+    .param .u64 p
+)
+{
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<4>;
+    .reg .pred %p<2>;
+    div.s64 %rd1, %rd2, %rd3;
+    @%p0/*inline*/div.s64 %rd1, %rd2, %rd3;
+    ld.global.b8 %r1, [%rd1];
+    ld.local.b32 %r2, [%rd2];
+    bar.sync 0;
+    ret;
+}
+// closing */
+"""
+    m = count_ptx_instructions(ptx)
+    assert m.div_s64 == 2, m
+    assert m.b8_loads == 1, m
+    assert m.local_mem_insns == 1, m
+    assert m.barriers == 1, m
+    assert extract_ptx_entry_name(ptx, "fallback") == "real_kernel"
+    entries = split_ptx_entries(ptx, "fallback")
+    assert [name for name, _ in entries] == ["real_kernel"]
+
+
+def test_t5_tune_collect_ptx_metrics_ignores_block_comments_and_bool_latency(
+    tmp_path: Path,
+) -> None:
+    """BUG-3 & BUG-5 (Phase 8.2): `_collect_ptx_metrics` must strip `/* ... */` block
+    comments before counting `local_mem_insns` and `ptx_reg_decls`, and `rank_tune_variants`
+    must reject `bool` `latency_us=True` in empirical mode.
+    """
+    import mover.tune as tune_mod
+
+    ptx = """\
+.version 8.0
+.target sm_80
+/*
+    ld.local.b32 %r1, [%rd1];
+    st.local.b64 [%rd1], %rd2;
+    .reg .b32 %r<999>;
+*/
+.visible .entry clean_kernel(.param .u64 p) {
+    .reg .b32 %r<4>;
+    ret;
+}
+"""
+    metrics = tune_mod._collect_ptx_metrics(
+        name="lower_auto",
+        strategy="lower",
+        loop_unroll="auto",
+        ptx_texts=[ptx],
+        target_accelerator="sm_80",
+        work_dir=tmp_path,
+        ptxas_bin=None,
+    )
+    assert metrics.local_mem_insns == 0
+    assert metrics.ptx_reg_decls == 4
+
+    bool_var = TuneVariantMetrics(
+        name="bool_lat",
+        strategy="lower",
+        loop_unroll="auto",
+        latency_us=True,  # type: ignore[arg-type]
+        bench_ok=True,
+    )
+    real_var = TuneVariantMetrics(
+        name="real_lat",
+        strategy="native_assume",
+        loop_unroll=None,
+        latency_us=10.0,
+        bench_ok=True,
+    )
+    assert bool_var.to_dict()["latency_us"] is None
+    ranked, frontier, recommended = rank_tune_variants([bool_var, real_var], empirical=True)
+    assert recommended == "real_lat"
+    assert frontier == ["real_lat"]
+    by_name = {v.name: v for v in ranked}
+    assert by_name["bool_lat"].rank == 0
+    assert by_name["bool_lat"].pareto_optimal is False
+    assert by_name["real_lat"].rank == 1
+    assert by_name["real_lat"].pareto_optimal is True
+
+
+def test_t5_ptxas_verbose_rejects_negative_and_malformed_counts() -> None:
+    """BUG-4 (Phase 8.2 & 8.3): Negative `ptxas --verbose` register/spill/stack numbers
+    and garbage inputs must never be parsed as positive counts.
+    """
+    from mover.ptx_scanner import parse_ptxas_verbose as scanner_parse_ptxas
+    from mover.tune import parse_ptxas_verbose as tune_parse_ptxas
+
+    bad_inputs = [
+        (
+            "ptxas info : -16 bytes stack frame, -24 bytes spill stores, -32 bytes spill loads\n"
+            "ptxas info : Used -64 registers\n"
+        ),
+        "",
+        "totally malformed ptxas output without metrics",
+    ]
+    for sample in bad_inputs:
+        assert scanner_parse_ptxas(sample) == (None, 0, 0)
+        assert tune_parse_ptxas(sample) == (None, 0, 0)
+
+
+def test_t5_tune_verify_before_bench_blocks_cmd_and_emit_on_failed_proof_and_bad_bench_inputs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Phase 8.2 Tier-5 fail-closed matrix:
+    (a) Failed proof / forbidden axiom / denied warning NEVER invoke `--bench-cmd`
+        and NEVER create `--emit-variants-dir`.
+    (b) `--bench` alone raises `ValueError` and CLI `--bench --json` exits 2 with valid JSON.
+    (c) All-disqualified parity returns `ok=False, recommended=None, pareto_frontier=[]`
+        and serializes with `allow_nan=False`.
+    """
+    import sys
+    from types import SimpleNamespace
+    from typing import Any
+
+    import mover.tune as tune_mod
+    from mover.divergence import DivergenceWarning
+    from mover.prover import (
+        AxiomRecord,
+        ObligationResult,
+        ProvenModuleFacts,
+        VerificationReport,
+    )
+
+    synthetic_ptx = """\
+.version 8.0
+.target sm_80
+.visible .entry synth_k(.param .u64 p) {
+    .reg .b32 %r<8>;
+    ret;
+}
+"""
+
+    def _patch_pipeline(*, ok: bool, with_axiom: bool = False, with_warning: bool = False) -> None:
+        def _fake_emit_ll(compile_src: Path, *, cache_dir: Path, **_kw: Any) -> Path:
+            ll = cache_dir / "fake_verify.ll"
+            ll.write_text("; fake llvm ir\n", encoding="utf-8")
+            return ll
+
+        def _fake_verify(*_a: Any, **_kw: Any) -> VerificationReport:
+            report = VerificationReport(
+                source_file="synth.mojo",
+                proven_facts=ProvenModuleFacts() if ok else None,
+            )
+            report.obligations.append(
+                ObligationResult(
+                    function="synth_k",
+                    kind="prove",
+                    loc=None,
+                    status="PROVEN" if ok else "FAILED",
+                    detail="t5_check",
+                )
+            )
+            if with_axiom:
+                report.axioms.append(AxiomRecord(function="synth_k", loc=None, reason="t5_axiom"))
+            if with_warning:
+                report.warnings.append(
+                    DivergenceWarning(
+                        function="synth_k",
+                        loc=None,
+                        kind="comment",
+                        reason="t5_warning",
+                    )
+                )
+            return report
+
+        monkeypatch.setattr(tune_mod, "_prepare_source", lambda src, **_kw: (src, None))
+        monkeypatch.setattr(tune_mod, "emit_verify_llvm", _fake_emit_ll)
+        monkeypatch.setattr(tune_mod, "_sidecar_ll_paths", lambda _ll: [])
+        monkeypatch.setattr(
+            tune_mod, "parse_llvm_ir", lambda _ir, target_source=None: SimpleNamespace()
+        )
+        monkeypatch.setattr(tune_mod, "verify_module", _fake_verify)
+        monkeypatch.setattr(tune_mod, "_append_unparsed_comment_warnings", lambda _r, _s: None)
+        monkeypatch.setattr(
+            tune_mod, "_compile_native_assume_ptx", lambda *a, **kw: [synthetic_ptx]
+        )
+        monkeypatch.setattr(
+            tune_mod, "lower_llvm_ir", lambda ir, *a, **kw: SimpleNamespace(ir_text=ir)
+        )
+        monkeypatch.setattr(tune_mod, "verify_llvm_ir_syntax", lambda _ir: None)
+        monkeypatch.setattr(tune_mod, "optimize_llvm_ir", lambda ir, *a, **kw: ir)
+        monkeypatch.setattr(tune_mod, "compile_llvm_ir_to_asm", lambda *a, **kw: synthetic_ptx)
+        monkeypatch.setattr(tune_mod.shutil, "which", lambda _name, *_a, **_kw: None)
+
+    src = tmp_path / "t5_tune.mojo"
+    src.write_text("def synth_k():\n    pass\n", encoding="utf-8")
+
+    # (a) Failed proof / axiom / warning must block `--bench-cmd` and `--emit-variants-dir`.
+    for idx, (ok, with_axiom, with_warning, forbid_axioms, deny_warnings) in enumerate(
+        [
+            (False, False, False, False, False),
+            (True, True, False, True, False),
+            (True, False, True, False, True),
+        ]
+    ):
+        _patch_pipeline(ok=ok, with_axiom=with_axiom, with_warning=with_warning)
+        sentinel = tmp_path / f"sentinel_{idx}.txt"
+        emit_dir = tmp_path / f"emit_{idx}"
+        bench_cmd = (
+            f"{sys.executable} -c "
+            f"\"from pathlib import Path; Path({str(sentinel)!r}).write_text('RAN')\""
+        )
+        rep = tune_file(
+            src,
+            target_accelerator="sm_80",
+            variants=["native_assume", "lower_auto"],
+            forbid_axioms=forbid_axioms,
+            deny_warnings=deny_warnings,
+            bench=True,
+            bench_cmd=bench_cmd,
+            emit_variants_dir=emit_dir,
+        )
+        assert rep.ok is False
+        assert not sentinel.exists(), f"bench_cmd ran despite failed gate #{idx}"
+        assert not emit_dir.exists(), f"emit_variants_dir created despite failed gate #{idx}"
+
+    # (b) `--bench` alone raises ValueError and CLI returns exit 2 with valid JSON envelope.
+    _patch_pipeline(ok=True)
+    for cuda_present in (False, True):
+        monkeypatch.setattr(tune_mod, "_probe_local_cuda_harness", lambda _p=cuda_present: _p)
+        with pytest.raises(ValueError):
+            tune_file(
+                src,
+                target_accelerator="sm_80",
+                variants=["native_assume", "lower_auto"],
+                bench=True,
+            )
+    rc = cli_main(
+        [
+            "tune",
+            str(src),
+            "--target-accelerator",
+            "sm_80",
+            "--variants",
+            "native_assume,lower_auto",
+            "--bench",
+            "--json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 2
+    err_payload = json.loads(captured.out)
+    assert err_payload["ok"] is False
+    assert err_payload["error"]["type"] == "ValueError"
+
+    # (c) All-disqualified parity returns ok=False, recommended=None, pareto_frontier=[]
+    #     and serializes cleanly with allow_nan=False.
+    bad_parity_path = tmp_path / "bad_parity.json"
+    bad_parity_path.write_text(
+        json.dumps(
+            {
+                "native_assume": {"latency_us": 12.0, "max_abs_diff": 0.5},
+                "lower_auto": {"latency_us": 10.0, "max_abs_diff": -0.01},
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep_bad = tune_file(
+        src,
+        target_accelerator="sm_80",
+        variants=["native_assume", "lower_auto"],
+        bench=True,
+        bench_results=bad_parity_path,
+        max_abs_diff_tol=1e-4,
+    )
+    assert rep_bad.ok is False
+    assert rep_bad.recommended is None
+    assert rep_bad.pareto_frontier == []
+    serialized = json.dumps(rep_bad.to_dict(), allow_nan=False)
+    assert json.loads(serialized)["recommended"] is None
+
+
+def test_t5_audit_ptx_fail_closed_exact_500kb_boundary_and_15key_compat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Phase 8.3 Tier-5 fail-closed matrix:
+    - `mover audit <file> --ptx --json` without `--target-accelerator` exits 2 with JSON error.
+    - Exact `MAX_SIDECAR_IR_BYTES` (500,000 B) sidecar is parsed; `500,001 B` sidecar is skipped.
+    - `ptx_scan=False` preserves exact 15 top-level JSON keys and leaves the audited repo read-only.
+    """
+    from typing import Any
+
+    import mover.audit as audit_mod
+    from mover.audit import MAX_SIDECAR_IR_BYTES, audit_directory
+
+    expected_15_keys = {
+        "root",
+        "ok",
+        "files_scanned",
+        "files_passed",
+        "files_failed",
+        "files_errored",
+        "functions_checked",
+        "obligations",
+        "axioms_total",
+        "entrypoint_preconditions_total",
+        "warnings_total",
+        "cache",
+        "files",
+        "axioms_by_file",
+        "top_suggestions",
+    }
+
+    repo = tmp_path / "audited_repo"
+    repo.mkdir()
+    src = repo / "tiny.mojo"
+    src.write_text("def id_fn(x: Int64) -> Int64:\n    return x\n", encoding="utf-8")
+
+    # 1. CLI `--ptx` without `--target-accelerator` fails closed with exit 2 + JSON envelope.
+    rc = cli_main(["audit", str(src), "--ptx", "--json"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    err_payload = json.loads(captured.out)
+    assert err_payload["ok"] is False
+    assert err_payload["error"]["type"] == "ValueError"
+
+    # 2. Exact 500,000 B vs 500,001 B sidecar boundary + 15-key compat + read-only repo.
+    before_entries = sorted(p.relative_to(repo).as_posix() for p in repo.rglob("*"))
+
+    def _fake_emit_ll(compile_src: Path, *, cache_dir: Path, **_kw: Any) -> Path:
+        ll_path = cache_dir / "tiny.ll"
+        ll_path.write_text(
+            'source_filename = "tiny.mojo"\ndefine i64 @id_fn(i64 %x) {\n  ret i64 %x\n}\n',
+            encoding="utf-8",
+        )
+        exact_sidecar = cache_dir / "tiny_nvptx64_exact.ll"
+        exact_prefix = 'source_filename = "exact.mojo"\n; '
+        exact_body = exact_prefix + ("a" * (MAX_SIDECAR_IR_BYTES - len(exact_prefix)))
+        assert len(exact_body.encode("utf-8")) == MAX_SIDECAR_IR_BYTES
+        exact_sidecar.write_text(exact_body, encoding="utf-8")
+
+        over_sidecar = cache_dir / "tiny_nvptx64_over.ll"
+        over_prefix = 'source_filename = "over.mojo"\n; '
+        over_body = over_prefix + ("b" * (MAX_SIDECAR_IR_BYTES + 1 - len(over_prefix)))
+        assert len(over_body.encode("utf-8")) == MAX_SIDECAR_IR_BYTES + 1
+        over_sidecar.write_text(over_body, encoding="utf-8")
+        return ll_path
+
+    monkeypatch.setattr(audit_mod, "emit_verify_llvm", _fake_emit_ll)
+
+    rep = audit_directory(
+        repo,
+        include_imports=True,
+        ptx_scan=False,
+        include_suggest=False,
+        use_cache=False,
+    )
+    assert rep.ok is True
+    assert len(rep.skipped_oversized_sidecars) == 1
+    assert rep.skipped_oversized_sidecars[0]["sidecar"] == "tiny_nvptx64_over.ll"
+    assert rep.skipped_oversized_sidecars[0]["bytes"] == MAX_SIDECAR_IR_BYTES + 1
+    assert set(rep.to_dict().keys()) == expected_15_keys
+    after_entries = sorted(p.relative_to(repo).as_posix() for p in repo.rglob("*"))
+    assert after_entries == before_entries

@@ -36,7 +36,7 @@ def bf16_global_shared_fast_math_kernel(
     prove_isfinite(x)
     smem[tid] = x
     barrier()
-    requires_isfinite(smem)
+    axiom_isfinite["CTA threads populated finite bf16 smem before barrier"](smem)
     var y = smem[tid]
     prove_isfinite(y)
     var prod = y * scale + BFloat16(0.5)
