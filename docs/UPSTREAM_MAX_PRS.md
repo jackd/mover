@@ -1,6 +1,6 @@
 # Upstream `modular/modular` (MAX Kernels) PR Candidates
 
-> **Status:** Backlog notes collected from `mover` Phases 6 & 7 (`Mojo 1.3.0`, `max 26.8.0`). Ready to turn into standalone upstream PRs/issues against `modular/modular` — **none of these require `mover` upstream**.
+> **Status:** Backlog notes collected from `mover` Phases 6–8 (`Mojo 1.3.0`, `max 26.8.0`). Ready to turn into standalone upstream PRs/issues against `modular/modular` — **none of these require `mover` upstream**.
 
 ---
 
@@ -8,10 +8,12 @@
 
 | # | Upstream File (`max/kernels/src/`) | Category | Unmodified PTX Evidence (`sm_80`) | Standalone T4 Impact (`sm_75`) | Priority |
 | :-: | :--- | :--- | :--- | :--- | :---: |
-| **1** | `nn/rope.mojo` (`97-111, 219-229, 314-332`) | Perf (Alignment / Vectorization) | `192` scalar `ld.global.b8`, `0` `v4` loads (`rope_r3_w8_b256_gs_True`) | **5.45×** (`805.5 → 147.7 μs`, regs `61 → 28`) | **High** |
-| **2** | `nn/kv_cache_gather.mojo` (`60-61, 89-100`) | Perf (Signed Div + Alignment) | `10` `div.s64` (`20` div/rem) + `130` `st.global.b8` (`kv_cache_gather_rows_ragged_r3`) | **2.59×** (`120.9 → 46.6 μs`, regs `48 → 16`) | **High** |
-| **3** | `linalg/fp8_quantization.mojo` (`135-143`) | Perf (Alignment + NaN Guards + Div) | `33` `st.global.b8`, `65` `setp.nan.f32`, `5` `div.s64` (`scaled_fp8_quant_r2`) | **1.23×** (`328.5 → 267.1 μs`) | **Medium** |
+| **1** | `nn/rope.mojo` (`97-111, 219-229, 314-332`) | Perf (Alignment / Host Dispatch) | `192` scalar `ld.global.b8`, `0` `v4` loads (`rope_r3_w8_b256_gs_True`) | **5.45×–5.59×** (`829.7 → 148.4 μs`, regs `61 → 28`); host-dispatch cuts odd overhead `+6.55% → +0.04%` & regs `-40.5%` | **High** |
+| **2** | `nn/kv_cache_gather.mojo` (`60-61, 89-100`) | Perf (Signed Div + Alignment) | `10` `div.s64` (`20` div/rem) + `130` `st.global.b8` (`kv_cache_gather_rows_ragged_r3`) | **2.59×–2.92×** (`125.3 → 42.9 μs`, regs `48 → 16`) | **High** |
+| **3** | `linalg/fp8_quantization.mojo` (`135-143`) | Perf (Alignment + NaN Guards + Div) | `33` `st.global.b8`, `65` `setp.nan.f32`, `5` `div.s64` (`scaled_fp8_quant_r2`) | **1.22×–1.23×** (`326.5 → 266.8 μs`) | **Medium** |
 | **4** | `gpu/primitives/block.mojo` (`block.sum[256]`) | Correctness (3D CTA Race) | Static 2-thread `QF_BV` counterexample (`prove_race_free`) | Silent WAW race if `block_dim.y > 1` or `block_dim.z > 1` | **Medium** |
+| **5** | `nn/topk_per_row.mojo` (`150-199, 215`) & `nn/topk_bitonic.mojo` | Perf (Redundant NaN Guards) | `61` `setp.nan.f32` in both `split_partial_topk_float32` and `streaming_topk_float32` | **1.78×–1.81×** (`750.9 → 414.9 μs`, combined with alignment/unroll) | **Medium** |
+| **6** | `nn/softmax.mojo` (`1314-1388`) | Perf (Signed Div on `num_splits`) | `6–10` `div.s64`/`rem.s64` in `softmax_split_partial` & `softmax_split_combine` | **1.49×** (`535.3 → 360.2 μs`, regs `28 → 21`) | **Medium** |
 
 ---
 
@@ -25,7 +27,9 @@
 - **Proposed Upstream Fix:**
   - Hoist the `aligned_loads` dispatch **outside** the `elementwise` GPU kernel launch (compile-time parameter `aligned_loads: Bool` specialized into two separate `elementwise` launches on the host, or pass `alignment=align_of[SIMD[dtype, width]]()` on the aligned launch path).
   - Verify with `mojo build --emit asm --target-accelerator sm_80` that `ld.global.b8` drops `192 → 0` and `ld.global.v4` / `st.global.v4` appear on the aligned specialization.
-- **Evidence:** Phase 6A [`OPPORTUNITY_MATRIX.md`](../benchmarks/upstream_max_audit/OPPORTUNITY_MATRIX.md) (Rank #1) and Phase 6C [`11-phase6-verbatim-max-audit.md`](research/11-phase6-verbatim-max-audit.md) (§ 2.2, § 4.2 — **5.45×** on Tesla T4, `0.0` `max_abs_diff`, `0` spills).
+- **Evidence:**
+  - Phase 6A [`OPPORTUNITY_MATRIX.md`](../benchmarks/upstream_max_audit/OPPORTUNITY_MATRIX.md) (Rank #1), Phase 6C [`11-phase6-verbatim-max-audit.md`](research/11-phase6-verbatim-max-audit.md) (**5.45×** on T4, `0.0` diff, `0` spills), and Phase 8.4 [`13-phase8-modern-gpu-and-followups.md`](research/13-phase8-modern-gpu-and-followups.md) (**5.59×** re-confirmed on CUDA 13.0 `ptxas`).
+  - **Phase 8.1 A/B host-vs-device dispatch proof:** Directly comparing in-kernel branching (`--dispatch=device`) vs. CPU host dispatch (`--dispatch=host`) on `max_gpu_rope` proved that branching inside the GPU kernel adds **`+6.55%`** overhead on odd shapes and keeps `42` registers, whereas hoisting the branch to the CPU host cuts odd-shape overhead to **`+0.04%`** and slashes aligned-path registers by **`-40.5%`** (`42 → 25`).
 
 ---
 
@@ -39,7 +43,7 @@
 - **Proposed Upstream Fix:**
   1. Cast `slot` to `UInt` (after a debug assertion `debug_assert(slot >= 0)` or `assume(slot >= 0)`) before `// page_size` and `% page_size` so NVPTX emits shift/mask for power-of-2 `page_size` and `div.u64` otherwise.
   2. Propagate vector alignment (e.g., `alignment = align_of[SIMD[dtype, width]]()` when `head_dim * size_of[dtype]() % 16 == 0` and base pointers are 16B-aligned) into `copy_row` instead of hardcoding `alignment=1`.
-- **Evidence:** Phase 6A [`OPPORTUNITY_MATRIX.md`](../benchmarks/upstream_max_audit/OPPORTUNITY_MATRIX.md) (Rank #2) and Phase 6C [`11-phase6-verbatim-max-audit.md`](research/11-phase6-verbatim-max-audit.md) (§ 2.2, § 4.2 — **2.59×** on Tesla T4, registers `48 → 16`, `0.0` `max_abs_diff`).
+- **Evidence:** Phase 6A [`OPPORTUNITY_MATRIX.md`](../benchmarks/upstream_max_audit/OPPORTUNITY_MATRIX.md) (Rank #2), Phase 6C [`11-phase6-verbatim-max-audit.md`](research/11-phase6-verbatim-max-audit.md) (**2.59×** on T4, registers `48 → 16`, `0.0` diff), and Phase 8.4 [`13-phase8-modern-gpu-and-followups.md`](research/13-phase8-modern-gpu-and-followups.md) (**2.92×** on CUDA 13.0 `ptxas`).
 
 ---
 
@@ -55,7 +59,7 @@
   1. Pass `alignment=align_of[SIMD[out_dtype, width]]()` (when row stride is a multiple of `width`) to `out_tensor.store`.
   2. Use `UInt` for non-negative flat index `divmod`.
   3. Consider an opt-in compile-time flag or fast-clamp path when callers guarantee finite activations (or verify whether `max`/`min` NaN semantics are intentionally relied upon by callers).
-- **Evidence:** Phase 6A [`OPPORTUNITY_MATRIX.md`](../benchmarks/upstream_max_audit/OPPORTUNITY_MATRIX.md) (Rank #3) and Phase 6C [`11-phase6-verbatim-max-audit.md`](research/11-phase6-verbatim-max-audit.md) (§ 2.2, § 4.2 — **1.23×** on Tesla T4, `0.0` `max_abs_diff`).
+- **Evidence:** Phase 6A [`OPPORTUNITY_MATRIX.md`](../benchmarks/upstream_max_audit/OPPORTUNITY_MATRIX.md) (Rank #3), Phase 6C [`11-phase6-verbatim-max-audit.md`](research/11-phase6-verbatim-max-audit.md) (**1.23×** on T4, `0.0` diff), and Phase 8.4 [`13-phase8-modern-gpu-and-followups.md`](research/13-phase8-modern-gpu-and-followups.md) (**1.22×** on CUDA 13.0 `ptxas`).
 
 ---
 
@@ -68,6 +72,38 @@
 - **Proposed Upstream Fix:**
   - Add `debug_assert(block_dim.y == 1 and block_dim.z == 1, "block.sum requires a 1D thread block")` (or document the 1D CTA precondition explicitly in the docstring and consider linearizing `(tid.z * block_dim.y + tid.y) * block_dim.x + tid.x` if 2D/3D blocks are intended to be supported).
 - **Evidence:** Phase 7.3 [`12-phase7-moonshots-and-killswitches.md`](research/12-phase7-moonshots-and-killswitches.md) (§ 3, "Bonus finding").
+
+---
+
+## PR 5 — `nn/topk_per_row.mojo` & `nn/topk_bitonic.mojo`: Remove Redundant NaN Guards in Bitonic Sort
+
+- **Target:** `max/kernels/src/nn/topk_per_row.mojo` (lines `150-199`, `215`) and `max/kernels/src/nn/topk_bitonic.mojo`
+- **Affected Kernels:** `split_partial_topk_float32` (`61` `setp.nan.f32`) and `streaming_topk_float32` (`61` `setp.nan.f32`).
+- **Root Cause:**
+  - Line `215` of `topk_per_row.mojo` already documents that NaNs are mapped away by the caller before entering the shared-memory bitonic sort/merge.
+  - Because the inner compare-and-swap still uses IEEE NaN-preserving comparisons, NVPTX emits `61` `setp.nan.f32` guard instructions per kernel.
+- **Proposed Upstream Fix:**
+  - Replace the IEEE NaN-checking compare-and-swap inside the bitonic sort tree with a NaN-free fast compare-and-swap (`select(a > b, a, b)` / ordered comparison), keeping the caller's existing NaN-sanitization step.
+- **Evidence:** Phase 6A [`OPPORTUNITY_MATRIX.md`](../benchmarks/upstream_max_audit/OPPORTUNITY_MATRIX.md) (Rank #4), Phase 6C [`11-phase6-verbatim-max-audit.md`](research/11-phase6-verbatim-max-audit.md) (**1.78×** on T4, `0.0` diff), and Phase 8.4 [`13-phase8-modern-gpu-and-followups.md`](research/13-phase8-modern-gpu-and-followups.md) (**1.81×** on CUDA 13.0 `ptxas`, noting standalone gains combine alignment, NaN-guard removal, and unrolling).
+
+---
+
+## PR 6 — `nn/softmax.mojo`: Avoid Signed `div.s64` on Positive `num_splits` in Split-K Softmax
+
+- **Target:** `max/kernels/src/nn/softmax.mojo` (lines `1314-1388`)
+- **Affected Kernels:** `softmax_split_partial_*` and `softmax_split_combine_*` (`6–10` signed `div.s64`/`rem.s64` ops across both `bfloat16` and `float32` specializations).
+- **Root Cause:**
+  - `divmod(pair_idx, num_splits)` and `ceildiv(ceildiv(row_size, BLOCK_SPAN), num_splits)` compile to signed 64-bit `div.s64` because `num_splits > 0` (and power-of-2 split counts) are not expressed via `UInt` or compile-time specialization.
+- **Proposed Upstream Fix:**
+  - Cast non-negative indices and `num_splits` to `UInt` (or specialize/bit-shift when `num_splits` is a power of 2) before `divmod` / `ceildiv` so NVPTX emits shifts/masks or unsigned `div.u64` instead of `div.s64`.
+- **Evidence:** Phase 6A [`OPPORTUNITY_MATRIX.md`](../benchmarks/upstream_max_audit/OPPORTUNITY_MATRIX.md) (Rank #5), Phase 6C [`11-phase6-verbatim-max-audit.md`](research/11-phase6-verbatim-max-audit.md) (**1.49×** on T4, regs `28 → 21`, `0.0` diff), and Phase 8.4 [`13-phase8-modern-gpu-and-followups.md`](research/13-phase8-modern-gpu-and-followups.md) (**1.49×** re-confirmed on CUDA 13.0 `ptxas`).
+
+---
+
+## Reusable Upstream Pattern & Non-Issues
+
+- **General host-dispatch pattern (beyond `nn/rope.mojo`):** Anywhere upstream MAX currently branches `if aligned:` *inside* an `elementwise` GPU closure, hoisting that branch to the CPU host launch site avoids compiling the `alignment=1` byte-load fallback into the aligned kernel and cuts aligned-path register pressure (`-23.8%` to `-40.5%` in Phase 8.1).
+- **Not an upstream bug (`cols=4095` tail-write race):** The unmasked `offset < num_cols` tail-write race noted in Research Note 13 § 4.3 exists only in `mover`'s simplified `benchmarks/max_kernels/max_gpu_{rmsnorm,softmax,rope}.mojo` benchmark copies — **not** in upstream `modular/modular` (do not file upstream).
 
 ---
 
